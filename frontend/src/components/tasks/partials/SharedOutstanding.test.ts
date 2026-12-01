@@ -552,3 +552,19 @@ it('keeps the member input and gives an actionable message after repeated intern
 	expect(wrapper.get('textarea').element).toHaveProperty('value', 'Keep this shared item')
 	expect(history).toEqual([])
 })
+
+
+it('shows the specific shared-file busy reason while retaining the draft', async () => {
+	await open()
+	await startNew()
+	await wrapper.get('textarea').setValue('Keep while another program holds the shared file')
+	create.mockRejectedValue({status: 503, code: 5032, detail: '协作数据文件正被其他程序占用，请稍后重试。'})
+	vi.useFakeTimers()
+	await click('添加遗留事项')
+	await vi.runAllTimersAsync()
+	await flushPromises()
+	expect(create).toHaveBeenCalledTimes(3)
+	expect(wrapper.get('[role="alert"]').text()).toContain('协作数据文件正被其他程序占用')
+	expect(wrapper.get('[role="alert"]').text()).not.toContain('服务错误 503')
+	expect(wrapper.get('textarea').element).toHaveProperty('value', 'Keep while another program holds the shared file')
+})

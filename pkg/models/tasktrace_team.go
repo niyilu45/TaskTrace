@@ -302,7 +302,7 @@ func taskTraceTeamStatePath() string {
 func taskTraceTeamEnabled() bool { return taskTraceTeamRoot() != "" && taskTraceTeamStatePath() != "" }
 
 func taskTraceTeamReadJSON(path string, value interface{}) error {
-	b, err := os.ReadFile(path)
+	b, err := taskTraceTeamReadFile(path)
 	if err != nil {
 		return err
 	}
