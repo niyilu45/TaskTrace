@@ -122,19 +122,49 @@ export async function readTaskHistory(taskId: number) {
 	return history
 }
 
-export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[]) => OutstandingItem[], headers = undoGroupHeaders()) {
-	const current = sharedOutstanding(await readTaskHistory(taskId))
-	const items = change(current.items)
-	if (items.length === 0) {
-		if (current.id) await taskCommentsDelete({path: {task: taskId, commentid: current.id}, headers})
-		return items
-	}
-	const comment = `<h3 ${outstandingTypeAttribute}="${outstandingType}">${sharedHeading}</h3><ul>${items.map(item => {
+// Rebuild a retry from the latest list, never replay a stale whole-list payload.
+// The caller keeps item IDs and the undo group stable across all attempts.
+function transientOutstandingFailure(cause: unknown) {
+	const failure = cause as {status?: number, response?: {status?: number}, reason?: {response?: {status?: number}}}
+	const status = failure?.status ?? failure?.response?.status ?? failure?.reason?.response?.status
+	return status != null ? [500, 502, 503, 504].includes(status) : cause instanceof TypeError && /fetch|network|load failed/i.test(cause.message)
+}
+
+function outstandingComment(items: OutstandingItem[]) {
+	return `<h3 ${outstandingTypeAttribute}="${outstandingType}">${sharedHeading}</h3><ul>${items.map(item => {
 		const completedAt = item.completedAt ? ` data-completed-at="${attribute(item.completedAt)}"` : ''
 		const reminderAt = item.reminderAt ? ` data-reminder="${attribute(item.reminderAt)}"` : ''
 		return `<li data-id="${item.id.replace(/[^a-zA-Z0-9-]/g, '')}" data-done="${item.done ? 'true' : 'false'}" data-priority="${priority(String(item.priority ?? TASKTRACE_DEFAULT_PRIORITY))}" data-progress="${manualCompletion(item.completion)}"${completedAt}${reminderAt}${item.repeatRule ? ` data-reminder-repeat="${attribute(item.repeatRule)}"` : ''}>${item.html}${serializeOutstandingNote(item.note)}</li>`
 	}).join('')}</ul>`
-	if (current.id) await taskCommentsUpdate({path: {task: taskId, commentid: current.id}, body: {comment}, headers})
-	else await taskCommentsCreate({path: {task: taskId}, body: {comment}, headers})
-	return items
+}
+
+function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>, items: OutstandingItem[]) {
+	if (!items.length) return !current.items.length
+	return !!current.id && outstandingComment(current.items) === outstandingComment(items)
+}
+
+export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[]) => OutstandingItem[], headers = undoGroupHeaders()) {
+	for (let attempt = 0; ; attempt++) {
+		const current = sharedOutstanding(await readTaskHistory(taskId))
+		const items = change(current.items)
+		if (outstandingChangeApplied(current, items)) return current.items
+		try {
+			if (!items.length) {
+				if (current.id) await taskCommentsDelete({path: {task: taskId, commentid: current.id}, headers})
+			} else {
+				const comment = outstandingComment(items)
+				if (current.id) await taskCommentsUpdate({path: {task: taskId, commentid: current.id}, body: {comment}, headers})
+				else await taskCommentsCreate({path: {task: taskId}, body: {comment}, headers})
+			}
+			return items
+		} catch (cause) {
+			// A denial or validation failure needs user action, not another write.
+			if (!transientOutstandingFailure(cause)) throw cause
+			let receipt: ReturnType<typeof sharedOutstanding> | undefined
+			try { receipt = sharedOutstanding(await readTaskHistory(taskId)) } catch { /* Preserve the original write error. */ }
+			if (receipt && outstandingChangeApplied(receipt, change(receipt.items))) return receipt.items
+			if (attempt >= 2) throw cause
+			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
+		}
+	}
 }

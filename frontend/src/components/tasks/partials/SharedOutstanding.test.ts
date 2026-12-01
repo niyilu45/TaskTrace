@@ -535,3 +535,20 @@ it('persists a new shared item and its priority in one content write without a s
 		expect(priorityUpdate).not.toHaveBeenCalled()
 	} finally {priorityUpdate.mockReset()}
 })
+
+
+it('keeps the member input and gives an actionable message after repeated internal server failures', async () => {
+	await open()
+	await startNew()
+	await wrapper.get('textarea').setValue('Keep this shared item')
+	create.mockRejectedValue({status: 500, detail: 'unexpected error occurred'})
+	vi.useFakeTimers()
+	await click('添加遗留事项')
+	await vi.runAllTimersAsync()
+	await flushPromises()
+	expect(create).toHaveBeenCalledTimes(3)
+	expect(wrapper.get('[role="alert"]').text()).toContain('服务错误 500')
+	expect(wrapper.get('[role="alert"]').text()).toContain('server.log')
+	expect(wrapper.get('textarea').element).toHaveProperty('value', 'Keep this shared item')
+	expect(history).toEqual([])
+})

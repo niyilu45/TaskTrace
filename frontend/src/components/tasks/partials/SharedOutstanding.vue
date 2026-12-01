@@ -915,7 +915,9 @@ async function save() {
 				? '这条遗留事项已被移除或移动。输入和图片已保留，请重新读取。'
 				: cause instanceof Error && cause.message === 'Outstanding edit conflict'
 					? '这条遗留事项的同一内容已在其他窗口修改。输入和图片已保留，请重新读取后合并。'
-					: `保存失败：${getErrorText(cause)}。输入和图片已保留，请重试。`
+					: status && status >= 500
+						? `遗留事项暂时未能保存（服务错误 ${status}）。输入和图片已保留，请稍后重试；若持续失败，请查看程序数据目录 server.log 中同一时间的错误记录。`
+						: `保存失败：${getErrorText(cause)}。输入和图片已保留，请重试。`
 	} finally {
 		busy.value = false
 	}
