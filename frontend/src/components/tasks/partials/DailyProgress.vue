@@ -47,6 +47,7 @@
 				<Editor
 					v-model="progress"
 					:always-editing="true"
+					:is-edit-enabled="!restoring"
 					:allow-base64-images="true"
 					:upload-callback="stageProgressImages"
 					placeholder="今天完成了什么？可直接粘贴图片。"
@@ -215,7 +216,8 @@
 
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, reactive, ref, watch} from 'vue'
-import {taskCommentsCreate, taskCommentsUpdate} from '@/client/generated'
+import {saveProgressComment} from '@/helpers/saveProgressComment'
+import {taskSaveFailureMessage} from '@/helpers/taskSave'
 import Editor from '@/components/input/AsyncEditor'
 import AutoSaveSettings from './AutoSaveSettings.vue'
 import DailyProgressMemberEditor from './DailyProgressMemberEditor.vue'
@@ -343,10 +345,12 @@ async function cacheChangedDrafts() {
 		const signature = JSON.stringify(draft)
 		if (cachedSnapshots.get(key) === signature) continue
 		await writeTaskTraceDraft('progress', props.taskId, key.slice(prefix.length), {progress: draft.html, references: draft.references, images: []})
-		cachedSnapshots.set(key, signature)
-		changed = true
+		if (drafts.has(key) && JSON.stringify(drafts.get(key)) === signature) {
+			cachedSnapshots.set(key, signature)
+			changed = true
+		}
 	}
-	if (changed) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击“保存进展”后才会正式提交。'
+	if (changed && !restoring.value && snapshot() !== lastSaved.value) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击“保存进展”后才会正式提交。'
 }
 
 async function switchDate(value: string, initial = false) {
@@ -410,11 +414,8 @@ async function switchDate(value: string, initial = false) {
 }
 
 async function memberSaved() {
-	try {
-		referenceHistory.value = await readTaskHistory(props.taskId)
-	} finally {
-		emit('saved')
-	}
+	emit('saved')
+	await refreshHistory()
 }
 
 async function refreshHistory() {
@@ -517,64 +518,71 @@ async function confirmReferences() {
 
 async function save() {
 	if (undoInProgress.value || restoring.value || saving.value || referenceLoading.value || sharedBusy.value || !canSave.value) return
+	if (snapshot() === lastSaved.value) {
+		message.value = '没有需要保存的修改。'
+		return
+	}
+	const taskId = props.taskId, day = date.value, request = version
+	const author = currentUsername.value, shared = collaborative.value
+	const submittedReferences = normalizeProgressReferences(references.value)
+	const submittedIds = [...mergedIds.value], submittedTeamIds = [...mergedTeamIds.value]
+	const previousId = autoCommentId.value, previousTeamId = autoTeamId.value
+	const key = draftKey(taskId, day)
+	let prepared = progress.value
+	let visibleSignature = editorContentSignature(prepared)
+	const current = () => taskId === props.taskId && day === date.value && request === version
+	const applyUploaded = (html: string) => {
+		prepared = html
+		if (current() && editorContentSignature(progress.value) === visibleSignature) {
+			progress.value = html
+			visibleSignature = editorContentSignature(html)
+		}
+	}
 	saving.value = true
-	const taskId = props.taskId
+	++historyRefreshVersion
 	try {
-
-		const latestHistory = await readTaskHistory(taskId)
+		const latestHistory = await readTaskHistory(taskId, {fresh: true})
 		const outstanding = sharedOutstanding(latestHistory)
 		if (!outstanding.id && outstanding.items.length > 0) await changeOutstanding(taskId, items => items, undoGroupHeaders())
-		const body = await persistProgressImages(progress.value, taskId)
-		// Keep uploaded image URLs in the editor before the comment request. A
-		// retry then reuses those attachments instead of uploading them again.
-		progress.value = body
-		const author = currentUsername.value
-		const key = draftKey(taskId, date.value)
-		const createSignature = JSON.stringify([taskId, date.value, author, body, normalizeProgressReferences(references.value)])
-		const latestSelected = mergedDay(latestHistory, date.value, author)
-		const absorbedIds = [...new Set([...mergedIds.value, ...latestSelected.mergedIds, autoCommentId.value, latestSelected.id].filter((id): id is number => !!id))]
-		const absorbedTeamIds = [...new Set([...mergedTeamIds.value, ...latestSelected.mergedTeamIds, autoTeamId.value, latestSelected.teamId].filter(Boolean))]
+		const body = await persistProgressImages(prepared, taskId, applyUploaded)
+		const createSignature = JSON.stringify([taskId, day, author, body, submittedReferences])
+		const latestSelected = mergedDay(latestHistory, day, author)
+		const absorbedIds = [...new Set([...submittedIds, ...latestSelected.mergedIds, previousId, latestSelected.id].filter((id): id is number => !!id))]
+		const absorbedTeamIds = [...new Set([...submittedTeamIds, ...latestSelected.mergedTeamIds, previousTeamId, latestSelected.teamId].filter(Boolean))]
 		const numericAttribute = absorbedIds.length ? ` data-tasktrace-merged="${absorbedIds.join(',')}"` : ''
 		const teamAttribute = absorbedTeamIds.length ? ` data-tasktrace-team-merged="${absorbedTeamIds.join(',')}"` : ''
-		let comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${date.value}</h3>${body}${serializeProgressReferences(references.value)}`
-		if (snapshot() !== lastSaved.value || mergedIds.value.length || mergedTeamIds.value.length) {
-			if (collaborative.value) {
-				const teamId = pendingCreateId(key, createSignature)
-				comment += serializeTeamCommentMarker({id: teamId, author})
-				autoCommentId.value = (await taskCommentsCreate({path: {task: taskId}, body: {comment}, headers: undoGroupHeaders()})).data.id
-				autoTeamId.value = teamId
-				pendingCreates.delete(key)
-				mergedIds.value = absorbedIds
-				mergedTeamIds.value = absorbedTeamIds
-			} else if (autoCommentId.value) {
-				await taskCommentsUpdate({path: {task: taskId, commentid: autoCommentId.value}, body: {comment}, headers: undoGroupHeaders()})
-			} else {
-				const teamId = pendingCreateId(key, createSignature)
-				comment += serializeTeamCommentMarker({id: teamId, author})
-				autoCommentId.value = (await taskCommentsCreate({path: {task: taskId}, body: {comment}, headers: undoGroupHeaders()})).data.id
-				pendingCreates.delete(key)
-			}
-		}
-		if (taskId !== props.taskId) return
-		progress.value = body
+		let comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}`
+		const teamId = shared || !previousId ? pendingCreateId(key, createSignature) : previousTeamId
+		if (teamId) comment += serializeTeamCommentMarker({id: teamId, author})
+		const saved = await saveProgressComment(taskId, comment, shared ? undefined : previousId, undoGroupHeaders())
+		pendingCreates.delete(key)
+		if (!current()) return
+		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
+		autoCommentId.value = saved.id
+		autoTeamId.value = teamId
 		mergedIds.value = []
 		mergedTeamIds.value = []
-		lastSaved.value = snapshot()
-		drafts.delete(key)
-		cachedSnapshots.delete(key)
-		await deleteTaskTraceDraft('progress', taskId, date.value).catch(() => {})
-		try {
-			localStorage.removeItem(`tasktrace-progress-draft-${taskId}`)
-			localStorage.removeItem(`tasktrace-day-draft-${taskId}-${date.value}`)
-		} catch { /* Remove legacy browser drafts. */ }
-		referenceHistory.value = await readTaskHistory(taskId)
-		message.value = '当天进展已正式保存，可继续修改。'
+		lastSaved.value = JSON.stringify([day, editorContentSignature(body), submittedReferences])
+		referenceHistory.value = [...latestHistory.filter(note => note.id !== saved.id), {...saved, comment: saved.comment || comment}]
+		++historyRefreshVersion
+		const dirty = snapshot() !== lastSaved.value
+		if (dirty) {
+			stash()
+			rememberCurrentDraft()
+		} else {
+			drafts.delete(key)
+			cachedSnapshots.delete(key)
+			forgetRememberedTaskTraceDraft('progress', taskId, day)
+			void deleteTaskTraceDraft('progress', taskId, day).catch(() => {})
+			try {
+				localStorage.removeItem(`tasktrace-progress-draft-${taskId}`)
+				localStorage.removeItem(`tasktrace-day-draft-${taskId}-${day}`)
+			} catch { /* Remove legacy browser drafts. */ }
+		}
+		message.value = dirty ? '提交的进展已正式保存；仍有新修改尚未保存。' : '当天进展已正式保存，可继续修改。'
 		emit('saved')
 	} catch (cause) {
-		const status = (cause as {response?: {status?: number}})?.response?.status
-		message.value = status === 403
-			? '当前协作权限为只读，内容已保留。所属人开放写权限后可直接再次保存。'
-			: '保存失败，内容已保留，请重试。'
+		if (current()) message.value = taskSaveFailureMessage(cause)
 	} finally {
 		saving.value = false
 	}

@@ -1237,6 +1237,7 @@ async function saveTask(
 		error(cause)
 		return
 	}
+	if (currentTask.id !== props.taskId || task.value.id !== currentTask.id) return
 	Object.assign(task.value, updatedTask)
 	setActiveFields()
 

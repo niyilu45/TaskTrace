@@ -11,6 +11,13 @@
 			:task-id="taskId"
 			@saved="dailyProgressSaved"
 		/>
+		<p
+			v-if="commentRefreshWarning"
+			class="notification is-warning"
+			role="status"
+		>
+			{{ commentRefreshWarning }}
+		</p>
 		<h2
 			v-if="canWrite || visibleComments.length > 0"
 			class="comments-heading task-section-title"
@@ -543,9 +550,15 @@ async function attachmentUpload(files: File[] | FileList): Promise<string[]> {
 
 const taskCommentService = shallowReactive(new TaskCommentService())
 
+const commentRefreshWarning = ref('')
 async function dailyProgressSaved() {
+	const taskId = props.taskId
 	currentPage.value = 1
-	await loadComments(props.taskId, true)
+	commentRefreshWarning.value = ''
+	try { await loadComments(taskId, true) }
+	catch {
+		if (taskId === props.taskId) commentRefreshWarning.value = '进展已保存，评论列表暂时未刷新；请稍后刷新查看，无需重复保存。'
+	}
 }
 
 async function loadComments(taskId: ITask['id'], force = false) {

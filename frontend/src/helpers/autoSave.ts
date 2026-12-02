@@ -13,9 +13,16 @@ window.addEventListener('storage', event => { if (event.key === key) load(event.
 watch(autoSaveSettings, () => { try { localStorage.setItem(key, JSON.stringify(autoSaveSettings)) } catch { /* Apply for this session. */ } })
 export function useAutoSave(check: () => Promise<void>) {
 	let timer: ReturnType<typeof setInterval> | undefined
+	let checking = false
+	const run = async () => {
+		if (checking) return
+		checking = true
+		try { await check() } catch { /* Keep the editor and emergency draft available. */ }
+		finally { checking = false }
+	}
 	const stop = watch(() => [autoSaveSettings.enabled, autoSaveSettings.seconds], () => {
 		if (timer) clearInterval(timer)
-		if (autoSaveSettings.enabled) timer = setInterval(() => { void check().catch(() => {}) }, autoSaveSettings.seconds * 1000)
+		if (autoSaveSettings.enabled) timer = setInterval(() => { void run() }, autoSaveSettings.seconds * 1000)
 	}, {immediate: true})
 	onBeforeUnmount(() => { stop(); if (timer) clearInterval(timer) })
 }

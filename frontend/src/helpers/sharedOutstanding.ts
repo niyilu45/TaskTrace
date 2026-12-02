@@ -5,6 +5,8 @@ import {sortProgressNotes} from './progressNotes'
 import {deduplicateHtmlImages} from './tasktraceImages'
 import {isOutstandingComment, outstandingHeading, outstandingType, outstandingTypeAttribute} from './tasktraceCommentTypes'
 import {TASKTRACE_DEFAULT_PRIORITY} from './tasktracePriority'
+import {getToken} from './auth'
+import {withTaskSaveDeadline, transientTaskSaveFailure, TaskSaveTimeoutError} from './taskSave'
 
 export const sharedHeading = outstandingHeading
 export type OutstandingItem = {
@@ -111,24 +113,33 @@ export function outstandingHtml(history: TaskComment[]) {
 	return items.length ? `<ol>${items.map(item => `<li><span>[P${item.priority ?? TASKTRACE_DEFAULT_PRIORITY}] · ${effectiveCompletion(item.completion, item.done)}%</span> ${outstandingDisplayHtml(item)}</li>`).join('')}</ol>` : ''
 }
 
-export async function readTaskHistory(taskId: number) {
-	const history: TaskComment[] = []
-	for (let page = 1; ; page++) {
-		const result = await taskCommentsList({path: {task: taskId}, query: {page, per_page: 100, order_by: 'desc'}})
-		const items = result.data.items || []
-		history.push(...items)
-		if (page >= (result.data.total_pages || 1) || !items.length) break
-	}
-	return history
+const historyRequests = new Map<string, Promise<TaskComment[]>>()
+const historyRequestKey = (taskId: number) => `${getToken() || ''}:${taskId}`
+export function invalidateTaskHistory(taskId: number) { historyRequests.delete(historyRequestKey(taskId)) }
+
+export async function readTaskHistory(taskId: number, options: {fresh?: boolean} = {}) {
+	const key = historyRequestKey(taskId)
+	if (options.fresh) historyRequests.delete(key)
+	const active = !options.fresh && historyRequests.get(key)
+	if (active) return (await active).map(note => ({...note}))
+	const request = withTaskSaveDeadline(async signal => {
+		const history: TaskComment[] = []
+		for (let page = 1; ; page++) {
+			const result = await taskCommentsList({path: {task: taskId}, query: {page, per_page: 100, order_by: 'desc'}, signal})
+			const items = result.data.items || []
+			history.push(...items)
+			if (page >= (result.data.total_pages || 1) || !items.length) break
+		}
+		return history
+	}, 10_000)
+	if (!options.fresh) historyRequests.set(key, request)
+	try { return (await request).map(note => ({...note})) }
+	finally { if (historyRequests.get(key) === request) historyRequests.delete(key) }
 }
 
 // Rebuild a retry from the latest list, never replay a stale whole-list payload.
 // The caller keeps item IDs and the undo group stable across all attempts.
-function transientOutstandingFailure(cause: unknown) {
-	const failure = cause as {status?: number, response?: {status?: number}, reason?: {response?: {status?: number}}}
-	const status = failure?.status ?? failure?.response?.status ?? failure?.reason?.response?.status
-	return status != null ? [500, 502, 503, 504].includes(status) : cause instanceof TypeError && /fetch|network|load failed/i.test(cause.message)
-}
+const transientOutstandingFailure = transientTaskSaveFailure
 
 function outstandingComment(items: OutstandingItem[]) {
 	return `<h3 ${outstandingTypeAttribute}="${outstandingType}">${sharedHeading}</h3><ul>${items.map(item => {
@@ -145,25 +156,26 @@ function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>,
 
 export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[]) => OutstandingItem[], headers = undoGroupHeaders()) {
 	for (let attempt = 0; ; attempt++) {
-		const current = sharedOutstanding(await readTaskHistory(taskId))
+		const current = sharedOutstanding(await readTaskHistory(taskId, {fresh: true}))
 		const items = change(current.items)
 		if (outstandingChangeApplied(current, items)) return current.items
 		try {
 			if (!items.length) {
-				if (current.id) await taskCommentsDelete({path: {task: taskId, commentid: current.id}, headers})
+				if (current.id) await withTaskSaveDeadline(signal => taskCommentsDelete({path: {task: taskId, commentid: current.id!}, headers, signal}))
 			} else {
 				const comment = outstandingComment(items)
-				if (current.id) await taskCommentsUpdate({path: {task: taskId, commentid: current.id}, body: {comment}, headers})
-				else await taskCommentsCreate({path: {task: taskId}, body: {comment}, headers})
+				if (current.id) await withTaskSaveDeadline(signal => taskCommentsUpdate({path: {task: taskId, commentid: current.id!}, body: {comment}, headers, signal}))
+				else await withTaskSaveDeadline(signal => taskCommentsCreate({path: {task: taskId}, body: {comment}, headers, signal}))
 			}
+			invalidateTaskHistory(taskId)
 			return items
 		} catch (cause) {
 			// A denial or validation failure needs user action, not another write.
 			if (!transientOutstandingFailure(cause)) throw cause
 			let receipt: ReturnType<typeof sharedOutstanding> | undefined
-			try { receipt = sharedOutstanding(await readTaskHistory(taskId)) } catch { /* Preserve the original write error. */ }
+			try { receipt = sharedOutstanding(await readTaskHistory(taskId, {fresh: true})) } catch { /* Preserve the original write error. */ }
 			if (receipt && outstandingChangeApplied(receipt, change(receipt.items))) return receipt.items
-			if (attempt >= 2) throw cause
+			if (attempt >= 2 || cause instanceof TaskSaveTimeoutError) throw cause
 			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
 		}
 	}

@@ -1,7 +1,6 @@
 import AbstractService from './abstractService'
 import TaskModel from '@/models/task'
 import type {ITask} from '@/modelTypes/ITask'
-import AttachmentService from './attachment'
 
 import {colorFromHex} from '@/helpers/color/colorFromHex'
 import {SECONDS_A_DAY, SECONDS_A_HOUR, SECONDS_A_WEEK} from '@/constants/date'
@@ -50,6 +49,7 @@ export default class TaskService extends AbstractService<ITask> {
 			update: '/tasks/{id}',
 			delete: '/tasks/{id}',
 		})
+		if (this.http.defaults) this.http.defaults.timeout = 30_000
 	}
 
 	modelFactory(data) {
@@ -101,33 +101,18 @@ export default class TaskService extends AbstractService<ITask> {
 
 		model.reminderDates = null
 		// remove all nulls, these would create empty reminders
-		model.reminders = (model.reminders ?? []).filter(r => r !== null)
-		// Make normal timestamps from js dates
-		if (model.reminders.length > 0) {
-			model.reminders.forEach(r => {
-				r.reminder = toISOStringOrNull(r.reminder)
-			})
-		}
+		model.reminders = (model.reminders ?? []).filter((r: ITask['reminders'][number] | null | undefined) => r != null)
+			.map((reminder: ITask['reminders'][number]) => ({...reminder, reminder: toISOStringOrNull(reminder.reminder)}))
 
 		model.repeatAfter = repeatAfterToSeconds(model.repeatAfter)
 
 		model.hexColor = colorFromHex(model.hexColor ?? '')
 
-		// Do the same for all related tasks. `model` is only a shallow copy, so this
-		// has to build a new object - assigning into relatedTasks would replace the
-		// related tasks of the task we were passed with their api representation.
-		model.relatedTasks = Object.fromEntries(
-			Object.entries<ITask[]>(model.relatedTasks ?? {})
-				.map(([relationKind, tasks]) => [relationKind, tasks.map(t => this.processModel(t))]),
-		)
-
-		// Process all attachments to prevent parsing errors
-		if (model.attachments?.length > 0) {
-			const attachmentService = new AttachmentService()
-			model.attachments.map(a => {
-				return attachmentService.processModel(a)
-			})
-		}
+		// Relations are read-only on task writes and have their own endpoints.
+		// Never walk the task graph: a parent/child back-reference can be cyclic.
+		delete model.relatedTasks
+		delete model.related_tasks
+		delete model.attachments
 
 		const transformed = objectToSnakeCase(model)
 

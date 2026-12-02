@@ -222,13 +222,13 @@ describe('TaskService.processModel', () => {
 	it('processes a nested related task that has no repeatAfter', () => {
 		const task = rawTask({relatedTasks: {subtask: [{id: 2, title: 'sub', projectId: 1}]}})
 
-		expect(process(task).related_tasks.subtask[0].repeat_after).toBe(0)
+		expect(process(task)).not.toHaveProperty('related_tasks')
 	})
 
 	it('processes a nested related task that has no reminders', () => {
 		const task = rawTask({relatedTasks: {subtask: [{id: 2, title: 'sub', repeatAfter: 0}]}})
 
-		expect(process(task).related_tasks.subtask[0].reminders).toEqual([])
+		expect(process(task)).not.toHaveProperty('related_tasks')
 	})
 
 	it('processes a nested related task that has no attachments', () => {
@@ -258,11 +258,40 @@ describe('TaskService.processModel', () => {
 	it('can process the same task twice', () => {
 		const task = rawTask({relatedTasks: {subtask: [rawTask({id: 2, repeatAfter: {type: 'days', amount: 1}})]}})
 
-		expect(process(task).related_tasks.subtask[0].repeat_after).toBe(86400)
-		expect(process(task).related_tasks.subtask[0].repeat_after).toBe(86400)
+		expect(process(task)).not.toHaveProperty('related_tasks')
+		expect(process(task)).not.toHaveProperty('related_tasks')
 	})
 
-	it('normalises a missing relatedTasks to an empty object', () => {
-		expect(process(rawTask({relatedTasks: undefined})).related_tasks).toEqual({})
+	it('omits read-only relations from a task write', () => {
+		expect(process(rawTask({relatedTasks: undefined}))).not.toHaveProperty('related_tasks')
 	})
+})
+
+
+describe('task save payload reliability', () => {
+	it('saves a task without traversing cyclic read-only relations', () => {
+		const parent = rawTask({id: 1}), child = rawTask({id: 2})
+		parent.relatedTasks = {subtask: [child]}
+		child.relatedTasks = {parenttask: [parent]}
+		const payload = new TaskService().beforeUpdate(parent)
+		expect(payload).not.toHaveProperty('related_tasks')
+		expect(() => JSON.stringify(payload)).not.toThrow()
+		expect(parent.relatedTasks.subtask?.[0]).toBe(child)
+	})
+	it('keeps reminder objects unchanged while preparing repeated saves', () => {
+		const date = new Date('2026-12-02T09:00:00Z')
+		const reminder = {reminder: date, relativePeriod: 0, relativeTo: 'due_date'}
+		const task = rawTask({reminders: [reminder]})
+		new TaskService().beforeUpdate(task)
+		expect(reminder.reminder).toBe(date)
+	})
+})
+
+it('does not upload read-only attachment metadata with task edits', () => {
+	const attachments = [{id: 71, file: {name: 'large image', size: 12345}}]
+	const task = rawTask({attachments, reminders: [null, undefined]})
+	const payload = new TaskService().beforeUpdate(task)
+	expect(payload).not.toHaveProperty('attachments')
+	expect(payload.reminders).toEqual([])
+	expect(task.attachments).toBe(attachments)
 })

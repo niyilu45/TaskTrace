@@ -193,6 +193,7 @@ async function save() {
 	}
 
 
+	const submittedTaskId = props.modelValue.id
 	const submitted = description.value
 	const submittedSignature = editorContentSignature(submitted)
 	saved.value = false
@@ -203,6 +204,7 @@ async function save() {
 			...props.modelValue,
 			description: submitted,
 		})
+		if (props.modelValue.id !== submittedTaskId) return
 		hasChanges.value = editorContentSignature(description.value) !== submittedSignature
 		emit('update:modelValue', updated)
 
@@ -211,6 +213,7 @@ async function save() {
 
 		saved.value = true
 	} catch (error) {
+		if (props.modelValue.id !== submittedTaskId) return
 		// If the task was deleted (404), silently skip saving
 		if (error?.response?.status === 404) {
 			return

@@ -1,4 +1,14 @@
 import {apiV2Url, AuthenticatedHTTPFactory} from '@/helpers/fetcher'
+import {withTaskSaveDeadline} from './taskSave'
+
+const draftWrites = new Map<string, Promise<void>>()
+function queueDraftWrite(key: string, operation: () => Promise<void>) {
+	const previous = draftWrites.get(key) || Promise.resolve()
+	const current = previous.catch(() => {}).then(operation)
+	draftWrites.set(key, current)
+	void current.finally(() => { if (draftWrites.get(key) === current) draftWrites.delete(key) }).catch(() => {})
+	return current
+}
 
 export type TaskTraceDraftKind = 'progress' | 'outstanding'
 
@@ -32,9 +42,11 @@ function path(kind: TaskTraceDraftKind, taskId: number, key: string) {
 }
 
 export async function readTaskTraceDraft<T>(kind: TaskTraceDraftKind, taskId: number, key: string): Promise<T | null> {
-	const emergency = readEmergencyDraft<T>(kind, taskId, key)
+	let emergency = readEmergencyDraft<T>(kind, taskId, key)
 	try {
-		const {data} = await AuthenticatedHTTPFactory().get(path(kind, taskId, key))
+		await draftWrites.get(emergencyKey(kind, taskId, key))?.catch(() => {})
+		emergency = readEmergencyDraft<T>(kind, taskId, key)
+		const {data} = await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().get(path(kind, taskId, key), {signal}), 10_000)
 		if (!data?.exists || typeof data.content !== 'string') return emergency?.value ?? null
 		const remoteUpdated = Date.parse(data.updated || '')
 		if (emergency && (!Number.isFinite(remoteUpdated) || emergency.updated >= remoteUpdated)) return emergency.value
@@ -47,12 +59,17 @@ export async function readTaskTraceDraft<T>(kind: TaskTraceDraftKind, taskId: nu
 
 export async function writeTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string, value: unknown) {
 	rememberTaskTraceDraft(kind, taskId, key, value)
-	await AuthenticatedHTTPFactory().put(path(kind, taskId, key), {content: JSON.stringify(value)})
+	const content = JSON.stringify(value)
+	await queueDraftWrite(emergencyKey(kind, taskId, key), async () => {
+		await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().put(path(kind, taskId, key), {content}, {signal}), 10_000)
+	})
 }
 
 export async function deleteTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string) {
 	forgetRememberedTaskTraceDraft(kind, taskId, key)
-	await AuthenticatedHTTPFactory().delete(path(kind, taskId, key))
+	await queueDraftWrite(emergencyKey(kind, taskId, key), async () => {
+		await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().delete(path(kind, taskId, key), {signal}), 10_000)
+	})
 }
 
 export function fileAsDataUrl(file: File): Promise<string> {

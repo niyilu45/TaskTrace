@@ -2,6 +2,7 @@ import {taskAttachmentsUpload} from '@/client/generated'
 import type {IAttachment} from '@/modelTypes/IAttachment'
 import {dataUrlAsFile, fileAsDataUrl} from '@/helpers/tasktraceDraftCache'
 import {deduplicateHtmlImages} from '@/helpers/tasktraceImages'
+import {withTaskSaveDeadline} from './taskSave'
 
 export const PROGRESS_IMAGE_PREFIX = 'tasktrace-progress-'
 
@@ -38,33 +39,45 @@ function normalizedAttachmentSource(source: string) {
 	}
 }
 
-export async function persistProgressImages(html: string, taskId: number) {
+export async function persistProgressImages(html: string, taskId: number, onUploaded?: (html: string) => void) {
 	const doc = new DOMParser().parseFromString(html || '', 'text/html')
-	for (const image of Array.from(doc.querySelectorAll('img'))) {
-		const source = image.getAttribute('data-src') || image.getAttribute('src') || ''
-		if (source.startsWith('data:image/')) {
-			const staged = await dataUrlAsFile(source, 'progress-image', source.slice(5, source.indexOf(';')))
-			const named = new File([staged], `${PROGRESS_IMAGE_PREFIX}${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}${extensionFor(staged)}`, {type: staged.type})
-			const result = await taskAttachmentsUpload({path: {task: taskId}, body: {files: [named]}})
-			const id = result.data.success?.[0]?.id
-			if (!id || result.data.errors?.length) throw new Error('Progress image upload failed')
-			image.setAttribute('src', `/api/v1/tasks/${taskId}/attachments/${id}`)
-		} else if (normalizedAttachmentSource(source)) {
-			image.setAttribute('src', normalizedAttachmentSource(source))
-		} else {
-			image.remove()
-			continue
+	let uploaded = false
+	const sources = new Map<string, string>()
+	try {
+		for (const image of Array.from(doc.querySelectorAll('img'))) {
+			const source = image.getAttribute('data-src') || image.getAttribute('src') || ''
+			if (source.startsWith('data:image/') && sources.has(source)) {
+				image.setAttribute('src', sources.get(source)!)
+			} else if (source.startsWith('data:image/')) {
+				const staged = await dataUrlAsFile(source, 'progress-image', source.slice(5, source.indexOf(';')))
+				const named = new File([staged], `${PROGRESS_IMAGE_PREFIX}${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}${extensionFor(staged)}`, {type: staged.type})
+				const result = await withTaskSaveDeadline(signal => taskAttachmentsUpload({path: {task: taskId}, body: {files: [named]}, signal}))
+				const id = result.data.success?.[0]?.id
+				if (!id || result.data.errors?.length) throw new Error('Progress image upload failed')
+				const saved = `/api/v1/tasks/${taskId}/attachments/${id}`
+				image.setAttribute('src', saved)
+				sources.set(source, saved)
+				uploaded = true
+			} else if (normalizedAttachmentSource(source)) {
+				image.setAttribute('src', normalizedAttachmentSource(source))
+			} else {
+				image.remove()
+				continue
+			}
+			image.removeAttribute('data-src')
+			image.removeAttribute('id')
 		}
-		image.removeAttribute('data-src')
-		image.removeAttribute('id')
+		for (const link of doc.querySelectorAll<HTMLAnchorElement>('a[href^="data:application/octet-stream;base64,"]')) {
+			const name = link.getAttribute('download') || link.textContent || '附件'
+			const file = await dataUrlAsFile(link.getAttribute('href')!, name, 'application/octet-stream')
+			const result = await withTaskSaveDeadline(signal => taskAttachmentsUpload({path: {task: taskId}, body: {files: [file]}, signal}))
+			const id = result.data.success?.[0]?.id
+			if (!id || result.data.errors?.length) throw new Error('附件上传失败，请重试。')
+			link.setAttribute('href', `/api/v1/tasks/${taskId}/attachments/${id}`)
+			uploaded = true
+		}
+		return deduplicateHtmlImages(doc.body.innerHTML)
+	} finally {
+		if (uploaded) onUploaded?.(deduplicateHtmlImages(doc.body.innerHTML))
 	}
-	for (const link of doc.querySelectorAll<HTMLAnchorElement>('a[href^="data:application/octet-stream;base64,"]')) {
-		const name = link.getAttribute('download') || link.textContent || '附件'
-		const file = await dataUrlAsFile(link.getAttribute('href')!, name, 'application/octet-stream')
-		const result = await taskAttachmentsUpload({path: {task: taskId}, body: {files: [file]}})
-		const id = result.data.success?.[0]?.id
-		if (!id || result.data.errors?.length) throw new Error('附件上传失败，请重试。')
-		link.setAttribute('href', `/api/v1/tasks/${taskId}/attachments/${id}`)
-	}
-	return deduplicateHtmlImages(doc.body.innerHTML)
 }

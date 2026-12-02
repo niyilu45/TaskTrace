@@ -19,6 +19,7 @@
 		<Editor
 			v-model="progress"
 			:always-editing="true"
+			:is-edit-enabled="!restoring"
 			:allow-base64-images="true"
 			:upload-callback="stageProgressImages"
 			:placeholder="`修改 ${author} 在 ${date} 的进展`"
@@ -36,7 +37,8 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import type {TaskComment} from '@/client/generated'
-import {taskCommentsCreate} from '@/client/generated'
+import {saveProgressComment} from '@/helpers/saveProgressComment'
+import {taskSaveFailureMessage} from '@/helpers/taskSave'
 import Editor from '@/components/input/AsyncEditor'
 import {mergedDay} from '@/helpers/progressNotes'
 import {createTeamCommentId, serializeTeamCommentMarker} from '@/helpers/tasktraceTeam'
@@ -128,46 +130,63 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 
 async function cacheDraft() {
 	if (restoring.value || unchanged.value) return
+	const request = version, before = snapshot.value
 	await writeTaskTraceDraft('progress', props.taskId, cacheDay.value, {
 		progress: progress.value,
 		references: normalizeProgressReferences(references.value),
 		images: [],
 	})
-	message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
+	if (request === version && before === snapshot.value && !unchanged.value) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
 }
 
 async function save() {
 	if (undoInProgress.value || saving.value || restoring.value || unchanged.value) return
+	const taskId = props.taskId, day = props.date, author = props.author, editor = props.editor
+	const request = version, cache = cacheDay.value
+	const submittedReferences = normalizeProgressReferences(references.value)
+	const previousId = loadedId.value, previousTeamId = loadedTeamId.value
+	const submittedIds = [...mergedIds.value], submittedTeamIds = [...mergedTeamIds.value]
+	let prepared = progress.value
+	let visibleSignature = editorContentSignature(prepared)
+	const current = () => taskId === props.taskId && day === props.date && author === props.author && request === version
+	const applyUploaded = (html: string) => {
+		prepared = html
+		if (current() && editorContentSignature(progress.value) === visibleSignature) {
+			progress.value = html
+			visibleSignature = editorContentSignature(html)
+		}
+	}
 	saving.value = true
 	try {
-		const latest = await readTaskHistory(props.taskId)
-		const selected = mergedDay(latest, props.date, props.author)
-		const body = await persistProgressImages(progress.value, props.taskId)
-		progress.value = body
-		const identity = `${props.taskId}:${props.date}:${props.author.trim().toLowerCase()}`
-		const signature = JSON.stringify([identity, body, normalizeProgressReferences(references.value)])
-		if (!pendingCreate || pendingCreate.identity !== identity || pendingCreate.signature !== signature) {
-			pendingCreate = {identity, signature, id: createTeamCommentId()}
-		}
-		const absorbedIds = [...new Set([...mergedIds.value, ...selected.mergedIds, loadedId.value, selected.id].filter((id): id is number => !!id))]
-		const absorbedTeamIds = [...new Set([...mergedTeamIds.value, ...selected.mergedTeamIds, loadedTeamId.value, selected.teamId].filter(Boolean))]
+		const latest = await readTaskHistory(taskId, {fresh: true})
+		const selected = mergedDay(latest, day, author)
+		const body = await persistProgressImages(prepared, taskId, applyUploaded)
+		const identity = `${taskId}:${day}:${author.trim().toLowerCase()}`
+		const signature = JSON.stringify([identity, body, submittedReferences])
+		if (!pendingCreate || pendingCreate.identity !== identity || pendingCreate.signature !== signature) pendingCreate = {identity, signature, id: createTeamCommentId()}
+		const absorbedIds = [...new Set([...submittedIds, ...selected.mergedIds, previousId, selected.id].filter((id): id is number => !!id))]
+		const absorbedTeamIds = [...new Set([...submittedTeamIds, ...selected.mergedTeamIds, previousTeamId, selected.teamId].filter(Boolean))]
 		const numericAttribute = absorbedIds.length ? ` data-tasktrace-merged="${absorbedIds.join(',')}"` : ''
 		const teamAttribute = absorbedTeamIds.length ? ` data-tasktrace-team-merged="${absorbedTeamIds.join(',')}"` : ''
 		const teamId = pendingCreate.id
-		const comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${props.date}</h3>${body}${serializeProgressReferences(references.value)}${serializeTeamCommentMarker({id: teamId, author: props.author, editor: props.editor})}`
-		const result = await taskCommentsCreate({path: {task: props.taskId}, body: {comment}, headers: undoGroupHeaders()})
-		progress.value = body
-		loadedId.value = result.data.id
-		loadedTeamId.value = teamId
+		const comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}${serializeTeamCommentMarker({id: teamId, author, editor})}`
+		const saved = await saveProgressComment(taskId, comment, undefined, undoGroupHeaders())
 		pendingCreate = undefined
+		if (!current()) return
+		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
+		loadedId.value = saved.id
+		loadedTeamId.value = teamId
 		mergedIds.value = absorbedIds
 		mergedTeamIds.value = absorbedTeamIds
-		savedSnapshot.value = snapshot.value
-		await deleteTaskTraceDraft('progress', props.taskId, cacheDay.value).catch(() => {})
-		message.value = `${props.author} 的当天进展已保存；其他成员的进展未改动。`
+		savedSnapshot.value = JSON.stringify([editorContentSignature(body), submittedReferences])
+		if (unchanged.value) {
+			forgetRememberedTaskTraceDraft('progress', taskId, cache)
+			void deleteTaskTraceDraft('progress', taskId, cache).catch(() => {})
+		} else rememberTaskTraceDraft('progress', taskId, cache, {progress: progress.value, references: normalizeProgressReferences(references.value), images: []})
+		message.value = unchanged.value ? `${author} 的当天进展已保存；其他成员的进展未改动。` : '提交的进展已保存；仍有新修改尚未保存。'
 		emit('saved')
-	} catch {
-		message.value = '保存失败，内容已保留，请重试。'
+	} catch (cause) {
+		if (current()) message.value = taskSaveFailureMessage(cause)
 	} finally {
 		saving.value = false
 	}

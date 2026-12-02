@@ -37,3 +37,28 @@ describe('TaskTrace emergency drafts', () => {
 		await expect(readTaskTraceDraft('outstanding', 42, 'item')).resolves.toBeNull()
 	})
 })
+
+it('finishes an old cache write before removing the saved draft', async () => {
+	let release!: () => void
+	let remote: string | undefined
+	http.put.mockImplementation(async (_path, body) => { await new Promise<void>(resolve => {release = resolve}); remote = body.content })
+	http.delete.mockImplementation(async () => {remote = undefined})
+	http.get.mockImplementation(async () => ({data: {exists: !!remote, content: remote}}))
+	const writing = writeTaskTraceDraft('progress', 42, 'today', {progress: 'already submitted'})
+	await Promise.resolve(); await Promise.resolve()
+	const clearing = deleteTaskTraceDraft('progress', 42, 'today')
+	expect(http.delete).not.toHaveBeenCalled()
+	release()
+	await Promise.all([writing, clearing])
+	await expect(readTaskTraceDraft('progress', 42, 'today')).resolves.toBeNull()
+})
+it('lets a newer edit survive an earlier save cleanup', async () => {
+	http.put.mockResolvedValue({})
+	http.delete.mockResolvedValue({})
+	const clearing = deleteTaskTraceDraft('outstanding', 42, 'same')
+	const newer = writeTaskTraceDraft('outstanding', 42, 'same', {text: 'newer unsaved edit'})
+	await Promise.all([clearing, newer])
+	http.get.mockRejectedValue(new Error('offline'))
+	await expect(readTaskTraceDraft('outstanding', 42, 'same')).resolves.toEqual({text: 'newer unsaved edit'})
+	expect(http.delete.mock.invocationCallOrder[0]).toBeLessThan(http.put.mock.invocationCallOrder[0])
+})

@@ -412,6 +412,7 @@ const emit = defineEmits<{saved: [], busy: [value: boolean]}>()
 
 const items = ref<OutstandingItem[]>([])
 const drafts = reactive(new Map<string, Draft>())
+const retiredDrafts = new WeakSet<Draft>()
 const activeId = ref('')
 const showComposer = ref(false)
 const noteExpanded = ref(false)
@@ -604,10 +605,13 @@ function draftChanged(key: string, value: Draft) {
 }
 
 async function cacheDraft(key: string, value: Draft) {
+	const taskId = Number(key.slice(0, key.indexOf(':')))
+	const itemKey = cacheKey(key.slice(key.indexOf(':') + 1))
+	if (retiredDrafts.has(value)) return
 	const signature = draftSignature(value)
 	if (!draftChanged(key, value)) {
 		if (cachedSignatures.has(key)) {
-			await deleteTaskTraceDraft('outstanding', props.taskId, cacheKey(key.split(':').slice(1).join(':')))
+			await deleteTaskTraceDraft('outstanding', taskId, itemKey)
 			cachedSignatures.delete(key)
 		}
 		return
@@ -616,7 +620,9 @@ async function cacheDraft(key: string, value: Draft) {
 	const images = await Promise.all(value.images.map(async picture => picture.attachmentId
 		? {attachmentId: picture.attachmentId}
 		: {data: picture.file ? await fileAsDataUrl(picture.file) : picture.preview, name: picture.file?.name, type: picture.file?.type}))
-	await writeTaskTraceDraft('outstanding', props.taskId, cacheKey(key.split(':').slice(1).join(':')), {text: value.text, note: value.note, images, itemId: value.itemId, priority: value.priority})
+	if (retiredDrafts.has(value)) return
+	await writeTaskTraceDraft('outstanding', taskId, itemKey, {text: value.text, note: value.note, images, itemId: value.itemId, priority: value.priority})
+	if (!mounted || retiredDrafts.has(value) || draftSignature(value) !== signature) return
 	cachedSignatures.set(key, signature)
 	if (key === `${props.taskId}:${activeId.value}`) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
 }
@@ -671,8 +677,9 @@ function removeImage(index: number) {
 	if (picture?.file) URL.revokeObjectURL(picture.preview)
 }
 
-function clearDraft(key: string) {
+function clearDraft(key: string, keepCache = false) {
 	const saved = drafts.get(key)
+	if (saved && !keepCache) retiredDrafts.add(saved)
 	saved?.images.filter(picture => picture.file).forEach(picture => URL.revokeObjectURL(picture.preview))
 	drafts.delete(key)
 	cachedSignatures.delete(key)
@@ -857,7 +864,7 @@ async function save() {
 			emit('saved')
 			return
 		}
-		const savedNote = await persistProgressImages(savedDraft.note, taskId)
+		const savedNote = await persistProgressImages(savedDraft.note, taskId, html => { savedDraft.note = html })
 		for (const picture of savedDraft.images) {
 			if (picture.attachmentId) continue
 			if (!picture.file) continue
@@ -973,7 +980,7 @@ onBeforeUnmount(() => {
 	emit('busy', false)
 	++loadVersion
 	for (const id of completionTimers.keys()) clearCompletionTimer(id)
-	for (const key of drafts.keys()) clearDraft(key)
+	for (const key of drafts.keys()) clearDraft(key, true)
 })
 </script>
 

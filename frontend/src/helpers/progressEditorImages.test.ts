@@ -61,3 +61,23 @@ describe('progress editor images', () => {
 	})
 
 })
+
+it('reuses completed uploads after a later image fails', async () => {
+	const upload = vi.mocked(taskAttachmentsUpload)
+	upload.mockReset().mockResolvedValueOnce({data: {success: [{id: 51}]}} as never).mockRejectedValueOnce(new Error('second upload failed'))
+	let draft = '<p>start</p><img src="data:image/png;base64,AQID"><p>middle</p><img src="data:image/png;base64,BAUG"><p>end</p>'
+	await expect(persistProgressImages(draft, 8, html => {draft = html})).rejects.toThrow('second upload failed')
+	expect(draft).toContain('/api/v1/tasks/8/attachments/51')
+	expect(draft).toContain('data:image/png;base64,BAUG')
+	upload.mockResolvedValueOnce({data: {success: [{id: 52}]}} as never)
+	const saved = await persistProgressImages(draft, 8)
+	expect(upload).toHaveBeenCalledTimes(3)
+	expect(saved).toContain('/api/v1/tasks/8/attachments/51')
+	expect(saved).toContain('/api/v1/tasks/8/attachments/52')
+	expect(saved).toContain('<p>middle</p>')
+})
+it('uploads repeated staged image data only once', async () => {
+	vi.mocked(taskAttachmentsUpload).mockReset().mockResolvedValue({data: {success: [{id: 53}]}} as never)
+	await persistProgressImages('<img src="data:image/png;base64,AQID"><p>text</p><img src="data:image/png;base64,AQID">', 8)
+	expect(taskAttachmentsUpload).toHaveBeenCalledOnce()
+})
