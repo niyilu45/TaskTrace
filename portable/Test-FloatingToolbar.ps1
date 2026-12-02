@@ -23,6 +23,7 @@ internal sealed partial class FloatingWindow {
         toolbar.Controls.Add(new Button{Text="网页界面",AutoSize=true});toolbar.Controls.Add(new Button{Text="简洁模式",AutoSize=true});toolbar.Controls.Add(new Button{Text="排序方式",AutoSize=true});
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         for(int row=0;row<6;row++)content.RowStyles.Add(new RowStyle(row==3?SizeType.Percent:row==2?SizeType.AutoSize:SizeType.Absolute,row==3?100:0));
+        InitializePriorityChoice(entryPriority,defaultPriority);addRow=TaskCreationRow(entry,entryPriority,"新事项名称","添加事项",delegate{});addRow.Visible=false;InitializeNewTaskEntryDismissal();content.Controls.Add(addRow,0,1);
         searchRow=CreateFilterRow();content.Controls.Add(searchRow,0,2);content.Controls.Add(taskSurface,0,3);content.Controls.Add(status,0,5);InitializeStatusRow();Controls.Add(content);Controls.Add(toolbar);
         tasks.ContextMenuStrip=new ContextMenuStrip();taskSurface.Bind(tasks);tasks.Nodes.Add(new TaskNode("1. [P7] 标题栏与筛选测试任务"){Tag=1L});
         tray.ContextMenuStrip=new ContextMenuStrip();tray.ContextMenuStrip.Items.Add("Fixture");InitializeEdgeHide(tray.ContextMenuStrip);InitializeSimpleModeRecovery(tray.ContextMenuStrip);InitializeStartWithWindows(tray.ContextMenuStrip);InitializeCaptionSettings();
@@ -34,6 +35,30 @@ internal sealed partial class FloatingWindow {
     internal static void RunHeaderTests(string directory) {
         using(var window=new FloatingWindow(directory)) {
             window.Show();Application.DoEvents();window.UpdateSearchCount(100,100);
+            Action<Control> outsideClick=delegate(Control target){var message=Message.Create(target.Handle,0x201,IntPtr.Zero,IntPtr.Zero);if(Application.FilterMessage(ref message))throw new Exception("New item dismissal consumed the original click");};
+            window.ShowNewTaskEditor();outsideClick(window.entry);Application.DoEvents();
+            outsideClick(window.entryPriority);Application.DoEvents();
+            outsideClick(window.addRow.Controls.OfType<Label>().First());Application.DoEvents();
+            outsideClick(window.newTaskButton);Application.DoEvents();
+            if(!window.addRow.Visible)throw new Exception("Clicking inside the new item row dismissed it");
+            outsideClick(window.status);Application.DoEvents();
+            if(window.addRow.Visible || window.content.RowStyles[1].Height!=0 || window.newTaskEntryClickFilter!=null)throw new Exception("Clicking a non-focusable outside label did not hide the empty row and release its filter");
+            window.ShowNewTaskEditor();window.entry.Text="保留尚未保存的新事项";outsideClick(window.taskSurface);Application.DoEvents();
+            window.OnDeactivate(EventArgs.Empty);Application.DoEvents();
+            if(!window.addRow.Visible || window.entry.Text!="保留尚未保存的新事项")throw new Exception("An outside click or window switch discarded entered text");
+            window.entry.Clear();window.entryPriority.SelectedIndex=(window.defaultPriority+1)%10;outsideClick(window.search);Application.DoEvents();
+            if(!window.addRow.Visible)throw new Exception("A priority-only edit was discarded");
+            window.entryPriority.SelectedIndex=window.defaultPriority;outsideClick(window.search);window.entry.Text="点击之后继续输入";Application.DoEvents();
+            if(!window.addRow.Visible || window.entry.Text!="点击之后继续输入")throw new Exception("Deferred dismissal discarded newly entered text");
+            window.entry.Clear();outsideClick(window.status);window.ShowNewTaskEditor();Application.DoEvents();
+            if(!window.addRow.Visible)throw new Exception("A stale outside click dismissed a reopened editor");
+            window.busy=true;outsideClick(window.status);Application.DoEvents();window.busy=false;
+            if(!window.addRow.Visible)throw new Exception("Dismissal interfered with an active operation");
+            window.entry.Text="  ";window.OnDeactivate(EventArgs.Empty);Application.DoEvents();
+            if(window.addRow.Visible)throw new Exception("Switching windows did not hide an unchanged blank item");
+            window.ShowNewTaskEditor();outsideClick(window.taskSurface);Application.DoEvents();
+            if(window.addRow.Visible)throw new Exception("Clicking the task list did not dismiss the empty row");
+            Console.WriteLine("PASS empty new-item dismissal: inside controls preserved; outside label/task list and deactivation hide; text and priority drafts preserved; stale callbacks ignored; message filter released.");
             foreach(int width in new[]{640,350}) {
                 window.Width=width;Application.DoEvents();window.SyncCaptionSettings();
                 var bounds=window.CaptionSettingsBounds();
@@ -130,6 +155,7 @@ $sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Floating*.cs' | F
 if($LASTEXITCODE -ne 0){throw 'Toolbar tests failed to compile.'}
 $stdout=Join-Path $testRoot 'results.txt';$stderr=Join-Path $testRoot 'errors.txt'
 $process=Start-Process -FilePath $binary -ArgumentList ('"'+$testRoot+'"') -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+$null=$process.Handle
 if(!$process.WaitForExit(45000)){$process.Kill();throw 'Toolbar tests timed out.'}
 $process.WaitForExit();$process.Refresh()
 Get-Content -LiteralPath $stdout

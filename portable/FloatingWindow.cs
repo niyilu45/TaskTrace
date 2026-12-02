@@ -197,6 +197,7 @@ internal sealed partial class FloatingWindow : Form {
         addRow = TaskCreationRow(entry, entryPriority, "新事项名称", "添加事项", async delegate { await AddTask(); });
         AddBulkButton(addRow,async delegate{await ShowBulkRootTasks();});
         addRow.Visible=false;
+        InitializeNewTaskEntryDismissal();
         content.Controls.Add(addRow, 0, 1);
         searchRow=CreateFilterRow();
         content.Controls.Add(searchRow, 0, 2);
@@ -454,11 +455,14 @@ internal sealed partial class FloatingWindow : Form {
     void ShowNewTaskEditor() {
         if(simpleMode || closing || IsDisposed)return;
         if(collapsed)ToggleFold();
+        newTaskEntryGeneration++;
         addRow.Visible=true;content.RowStyles[1].Height=70;RefreshFullLayout();
         if(IsHandleCreated)FloatingUi.Post(this,new Action(delegate {if(!closing && addRow.Visible)entry.Focus();}));
     }
     void HideNewTaskEditor() {
         if(addRow==null)return;
+        newTaskEntryGeneration++;
+        DisposeNewTaskEntryDismissal();
         entry.Clear();entryPriority.SelectedIndex=defaultPriority;addRow.Visible=false;content.RowStyles[1].Height=0;RefreshFullLayout();
     }
     void ApplyTaskTreeLayout() {
@@ -1544,5 +1548,5 @@ internal sealed partial class FloatingWindow : Form {
         } catch(Exception e) { File.WriteAllText(Path.Combine(data, "floating-test.txt"), "FAIL: " + e); Environment.ExitCode = 1; }
         finally { allowExit = true; Close(); }
     }
-    protected override void Dispose(bool disposing) { if(disposing) { DisposeEdgeHide(); DisposeAutoRefresh(); timer.Dispose(); hoverTimer.Dispose(); progressTip.Dispose(); tray.Dispose(); DisposeUpdateNotifications(); http.Dispose(); markdownExportHttp.Dispose(); } base.Dispose(disposing); }
+    protected override void Dispose(bool disposing) { if(disposing) { DisposeNewTaskEntryDismissal(); DisposeEdgeHide(); DisposeAutoRefresh(); timer.Dispose(); hoverTimer.Dispose(); progressTip.Dispose(); tray.Dispose(); DisposeUpdateNotifications(); http.Dispose(); markdownExportHttp.Dispose(); } base.Dispose(disposing); }
 }
