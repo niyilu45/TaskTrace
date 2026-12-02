@@ -1,5 +1,5 @@
 param(
-    [string]$Version = 'v1.0.13',
+    [string]$Version = 'v1.0.14',
     [string]$Archive = 'Releases/TaskTrace-local-windows-x64.zip',
     [string]$Notes = 'Releases/RELEASE-NOTES.md'
 )
