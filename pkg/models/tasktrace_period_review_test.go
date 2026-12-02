@@ -53,6 +53,39 @@ func TestTaskTracePeriodReview(t *testing.T) {
 		require.NotContains(t, report.Markdown, text)
 	}
 	require.Empty(t, report.Warnings)
+	for _, hideTime := range []bool{false, true} {
+		for _, hideNotes := range []bool{false, true} {
+			filtered := &TaskTracePeriodReview{ProjectIDs: []int64{1}, From: from, Until: until, HideSaveTime: hideTime, HideOutstandingNotes: hideNotes}
+			require.NoError(t, filtered.ReadOne(s, actor))
+			require.Equal(t, report.TaskCount, filtered.TaskCount)
+			require.Equal(t, report.ChangeCount, filtered.ChangeCount)
+			row := filtered.Projects[0].Tasks[0]
+			for _, output := range []string{row.Progress, filtered.Markdown} {
+				require.Contains(t, output, "2026-10-01", "the progress date is retained")
+				require.Contains(t, output, "final progress")
+				require.Contains(t, output, "other member progress")
+				if hideTime {
+					require.Contains(t, output, "保存日期：2026-10-10")
+					require.NotContains(t, output, "保存时间：")
+					require.NotContains(t, output, "02:00")
+				} else {
+					require.Contains(t, output, "保存时间：2026-10-10 02:00")
+				}
+			}
+			for _, output := range []string{row.Outstanding, filtered.Markdown} {
+				require.Contains(t, output, "Latest issue title")
+				if hideNotes {
+					require.NotContains(t, output, "latest note after period")
+					require.NotContains(t, output, "备注")
+				} else {
+					require.Contains(t, output, "latest note after period")
+				}
+			}
+		}
+	}
+	// Rebuilding the original report proves hiding is read-only.
+	require.NoError(t, report.ReadOne(s, actor))
+	require.Contains(t, report.Markdown, "latest note after period")
 	empty := &TaskTracePeriodReview{ProjectIDs: []int64{1}, From: until, Until: until.Add(time.Second)}
 	require.NoError(t, empty.ReadOne(s, actor))
 	require.Equal(t, 3, empty.ChangeCount, "one progress entry and two unfinished items are included")
@@ -177,6 +210,17 @@ func TestTaskTracePeriodReviewLatestOutstanding(t *testing.T) {
 	require.Contains(t, report.Markdown, "<strong>【新增】</strong>")
 	require.Contains(t, report.Markdown, "Latest memo")
 	require.Contains(t, report.Markdown, image)
+	report.HideOutstandingNotes = true
+	require.NoError(t, report.ReadOne(s, actor))
+	require.Equal(t, 4, report.ChangeCount)
+	for _, output := range []string{report.Projects[0].Tasks[0].Outstanding, report.Markdown} {
+		require.Contains(t, output, "Latest title")
+		require.Contains(t, output, "【新增】")
+		require.Contains(t, output, "Finished title")
+		require.NotContains(t, output, "Latest memo")
+		require.NotContains(t, output, image)
+		require.NotContains(t, output, "After picture")
+	}
 }
 
 //nolint:gosmopolitan // Period flags are persisted Chinese UI labels.
@@ -347,4 +391,24 @@ func TestTaskTracePeriodReviewMarkdownTable(t *testing.T) {
 	for _, text := range []string{"Task &#124; title", "<p>First paragraph</p>", "<strong>paragraph</strong>", "<ol>", "<strong>【新增】</strong>", image, "☑ Done", "☐ Open", "code &#124; value&#10;next line"} {
 		require.Contains(t, row, text)
 	}
+}
+
+//nolint:gosmopolitan // Report input retains the saved Chinese daily-progress label.
+func TestTaskTracePeriodReviewSkipsHiddenNoteImages(t *testing.T) {
+	from := time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC)
+	report := &TaskTracePeriodReview{From: from, Until: from.AddDate(0, 0, 7), HideOutstandingNotes: true}
+	comments := []*TaskComment{
+		{ID: 1, Comment: `<h3>每日进展 · 2026-10-10</h3><p>progress image</p><img src="progress.png">`, Created: from, Updated: from},
+		{ID: 2, Comment: `<h3 data-tasktrace-comment-type="outstanding">list</h3><ul><li data-id="item"><p>Visible title</p><img src="title.png"><aside data-tasktrace-outstanding-note="true" hidden><p>Hidden memo</p><img src="missing-note.png"></aside></li></ul>`, Created: from, Updated: from},
+	}
+	entries, err := report.collectEntries(comments, func(body string) (string, error) {
+		require.NotContains(t, body, "missing-note.png", "hidden note attachments must not be loaded")
+		return body, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	require.Contains(t, entries[0].body, "progress.png")
+	require.Contains(t, entries[1].body, "Visible title")
+	require.Contains(t, entries[1].body, "title.png")
+	require.NotContains(t, entries[1].body, "Hidden memo")
 }

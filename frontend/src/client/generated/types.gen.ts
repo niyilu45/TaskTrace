@@ -8927,6 +8927,10 @@ export type ProjectTasksListData = {
     };
     query?: {
         /**
+         * Return only the fields needed by the TaskTrace floating task list. Related tasks carry only parent IDs.
+         */
+        tasktrace_summary?: boolean;
+        /**
          * 1-based page number.
          */
         page?: number;
@@ -10226,6 +10230,10 @@ export type TasksListData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Return only the fields needed by the TaskTrace floating task list.
+         */
+        tasktrace_summary?: boolean;
         /**
          * 1-based page number.
          */
@@ -11952,6 +11960,14 @@ export type TasktracePeriodReviewData = {
          * Exclusive next-day start with UTC offset.
          */
         until: string;
+        /**
+         * Show the save date without the time of day in both the report and Markdown export.
+         */
+        hide_save_time?: boolean;
+        /**
+         * Omit outstanding item notes and their images from both the report and Markdown export.
+         */
+        hide_outstanding_notes?: boolean;
     };
     url: '/tasktrace/review';
 };
@@ -12327,7 +12343,12 @@ export type TasktraceTeamPermissionsConfigureResponse = TasktraceTeamPermissions
 export type TasktraceTeamSyncData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Return only synchronization results for the desktop client, without reloading notifications or profiles.
+         */
+        compact?: boolean;
+    };
     url: '/tasktrace/team/sync';
 };
 

@@ -212,7 +212,7 @@ async function load() {
 		const projectIds = String(route.query.projects || '').split(',').map(Number)
 		const from = String(route.query.from || ''), until = String(route.query.until || '')
 		if (projectIds.some(id => !Number.isSafeInteger(id) || id < 1) || !from || !until) throw new Error('范围无效')
-		const {data} = await tasktracePeriodReview({throwOnError: true, query: {projects: projectIds, from, until}, querySerializer: {array: {explode: false, style: 'form'}}, signal: request.signal})
+		const {data} = await tasktracePeriodReview({throwOnError: true, query: {projects: projectIds, from, until, hide_save_time: route.query.hide_save_time === 'true', hide_outstanding_notes: route.query.hide_outstanding_notes === 'true'}, querySerializer: {array: {explode: false, style: 'form'}}, signal: request.signal})
 		const rendered = await Promise.all((data.projects || []).map(async project => ({
 			...project,
 			tasks: await Promise.all((project.tasks || []).map(async task => ({
@@ -236,7 +236,7 @@ async function save() {
 	catch (error) {saveMessage.value = error instanceof Error && error.name === 'AbortError' ? '已取消导出。' : `导出失败：${error instanceof Error ? error.message : '请重试。'}`}
 	finally {saving.value = false}
 }
-watch(() => [route.query.projects, route.query.from, route.query.until], load, {immediate: true})
+watch(() => [route.query.projects, route.query.from, route.query.until, route.query.hide_save_time, route.query.hide_outstanding_notes], load, {immediate: true})
 onBeforeUnmount(() => controller?.abort())
 </script>
 

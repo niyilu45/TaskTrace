@@ -18,18 +18,20 @@ import (
 
 // TaskTracePeriodReview builds a read-only report from persisted progress and activity.
 type TaskTracePeriodReview struct {
-	ProjectIDs      []int64                  `json:"-"`
-	From            time.Time                `json:"-"`
-	Until           time.Time                `json:"-"`
-	Filename        string                   `json:"filename" readOnly:"true"`
-	Markdown        string                   `json:"markdown" readOnly:"true"`
-	Warnings        []string                 `json:"warnings" readOnly:"true"`
-	TaskCount       int                      `json:"task_count" readOnly:"true"`
-	ChangeCount     int                      `json:"change_count" readOnly:"true"`
-	Projects        []TaskTraceReviewProject `json:"projects" readOnly:"true"`
-	projects        map[int64]*Project
-	web.CRUDable    `json:"-" xorm:"-"`
-	web.Permissions `json:"-" xorm:"-"`
+	ProjectIDs           []int64                  `json:"-"`
+	From                 time.Time                `json:"-"`
+	Until                time.Time                `json:"-"`
+	HideSaveTime         bool                     `json:"-"`
+	HideOutstandingNotes bool                     `json:"-"`
+	Filename             string                   `json:"filename" readOnly:"true"`
+	Markdown             string                   `json:"markdown" readOnly:"true"`
+	Warnings             []string                 `json:"warnings" readOnly:"true"`
+	TaskCount            int                      `json:"task_count" readOnly:"true"`
+	ChangeCount          int                      `json:"change_count" readOnly:"true"`
+	Projects             []TaskTraceReviewProject `json:"projects" readOnly:"true"`
+	projects             map[int64]*Project
+	web.CRUDable         `json:"-" xorm:"-"`
+	web.Permissions      `json:"-" xorm:"-"`
 }
 type TaskTraceReviewProject struct {
 	ID    int64                 `json:"id"`
@@ -285,7 +287,11 @@ func (r *TaskTracePeriodReview) ReadOne(s *xorm.Session, a web.Auth) error {
 				continue
 			}
 			var entry strings.Builder
-			fmt.Fprintf(&entry, "#### %s\n\n保存时间：%s", e.label, e.when.In(r.From.Location()).Format("2006-01-02 15:04"))
+			if r.HideSaveTime {
+				fmt.Fprintf(&entry, "#### %s\n\n保存日期：%s", e.label, e.when.In(r.From.Location()).Format("2006-01-02"))
+			} else {
+				fmt.Fprintf(&entry, "#### %s\n\n保存时间：%s", e.label, e.when.In(r.From.Location()).Format("2006-01-02 15:04"))
+			}
 			if e.author != "" {
 				entry.WriteString(" · " + taskTraceReviewText(e.author))
 			}
@@ -456,12 +462,14 @@ func (r *TaskTracePeriodReview) collectEntries(comments []*TaskComment, convert 
 		if err != nil {
 			return nil, err
 		}
-		memo, err := convert(note)
-		if err != nil {
-			return nil, err
-		}
-		if memo != "" {
-			body += "\n\n**备注**\n\n" + memo
+		if !r.HideOutstandingNotes {
+			memo, err := convert(note)
+			if err != nil {
+				return nil, err
+			}
+			if memo != "" {
+				body += "\n\n**备注**\n\n" + memo
+			}
 		}
 		if len(selected.flags) > 0 {
 			body = strings.Join(selected.flags, " ") + " " + body

@@ -90,6 +90,20 @@
 						></label>
 					</div>
 				</fieldset>
+				<fieldset>
+					<legend>显示选项</legend>
+					<label class="choice"><input
+						v-model="hideSaveTime"
+						type="checkbox"
+					>隐藏保存具体时间（仅显示日期）</label>
+					<label class="choice"><input
+						v-model="hideOutstandingNotes"
+						type="checkbox"
+					>隐藏遗留事项备注</label>
+					<p class="help">
+						仅影响本次回顾网页及 Markdown 导出，原始内容保持不变。
+					</p>
+				</fieldset>
 				<p class="help">
 					仅展示周期内每日进展或遗留事项有变化的任务；遗留事项标注新增、完成及改动，不显示周期外已完成的事项。包含开始、结束当天；在新标签页查看并导出 Markdown。
 				</p>
@@ -115,17 +129,18 @@ import {reviewDefaults, reviewRange} from '@/helpers/periodReview'
 const store = useProjectStore(), router = useRouter(), id = useId()
 const open = ref(false), error = ref(''), selected = ref<number[]>([])
 const range = ref(reviewDefaults())
+const hideSaveTime = ref(false), hideOutstandingNotes = ref(false)
 watch([selected, range], () => {error.value = ''}, {deep: true})
 const projects = computed(() => store.projectsArray.filter(project => project.id > 0))
 const allSelected = computed(() => projects.value.length > 0 && selected.value.length === projects.value.length)
 function selectAll(checked: boolean) {selected.value = checked ? projects.value.map(project => project.id) : []}
-function show() {selectAll(true); range.value = reviewDefaults(); error.value = ''; open.value = true}
+function show() {selectAll(true); range.value = reviewDefaults(); hideSaveTime.value = false; hideOutstandingNotes.value = false; error.value = ''; open.value = true}
 function view() {
 	error.value = ''
 	try {
 		if (!selected.value.length) throw new Error('请至少选择一个项目。')
 		const dates = reviewRange(range.value)
-		const href = router.resolve({name: 'tasktrace.review', query: {...dates, projects: selected.value.join(',')}}).href
+		const href = router.resolve({name: 'tasktrace.review', query: {...dates, projects: selected.value.join(','), hide_save_time: hideSaveTime.value ? 'true' : undefined, hide_outstanding_notes: hideOutstandingNotes.value ? 'true' : undefined}}).href
 		const tab = window.open(href, '_blank')
 		if (!tab) throw new Error('浏览器阻止了新标签页，请允许弹出窗口后重试。')
 		tab.opener = null
