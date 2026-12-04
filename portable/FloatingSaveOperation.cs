@@ -6,6 +6,11 @@ using System.Threading;
 using System.Threading.Tasks;
 
 internal sealed partial class FloatingWindow {
+    sealed class FloatingApiException : Exception {
+        internal readonly int Status;
+        internal readonly string Method,Path;
+        internal FloatingApiException(int status,string method,string path,string message):base(message){Status=status;Method=method;Path=path;}
+    }
     readonly AsyncLocal<FloatingSaveOperation> saveOperationContext=new AsyncLocal<FloatingSaveOperation>();
     TimeSpan floatingSaveTimeout=TimeSpan.FromSeconds(45);
     sealed class FloatingSaveOperation : IDisposable {

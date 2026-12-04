@@ -95,26 +95,13 @@ func ExchangeToken(ctx context.Context, req *TokenRequest, deviceInfo, ipAddress
 	}
 }
 
-// consumeAuthorizationCode commits in its own transaction so a rollback during
-// validation cannot resurrect the code.
+// The model's atomic DELETE checks affected rows, so exactly one caller can
+// consume a code. Autocommit keeps that deletion durable on validation failure
+// and avoids upgrading a stale SQLite read snapshot during concurrent writes.
 func consumeAuthorizationCode(code string) (*models.OAuthCode, error) {
-	s := db.NewSession()
+	s := db.NewAutocommitSession()
 	defer s.Close()
-
-	oauthCode, err := models.GetAndDeleteOAuthCode(s, code)
-	if err != nil {
-		// An expired code is deleted before the error is returned.
-		if commitErr := s.Commit(); commitErr != nil {
-			log.Errorf("Could not commit authorization code deletion: %s", commitErr)
-		}
-		return nil, err
-	}
-
-	if err := s.Commit(); err != nil {
-		return nil, err
-	}
-
-	return oauthCode, nil
+	return models.GetAndDeleteOAuthCode(s, code)
 }
 
 func exchangeAuthorizationCode(ctx context.Context, req *TokenRequest, deviceInfo, ipAddress string) (*TokenResponse, error) {

@@ -26,7 +26,8 @@ using System.Windows.Forms;
 sealed class BrowserHttp : HttpMessageHandler {
     readonly JavaScriptSerializer json=new JavaScriptSerializer();
     readonly Dictionary<string,string> challenges=new Dictionary<string,string>();
-    internal int Authorizations,Exchanges,Renewals;
+    internal int Authorizations,Exchanges,Renewals,AuthorizeFailures,ExchangeFailures;
+    internal bool DenyAuthorize;
     internal bool RejectDesktop,Hang,BadState,BadPair,FailExchange;
     internal TaskCompletionSource<bool> Hold,AuthorizeStarted;
     HttpResponseMessage Reply(object value,HttpStatusCode code=HttpStatusCode.OK){return new HttpResponseMessage(code){Content=new StringContent(json.Serialize(value),Encoding.UTF8,"application/json")};}
@@ -36,7 +37,10 @@ sealed class BrowserHttp : HttpMessageHandler {
         switch(request.RequestUri.AbsolutePath) {
             case "/api/v2/oauth/authorize":
                 if(RejectDesktop){RejectDesktop=false;return Reply(new {},HttpStatusCode.Unauthorized);}
-                Authorizations++;if(AuthorizeStarted!=null){AuthorizeStarted.TrySetResult(true);AuthorizeStarted=null;}
+                Authorizations++;
+                if(AuthorizeFailures>0){AuthorizeFailures--;return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);}
+                if(DenyAuthorize)return Reply(new {detail="forbidden"},HttpStatusCode.Forbidden);
+                if(AuthorizeStarted!=null){AuthorizeStarted.TrySetResult(true);AuthorizeStarted=null;}
                 if(Hang)await Task.Delay(Timeout.Infinite,cancellation);
                 if(Hold!=null){var wait=Hold;Hold=null;await wait.Task;}
                 Check((string)body["response_type"]=="code" && (string)body["code_challenge_method"]=="S256","Missing PKCE authorization");
@@ -55,6 +59,7 @@ sealed class BrowserHttp : HttpMessageHandler {
                 using(var hash=SHA256.Create())challenge=Convert.ToBase64String(hash.ComputeHash(Encoding.ASCII.GetBytes(verifier))).TrimEnd('=').Replace('+','-').Replace('/','_');
                 Check(verifier.Length==43 && challenge==challenges[(string)body["code"]],"PKCE verifier mismatch");
                 challenges.Remove((string)body["code"]);
+                if(ExchangeFailures>0){ExchangeFailures--;return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);}
                 return BadPair?Reply(new {access_token="invalid"}):Reply(new {access_token="browser."+Exchanges+".signature",refresh_token="browser-refresh-"+Exchanges});
             default: throw new Exception("Browser launch issued an unrelated/undo request: "+request.RequestUri.AbsolutePath);
         }
@@ -95,9 +100,17 @@ internal sealed partial class FloatingWindow {
             fake.RejectDesktop=true;await window.OpenFull();
             CheckBrowser(fake.Renewals==1 && window.token=="renewed-desktop" && window.refresh=="renewed-desktop-refresh","Expired desktop token was not refreshed before browser authorization");
             Console.WriteLine("PASS expired desktop authentication refresh followed by a separate browser session.");
+            before=launched.Count;requests=fake.Authorizations;fake.AuthorizeFailures=1;
+            await window.OpenFull();CheckBrowser(launched.Count==before+1 && fake.Authorizations==requests+2,"A transient authorize 500 did not recover once");
+            before=launched.Count;requests=fake.Authorizations;int exchanges=fake.Exchanges;fake.ExchangeFailures=1;
+            await window.OpenFull();CheckBrowser(launched.Count==before+1 && fake.Authorizations==requests+2 && fake.Exchanges==exchanges+2,"An exchange 500 reused the consumed code instead of restarting PKCE");
+            before=launched.Count;requests=fake.Authorizations;fake.DenyAuthorize=true;
+            await window.OpenFull();CheckBrowser(launched.Count==before && fake.Authorizations==requests+1 && window.lastError.Contains("HTTP 403") && window.lastError.Contains("/api/v2/oauth/authorize"),"Permission failure was retried or lost its HTTP diagnostic");fake.DenyAuthorize=false;
+            Console.WriteLine("PASS transient authorize/exchange 500 recovery, fresh codes after consumption, no retry on permission denial and endpoint/status diagnostics.");
             fake.BadState=true;before=launched.Count;await window.OpenFull();CheckBrowser(launched.Count==before && !window.browserOpening && window.lastError.Contains("授权"),"Invalid authorization launched a browser or retained busy state");fake.BadState=false;
             fake.BadPair=true;await window.OpenFull();CheckBrowser(launched.Count==before && window.lastError.Contains("登录信息"),"Invalid token response launched a browser");fake.BadPair=false;
             fake.FailExchange=true;await window.OpenFull();CheckBrowser(launched.Count==before && window.lastError.Contains("fixture service unavailable"),"Exchange failure launched an unauthenticated browser");fake.FailExchange=false;
+            CheckBrowser(window.lastError.Contains("HTTP 503") && window.lastError.Contains("已尝试 3 次") && window.lastError.Contains("/api/v2/oauth/token"),"Persistent service failure lacked bounded attempt/status/path details");
             fake.Hang=true;window.browserLaunchTimeout=TimeSpan.FromMilliseconds(120);var clock=Stopwatch.StartNew();await window.OpenFull();
             CheckBrowser(clock.Elapsed<TimeSpan.FromSeconds(3) && !window.browserOpening && window.lastError.Contains("超时"),"Unresponsive service left browser launch stuck");fake.Hang=false;window.browserLaunchTimeout=TimeSpan.FromSeconds(20);
             await window.OpenFull();CheckBrowser(launched.Count==before+1,"Browser launch could not retry after failure/timeout");

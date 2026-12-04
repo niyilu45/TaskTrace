@@ -101,22 +101,18 @@ func Authorize(req *AuthorizeRequest, userID int64) (*AuthorizeResponse, error) 
 		return nil, &models.ErrOAuthMissingPKCE{}
 	}
 
-	s := db.NewSession()
+	// Only the code INSERT needs a write transaction. A preceding user read
+	// must not pin a WAL snapshot that a background writer can invalidate.
+	s := db.NewAutocommitSession()
 	defer s.Close()
 
 	fullUser, err := user.GetUserByID(s, userID)
 	if err != nil {
-		_ = s.Rollback()
 		return nil, err
 	}
 
 	code, err := models.CreateOAuthCode(s, fullUser.ID, req.ClientID, req.RedirectURI, req.CodeChallenge, req.CodeChallengeMethod)
 	if err != nil {
-		_ = s.Rollback()
-		return nil, err
-	}
-
-	if err := s.Commit(); err != nil {
 		return nil, err
 	}
 

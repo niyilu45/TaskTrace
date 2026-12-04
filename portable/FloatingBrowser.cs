@@ -57,6 +57,22 @@ internal sealed partial class FloatingWindow {
         // to run migrations against the live database and race with regular saves.
         // Each exchange creates its own refresh family, separate from the tray.
         using(var operation=new FloatingSaveOperation(this,browserLaunchTimeout)) {
+            for(int attempt=0;;attempt++) {
+                try {return await CreateBrowserSession(origin);}
+                catch(FloatingApiException error) {
+                    bool transient=error.Status==500 || error.Status==502 || error.Status==503 || error.Status==504;
+                    if(!transient || attempt>=2) {
+                        string phase=error.Path=="/oauth/authorize"?"生成网页登录授权":"交换网页登录会话";
+                        throw new InvalidOperationException("本机服务"+phase+"失败（HTTP "+error.Status+"，已尝试 "+(attempt+1)+" 次）。\r\n失败请求："+error.Method+" /api/v2"+error.Path+"\r\n服务端原因记录在数据目录的 server.log。",error);
+                    }
+                }
+                // An exchange may have consumed its code before returning 500.
+                // Restart PKCE with a new code; never replay a consumed code.
+                await Task.Delay(150*(attempt+1),SaveCancellation);
+            }
+        }
+    }
+    async Task<string> CreateBrowserSession(Uri origin) {
             var random=new byte[32];
             using(var generator=RandomNumberGenerator.Create())generator.GetBytes(random);
             string verifier=BrowserBase64Url(random),challenge;
@@ -71,7 +87,6 @@ internal sealed partial class FloatingWindow {
             if(String.IsNullOrWhiteSpace(access) || access.Split('.').Length!=3 || String.IsNullOrWhiteSpace(renewal))
                 throw new InvalidOperationException("本机服务未返回有效的网页登录信息，请重试。");
             return json.Serialize(new {token=access,refresh_token=renewal});
-        }
     }
     async Task TestBrowserSession() {
         string desktopToken=token,desktopRefresh=refresh;

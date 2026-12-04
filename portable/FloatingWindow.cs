@@ -545,7 +545,7 @@ internal sealed partial class FloatingWindow : Form {
                         ? "当前不具备写权限，修改已保留。所属人开放写权限后无需关闭窗口，直接重试保存即可。"
                         : "操作未保存（" + (int)response.StatusCode + "），请刷新后重试。";
                     message=ApiFailureMessage(response.StatusCode,path,responseBody,message);
-                    throw new Exception(message);
+                    throw new FloatingApiException((int)response.StatusCode,method,path,message);
                 }
                 var result = ReadObject(responseBody);
                 if(recordUndo) await RefreshUndo();
