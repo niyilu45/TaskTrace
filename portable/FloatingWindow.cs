@@ -522,7 +522,7 @@ internal sealed partial class FloatingWindow : Form {
             string requestToken = token;
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", requestToken);
             bool teamSync=path=="/tasktrace/team/sync" || path.StartsWith("/tasktrace/team/sync?",StringComparison.Ordinal);
-            bool recordUndo = undoRecording && method != "GET" && path != "/tasktrace/undo" && !teamSync && !path.StartsWith("/tasktrace/exports/", StringComparison.Ordinal);
+            bool recordUndo = undoRecording && method != "GET" && path != "/tasktrace/undo" && !teamSync && !path.StartsWith("/tasktrace/exports/", StringComparison.Ordinal) && !path.StartsWith("/oauth/", StringComparison.Ordinal);
             if(recordUndo) { request.Headers.Add("X-TaskTrace-Undo", "1"); if(undoGroup != null) request.Headers.Add("X-TaskTrace-Undo-Group", undoGroup); }
             if(body != null) request.Content = new StringContent(json.Serialize(body), Encoding.UTF8, method == "PATCH" ? "application/merge-patch+json" : "application/json");
             using(var response = await SendLocalRequest(path == "/tasktrace/exports/markdown" ? markdownExportHttp : teamSync ? teamSyncHttp : http,request,path == "/tasktrace/exports/markdown" ? (TimeSpan?)TimeSpan.FromMinutes(10) : teamSync ? TimeSpan.FromSeconds(90) : (TimeSpan?)null)) {
@@ -1096,26 +1096,6 @@ internal sealed partial class FloatingWindow : Form {
         try {await UpdateOutstandingState(leaf.TaskId,leaf.Id,done,null);await LoadTasks();}
         catch(Exception e){Error(e);}finally{SetBusy(false);timer.Start();}
     }
-    async Task OpenFull() {
-        if(busy || closing) return; SetBusy(true);
-        string step = "准备浏览器工作区";
-        try {
-            string browserSession = await PrepareBrowserSession();
-            step = "打开系统默认浏览器，请检查 Windows 默认浏览器设置";
-            Process.Start(new ProcessStartInfo(url + "/#tasktrace-local=" + Uri.EscapeDataString(browserSession)) { UseShellExecute = true });
-        } catch(Exception e) { Error(new Exception(step + "失败。悬浮窗仍可继续使用。", e)); ShowErrorDetails(); } finally { SetBusy(false); }
-    }
-    async Task<string> PrepareBrowserSession() {
-            // Each browser launch gets its own refresh family, independent of this window.
-            string file = Path.Combine(data, "browser-session.json");
-            var info = new ProcessStartInfo(Path.Combine(root, "TaskTrace-server.exe"), "--config \"" + Path.Combine(data, "local-config.yml") + "\" tasktrace-local-session --output \"" + file + "\" --user-id " + File.ReadAllText(Path.Combine(data, "local-user-id.txt")).Trim()) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            using(var process = Process.Start(info)) {
-                var output = process.StandardOutput.ReadToEndAsync(); var error = process.StandardError.ReadToEndAsync();
-                await Task.Run(delegate { process.WaitForExit(); }); await Task.WhenAll(output, error);
-                if(process.ExitCode != 0) throw new Exception("无法打开工作区，请重启后重试。");
-            }
-            return File.ReadAllText(file);
-    }
     string lastError = "";
     void ShowErrorDetails() {
         if(String.IsNullOrEmpty(lastError)) return;
@@ -1311,6 +1291,7 @@ internal sealed partial class FloatingWindow : Form {
         try {
             if(Environment.GetEnvironmentVariable("TASKTRACE_FLOATING_SYNC_TEST")=="1") {
                 await TestAutoRefresh();
+                await TestBrowserSession();
                 File.WriteAllText(Path.Combine(data,"floating-test.txt"),"PASS: focused floating synchronization tests");
                 return;
             }
@@ -1513,12 +1494,7 @@ internal sealed partial class FloatingWindow : Form {
                 search.Text = "分页验收事项 50"; page = 1; await Reload(); if(tasks.Nodes.Count != 1) throw new Exception("Search failed");
             }
             { foreach(long testId in ids) await Api("DELETE", "/tasks/" + testId, null); search.Clear(); page = 1; }
-            string browserSession = await PrepareBrowserSession();
-            var browserPair = ReadObject(browserSession);
-            using(var request = new HttpRequestMessage(HttpMethod.Get, url + "/api/v2/projects")) {
-                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", (string)browserPair["token"]);
-                using(var response = await SendLocalRequest(http,request)) if(!response.IsSuccessStatusCode) throw new Exception("Browser session failed");
-            }
+            await TestBrowserSession();
             await TestInteractions();
             await TestPriorityFilter();
             TestTaskSurfaceLayout();

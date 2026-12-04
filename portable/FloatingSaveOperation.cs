@@ -13,10 +13,10 @@ internal sealed partial class FloatingWindow {
         readonly FloatingSaveOperation previous;
         readonly CancellationTokenSource cancellation;
         internal readonly CancellationToken Token;
-        internal FloatingSaveOperation(FloatingWindow owner) {
+        internal FloatingSaveOperation(FloatingWindow owner,TimeSpan? timeout=null) {
             this.owner=owner;previous=owner.saveOperationContext.Value;
             cancellation=previous==null?new CancellationTokenSource():CancellationTokenSource.CreateLinkedTokenSource(previous.Token);
-            Token=cancellation.Token;cancellation.CancelAfter(owner.floatingSaveTimeout);
+            Token=cancellation.Token;cancellation.CancelAfter(timeout??owner.floatingSaveTimeout);
             owner.saveOperationContext.Value=this;
         }
         internal void Cancel(){cancellation.Cancel();}

@@ -27,7 +27,7 @@ internal sealed partial class FloatingWindow {
                 } catch(Exception error){label.Text="导出失败："+error.Message;}
                 finally{if(!dialog.IsDisposed)save.Enabled=preview.Enabled=cancel.Enabled=true;}
             };
-            preview.Click+=async delegate{preview.Enabled=false;try{string session=await PrepareBrowserSession();Process.Start(new ProcessStartInfo(url+"/tasks/"+taskId+"/markdown#tasktrace-local="+Uri.EscapeDataString(session)){UseShellExecute=true});}catch(Exception error){label.Text="预览打开失败："+error.Message;}finally{if(!dialog.IsDisposed)preview.Enabled=true;}};
+            preview.Click+=async delegate{preview.Enabled=false;try{await OpenBrowserPage("/tasks/"+taskId+"/markdown");}catch(Exception error){label.Text="预览打开失败："+error.Message;}finally{if(!dialog.IsDisposed)preview.Enabled=true;}};
             await ShowEditorWindowAsync(dialog,owner);
         }
     }
