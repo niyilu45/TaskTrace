@@ -372,6 +372,10 @@ func RefreshSession(rawRefreshToken string) (*RefreshResult, error) {
 	s := db.NewSession()
 	defer s.Close()
 
+	if err := db.ReserveWrite(s); err != nil {
+		return nil, fmt.Errorf("reserve session refresh: %w", err)
+	}
+
 	session, err := models.GetSessionByRefreshToken(s, rawRefreshToken)
 	if err != nil {
 		_ = s.Rollback()

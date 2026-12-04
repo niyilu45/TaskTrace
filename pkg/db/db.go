@@ -597,6 +597,18 @@ func NewSession() *xorm.Session {
 	return s
 }
 
+// ReserveWrite acquires SQLite's writer before a transaction's first read.
+// A deferred WAL snapshot cannot upgrade after another connection commits,
+// even with busy_timeout. Other database engines keep their normal locking.
+func ReserveWrite(s *xorm.Session) error {
+	if s.Engine().Dialect().URI().DBType != schemas.SQLITE {
+		return nil
+	}
+	// The empty ID set reserves the writer without changing user data.
+	_, err := s.Table("users").Where(builder.In("id", []int64{})).Update(map[string]any{"id": int64(0)})
+	return err
+}
+
 // NewAutocommitSession has no transaction: writes are durable immediately and Commit/Rollback are no-ops.
 func NewAutocommitSession() *xorm.Session {
 	s := x.NewSession()

@@ -18,6 +18,7 @@ package models
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -121,6 +122,9 @@ type AttachmentToUpload struct {
 // and the commit. A returned err means the request as a whole failed (e.g.
 // forbidden); per-file failures come back in failures instead.
 func UploadTaskAttachments(s *xorm.Session, a web.Auth, taskID int64, uploads []*AttachmentToUpload) (success []*TaskAttachment, failures []error, err error) {
+	if err := db.ReserveWrite(s); err != nil {
+		return nil, nil, fmt.Errorf("reserve attachment upload: %w", err)
+	}
 	ta := &TaskAttachment{TaskID: taskID}
 	can, err := ta.CanCreate(s, a)
 	if err != nil {

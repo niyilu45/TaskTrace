@@ -24,9 +24,7 @@ import (
 	"code.vikunja.io/api/pkg/log"
 	"code.vikunja.io/api/pkg/web"
 
-	"xorm.io/builder"
 	"xorm.io/xorm"
-	"xorm.io/xorm/schemas"
 )
 
 // DoCreate runs the permission check + model Create + commit pipeline for a
@@ -292,13 +290,6 @@ func DoDelete(ctx context.Context, obj CObject, a web.Auth) error {
 	return nil
 }
 
-// Reserve SQLite's writer before permission/snapshot reads. Upgrading an old WAL
-// read snapshot after another writer commits fails immediately, ignoring busy_timeout.
 func lockSQLiteMutation(s *xorm.Session) error {
-	if s.Engine().Dialect().URI().DBType != schemas.SQLITE {
-		return nil
-	}
-	// The empty ID set changes no rows but reserves the transaction's write lock.
-	_, err := s.Table("users").Where(builder.In("id", []int64{})).Update(map[string]any{"id": int64(0)})
-	return err
+	return db.ReserveWrite(s)
 }

@@ -210,6 +210,10 @@ func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.
 		var manifest TaskTraceTeamManifest
 		manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
 		if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
+			var busy ErrTaskTraceTeamFileBusy
+			if errors.As(err, &busy) {
+				return false, fmt.Errorf("read collaboration permissions: %w", err)
+			}
 			// A collaboration task must not silently fall back to ordinary project
 			// write access when teamData is temporarily unavailable.
 			return false, nil
