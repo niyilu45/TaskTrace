@@ -141,3 +141,87 @@ func TestTaskTraceUnpublishedSubtaskInheritsLivePermission(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, allowed, "revoked parent permissions apply to an unpublished child")
 }
+
+func TestTaskTraceUnmappedSubtaskInheritsLivePermission(t *testing.T) {
+	actor, _, manifest, path := taskTraceSharedParentForSubtask(t, true)
+	s := db.NewSession()
+	defer s.Close()
+	child := &Task{Title: "Unmapped child", ProjectID: 1, ParentTaskID: 1}
+	require.NoError(t, child.Create(s, actor))
+	require.NoError(t, s.Commit())
+
+	nested := &Task{Title: "Unmapped grandchild", ProjectID: 1, ParentTaskID: child.ID}
+	require.NoError(t, nested.Create(s, actor))
+	require.NoError(t, s.Commit())
+
+	manifest.Permissions["root"][1].Write = false
+	require.NoError(t, taskTraceTeamWriteJSON(path, &manifest))
+	allowed, err := nested.CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.False(t, allowed)
+
+	attempt := &Task{Title: "After live write revocation", ProjectID: 1, ParentTaskID: nested.ID}
+	require.ErrorAs(t, attempt.Create(s, actor), &ErrGenericForbidden{})
+	count, err := s.Where("title = ?", attempt.Title).Count(&Task{})
+	require.NoError(t, err)
+	require.Zero(t, count)
+	allowed, err = (&Task{ID: 2}).CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.True(t, allowed, "ordinary tasks in the same project keep their normal permissions")
+
+	manifest.Permissions["root"][1].Write = true
+	require.NoError(t, taskTraceTeamWriteJSON(path, &manifest))
+	allowed, err = nested.CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.True(t, allowed)
+}
+
+func TestTaskTraceMovedUnpublishedSubtaskUsesSharedParent(t *testing.T) {
+	actor, binding, manifest, path := taskTraceSharedParentForSubtask(t, true)
+	s := db.NewSession()
+	defer s.Close()
+	child := &Task{Title: "Locally moved shared child", ProjectID: 1, ParentTaskID: 1}
+	require.NoError(t, child.Create(s, actor))
+	require.NoError(t, s.Commit())
+	binding.NodeTasks["new-child"] = child.ID
+	require.NoError(t, taskTraceTeamSaveState(taskTraceTeamState{Schema: taskTraceTeamSchema, Bindings: []TaskTraceTeamBinding{binding}}))
+
+	parent := int64(1)
+	_, err := s.ID(child.ID).Cols("task_trace_shared_parent_id").Update(&Task{TaskTraceSharedParentID: &parent})
+	require.NoError(t, err)
+	_, err = s.Where("task_id = ? AND relation_kind = ?", child.ID, RelationKindParenttask).Update(&TaskRelation{OtherTaskID: 2})
+	require.NoError(t, err)
+	allowed, err := child.CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	manifest.Permissions["root"][1].Write = false
+	require.NoError(t, taskTraceTeamWriteJSON(path, &manifest))
+	allowed, err = child.CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.False(t, allowed)
+}
+
+func TestTaskTraceLegacySubtaskWithMultipleLocalParents(t *testing.T) {
+	actor, _, _, _ := taskTraceSharedParentForSubtask(t, true)
+	s := db.NewSession()
+	defer s.Close()
+	parent := &Task{Title: "Ordinary parent", ProjectID: 1}
+	require.NoError(t, parent.Create(s, actor))
+	child := &Task{Title: "Ordinary child", ProjectID: 1, ParentTaskID: parent.ID}
+	require.NoError(t, child.Create(s, actor))
+	require.NoError(t, s.Commit())
+	legacy := &TaskRelation{TaskID: child.ID, OtherTaskID: 2, RelationKind: RelationKindParenttask, CreatedByID: actor.ID}
+	_, err := s.Insert(legacy)
+	require.NoError(t, err)
+
+	allowed, err := child.CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.True(t, allowed, "multiple ordinary parent paths keep project permissions")
+
+	_, err = s.ID(legacy.ID).Cols("other_task_id").Update(&TaskRelation{OtherTaskID: 1})
+	require.NoError(t, err)
+	allowed, err = child.CanUpdate(s, actor)
+	require.NoError(t, err)
+	require.False(t, allowed, "ambiguous paths that reach a share cannot grant write permission")
+}

@@ -166,4 +166,9 @@ first level task one
 		expect(tasks[3].title).to.eq('sub task two')
 		expect(tasks[3].parent).to.eq('first level task one')
 	})
+	it('identifies identically named parents by line and accepts tabs', () => {
+		const tasks = parseSubtasksViaIndention('Same\n\tFirst\nSame\n\tSecond', PrefixMode.Default)
+		expect(tasks.map(task => task.parentIndex)).toEqual([null, 0, null, 2])
+	})
+
 })

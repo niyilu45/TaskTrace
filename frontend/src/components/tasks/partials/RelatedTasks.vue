@@ -4,7 +4,7 @@
 			v-if="editEnabled"
 			role="status"
 		>
-			{{ depthLoading ? '正在读取任务层级…' : taskDepth >= MAX_TASK_DEPTH ? TASK_DEPTH_MESSAGE : `当前第 ${taskDepth} 级 · 最多 5 级` }}
+			{{ depthLoading ? '正在读取任务层级…' : taskDepth === null ? '任务最多支持 5 级' : `当前第 ${taskDepth} 级 · 最多 5 级` }}
 		</p>
 		<form
 			v-if="editEnabled"
@@ -22,14 +22,14 @@
 						v-model="subtaskTitle"
 						class="input"
 						placeholder="例如：整理本周验收结果"
-						:disabled="subtaskSaving || depthLoading || taskDepth >= MAX_TASK_DEPTH"
+						:disabled="subtaskSaving"
 					>
 				</div>
 				<div class="control">
 					<button
 						class="button is-primary"
 						type="submit"
-						:disabled="subtaskSaving || depthLoading || taskDepth >= MAX_TASK_DEPTH || !subtaskTitle.trim()"
+						:disabled="subtaskSaving || !subtaskTitle.trim()"
 					>
 						添加子任务
 					</button>
@@ -81,15 +81,18 @@
 					key="field-search"
 					class="field task-relation-search-field"
 				>
+					<!-- @vue-generic {RelationOption} -->
 					<Multiselect
-						v-model="newTaskRelation.task"
 						v-focus
+						:model-value="newTaskRelation.task"
 						:placeholder="$t('task.relation.searchPlaceholder')"
-						:loading="taskService.loading"
+						:loading="taskService.loading || subtaskSaving"
+						:disabled="subtaskSaving"
 						:search-results="mappedFoundTasks"
 						label="title"
 						:creatable="true"
 						:create-placeholder="$t('task.relation.createPlaceholder')"
+						@update:modelValue="task => newTaskRelation.task = Array.isArray(task) ? null : task"
 						@search="findTasks"
 						@create="createAndRelateTask"
 					>
@@ -131,6 +134,7 @@
 						<div class="select is-fullwidth has-defaults">
 							<select
 								v-model="newTaskRelation.kind"
+								:disabled="subtaskSaving"
 								:aria-label="$t('task.relation.select')"
 							>
 								<option value="unset">
@@ -147,7 +151,10 @@
 						</div>
 					</div>
 					<div class="control">
-						<XButton @click="addTaskRelation()">
+						<XButton
+							:disabled="subtaskSaving"
+							@click="addTaskRelation()"
+						>
 							{{ $t('task.relation.add') }}
 						</XButton>
 					</div>
@@ -297,7 +304,7 @@ import {TASKTRACE_DEFAULT_STORED_PRIORITY} from '@/helpers/tasktracePriority'
 import {useTasktraceUndoGuard, undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {patchTasksRead, tasksCreate} from '@/client/generated'
 import TaskService from '@/services/task'
-import {taskHierarchySpan, assertCanAddSubtask, MAX_TASK_DEPTH, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDepth'
+import {createSubtaskRequestKey, taskHierarchySpan, MAX_TASK_DEPTH, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDepth'
 import TaskModel, {getTaskIdentifier} from '@/models/task'
 import type {ITask} from '@/modelTypes/ITask'
 import type {ITaskRelation} from '@/modelTypes/ITaskRelation'
@@ -313,11 +320,12 @@ import FancyCheckbox from '@/components/input/FancyCheckbox.vue'
 import QuickAddMagic from '@/components/tasks/partials/QuickAddMagic.vue'
 
 import {error, getErrorText, success} from '@/message'
-import {useTaskStore} from '@/stores/tasks'
+import {useTaskStore, type QuickAddTaskPreparation} from '@/stores/tasks'
 import {useProjectStore} from '@/stores/projects'
 import {useAuthStore} from '@/stores/auth'
 import {playPopSound} from '@/helpers/playPop'
 import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
+import {TaskSaveTimeoutError, taskSaveFailureMessage, taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
 
 const props = withDefaults(defineProps<{
 	taskId: number,
@@ -330,13 +338,16 @@ const props = withDefaults(defineProps<{
 	showNoRelationsNotice: false,
 })
 
+const emit = defineEmits<{subtaskCreated: [parentId: number]}>()
+
 const taskStore = useTaskStore()
 const projectStore = useProjectStore()
 const authStore = useAuthStore()
 const route = useRoute()
 const {t} = useI18n({useScope: 'global'})
 
-type TaskRelation = {kind: IRelationKind, task: ITask}
+type RelationOption = ITask & {differentProject?: string | null} & Record<string, unknown>
+type TaskRelation = {kind: IRelationKind, task: RelationOption | null}
 
 const taskService = shallowReactive(new TaskService())
 
@@ -344,13 +355,13 @@ const relatedTasks = ref<ITask['relatedTasks']>({})
 
 const newTaskRelation: TaskRelation = reactive({
 	kind: authStore.settings.frontendSettings.defaultTaskRelationType as IRelationKind,
-	task: new TaskModel(),
+	task: null,
 })
 
 watch(
 	() => props.initialRelatedTasks,
 	(value) => {
-		relatedTasks.value = value
+		relatedTasks.value = {...value}
 	},
 	{immediate: true},
 )
@@ -358,47 +369,116 @@ watch(
 const showNewRelationForm = ref(false)
 const showCreate = computed(() => showNewRelationForm.value)
 
-const taskDepth = ref(1)
+const taskDepth = ref<number | null>(null)
 const depthLoading = ref(false)
 let depthRequest = 0
-watch(() => [props.taskId, props.initialRelatedTasks], async () => {
+watch([
+	() => props.taskId,
+	() => props.projectId,
+	() => props.editEnabled,
+	() => props.initialRelatedTasks.parenttask?.map(task => task.id).join(','),
+], async ([taskId, , editEnabled]) => {
 	const request = ++depthRequest
-	depthLoading.value = true
-	try { const depth = await taskHierarchySpan(props.taskId); if (request === depthRequest) taskDepth.value = depth }
-	catch { if (request === depthRequest) taskDepth.value = 1 /* The submit handler retries before creating. */ }
-	finally { if (request === depthRequest) depthLoading.value = false }
+	taskDepth.value = null
+	depthLoading.value = editEnabled
+	if (!editEnabled) return
+	try {
+		const depth = await taskHierarchySpan(taskId)
+		if (request === depthRequest) taskDepth.value = depth
+	} catch {
+		// Advisory only. The create request checks the current depth in its transaction.
+	} finally {
+		if (request === depthRequest) depthLoading.value = false
+	}
 }, {immediate: true})
+
 const subtaskTitle = ref('')
 const subtaskSaving = ref(false)
 const subtaskMessage = ref('')
-watch(() => props.taskId, () => { subtaskTitle.value = ''; subtaskMessage.value = '' })
-async function addSubtask() {
-	if (!props.editEnabled || subtaskSaving.value || !subtaskTitle.value.trim()) return
-	subtaskSaving.value = true
+const query = ref('')
+const foundTasks = ref<ITask[]>([])
+let subtaskEditor = 0
+let lastSubtaskAttempt: {input: string, key: string, preparation: QuickAddTaskPreparation} | undefined
+
+watch([() => props.taskId, () => props.projectId], () => {
+	subtaskEditor++
+	subtaskTitle.value = ''
+	subtaskMessage.value = ''
+	query.value = ''
+	foundTasks.value = []
+	newTaskRelation.task = null
+	showNewRelationForm.value = false
+}, {flush: 'sync'})
+
+function addSubtask() {
+	return submitSubtask(subtaskTitle.value, false)
+}
+
+async function submitSubtask(title: string, quickAdd: boolean) {
+	title = title.trim()
+	if (!props.editEnabled || subtaskSaving.value || !title) return
+
 	const parentId = props.taskId
 	const projectId = props.projectId
-	try {
-		await assertCanAddSubtask(parentId)
-		const result = await tasksCreate({path: {project: projectId}, body: {
-			title: subtaskTitle.value.trim(),
+	const editor = subtaskEditor
+	const input = JSON.stringify([parentId, projectId, title, quickAdd])
+	if (lastSubtaskAttempt?.input !== input) lastSubtaskAttempt = {input, key: createSubtaskRequestKey(), preparation: {}}
+	const {key, preparation} = lastSubtaskAttempt
+	const headers = {...undoGroupHeaders(key), 'Idempotency-Key': key}
+	const create = async () => {
+		if (quickAdd) return taskStore.createNewTask({title, projectId, parentTaskId: parentId}, headers, preparation)
+		const {data} = await withTaskSaveDeadline(signal => tasksCreate({path: {project: projectId}, body: {
+			title,
 			parent_task_id: parentId,
 			priority: isLocalBuild ? TASKTRACE_DEFAULT_STORED_PRIORITY : undefined,
-		}, headers: undoGroupHeaders()})
-		if (!result.data.id) throw new Error('Missing task ID')
-		if (props.taskId !== parentId) return
-		const child = new TaskModel({id: result.data.id, title: result.data.title, projectId})
-		relatedTasks.value.subtask = [...(relatedTasks.value.subtask || []), child]
-		publishTasktraceTaskChanges([{task_id: parentId, project_id: projectId, related_task_id: child.id}])
-		subtaskTitle.value = ''
-		subtaskMessage.value = '子任务已添加，可点击名称查看和记录进展。'
-	} catch (cause) {
-		if (cause instanceof Error && cause.message === TASK_DEPTH_MESSAGE) { taskDepth.value = MAX_TASK_DEPTH; subtaskMessage.value = TASK_DEPTH_MESSAGE; return }
-		if (props.taskId === parentId) {
-			const detail = getErrorText(cause)
-			const outcome = '子任务添加失败，名称已保留，请重试。'
-			subtaskMessage.value = detail ? `${outcome} 原因：${detail}` : outcome
+		}, headers, signal}))
+		if (!data.id) throw new Error('创建子任务返回了无效结果，请刷新后检查。')
+		return new TaskModel({id: data.id, title: data.title, projectId, parentTaskId: parentId})
+	}
+
+	subtaskSaving.value = true
+	subtaskMessage.value = ''
+	let child: ITask
+	try {
+		try {
+			child = await create()
+		} catch (cause) {
+			if (!isLocalBuild || !transientTaskSaveFailure(cause) || cause instanceof TaskSaveTimeoutError) throw cause
+			await new Promise(resolve => setTimeout(resolve, 150))
+			child = await create()
 		}
-	} finally { subtaskSaving.value = false }
+	} catch (cause) {
+		if (editor === subtaskEditor) {
+			if ((cause as {code?: number} | null)?.code === 4090) {
+				subtaskMessage.value = TASK_DEPTH_MESSAGE
+			} else {
+				const detail = getErrorText(cause)
+				subtaskMessage.value = taskSaveStatus(cause) === 403 || transientTaskSaveFailure(cause)
+					? `子任务添加未完成。${taskSaveFailureMessage(cause)}`
+					: `子任务添加未完成，名称已保留。${detail ? ` ${detail}` : ' 请稍后重试。'}`
+			}
+		}
+		return
+	} finally {
+		subtaskSaving.value = false
+	}
+
+	lastSubtaskAttempt = undefined
+	emit('subtaskCreated', parentId)
+	if (editor === subtaskEditor) {
+		if (!relatedTasks.value.subtask?.some(task => task.id === child.id)) {
+			relatedTasks.value.subtask = [...(relatedTasks.value.subtask || []), child]
+		}
+		if (quickAdd) {
+			newTaskRelation.task = null
+			query.value = ''
+			showNewRelationForm.value = false
+		} else {
+			subtaskTitle.value = ''
+		}
+		subtaskMessage.value = '子任务已添加，可点击名称查看和记录进展。'
+	}
+	publishTasktraceTaskChanges([{task_id: parentId, project_id: projectId, related_task_id: child.id}])
 }
 const renamingId = ref<number | null>(null)
 const renameTitle = ref('')
@@ -432,17 +512,16 @@ async function saveSubtaskName() {
 		}
 	} finally { renameSaving.value = false }
 }
-const query = ref('')
-const foundTasks = ref<ITask[]>([])
 
 async function findTasks(newQuery: string) {
 	query.value = newQuery
-	const result = await taskService.getAll({}, {
-		s: newQuery,
-		sort_by: 'done',
-	})
-	
-	foundTasks.value = mapRelatedTasks(result)
+	const editor = subtaskEditor
+	try {
+		const result = await taskService.getAll(new TaskModel(), {s: newQuery, sort_by: 'done'})
+		if (editor === subtaskEditor && query.value === newQuery) foundTasks.value = mapRelatedTasks(result)
+	} catch {
+		if (editor === subtaskEditor && query.value === newQuery) foundTasks.value = []
+	}
 }
 
 function mapRelatedTasks(tasks: ITask[]) {
@@ -504,11 +583,13 @@ const taskRelationService = shallowReactive(new TaskRelationService())
 const saved = ref(false)
 
 async function addTaskRelation() {
-	if (newTaskRelation.task.id === 0 && query.value !== '') {
+	if (!props.editEnabled || subtaskSaving.value) return
+	const task = newTaskRelation.task
+	if (!task?.id && query.value !== '') {
 		return createAndRelateTask(query.value)
 	}
 
-	if (newTaskRelation.task.id === 0) {
+	if (!task?.id) {
 		error({message: t('task.relation.taskRequired')})
 		return
 	}
@@ -516,7 +597,7 @@ async function addTaskRelation() {
 	try {
 		await taskRelationService.create(new TaskRelationModel({
 			taskId: props.taskId,
-			otherTaskId: newTaskRelation.task.id,
+			otherTaskId: task.id,
 			relationKind: newTaskRelation.kind,
 		}))
 	} catch (cause) {
@@ -525,9 +606,10 @@ async function addTaskRelation() {
 	}
 	relatedTasks.value[newTaskRelation.kind] = [
 		...(relatedTasks.value[newTaskRelation.kind] || []),
-		newTaskRelation.task,
+		task,
 	]
-	newTaskRelation.task = new TaskModel()
+	newTaskRelation.task = null
+	query.value = ''
 	newTaskRelation.kind = authStore.settings.frontendSettings.defaultTaskRelationType as IRelationKind
 	saved.value = true
 	showNewRelationForm.value = false
@@ -588,25 +670,22 @@ async function removeTaskRelation() {
 }
 
 async function createAndRelateTask(title: string) {
-	if (newTaskRelation.kind === 'subtask') await assertCanAddSubtask(props.taskId)
-	if (newTaskRelation.kind === 'parenttask' && await taskHierarchySpan(props.taskId, 'subtask') >= MAX_TASK_DEPTH) throw new Error(TASK_DEPTH_MESSAGE)
-	const parentId = props.taskId
+	if (!props.editEnabled || subtaskSaving.value) return
+	const {taskId, projectId} = props
 	const kind = newTaskRelation.kind
+	if (kind === 'subtask') return submitSubtask(title, true)
+
 	try {
-		const newTask = await taskStore.createNewTask({title, projectId: props.projectId, parentTaskId: kind === 'subtask' ? parentId : undefined})
-		if (props.taskId !== parentId) return
-		if (kind === 'subtask') {
-			relatedTasks.value.subtask = [...(relatedTasks.value.subtask || []), newTask]
-			publishTasktraceTaskChanges([{task_id: parentId, project_id: props.projectId, related_task_id: newTask.id}])
-			newTaskRelation.task = new TaskModel()
-			showNewRelationForm.value = false
-			subtaskMessage.value = '子任务已添加，可点击名称查看和记录进展。'
-			return
-		}
-		newTaskRelation.task = newTask
+		if (kind === 'parenttask' && await taskHierarchySpan(taskId, 'subtask') >= MAX_TASK_DEPTH) throw new Error(TASK_DEPTH_MESSAGE)
+		if (props.taskId !== taskId || props.projectId !== projectId) return
+		const newTask = await taskStore.createNewTask({title, projectId})
+		if (props.taskId !== taskId || props.projectId !== projectId) return
+		newTaskRelation.task = {...newTask}
 		await addTaskRelation()
 	} catch (cause) {
-		if (props.taskId === parentId) subtaskMessage.value = `添加失败，名称已保留。原因：${getErrorText(cause)}`
+		if (props.taskId === taskId && props.projectId === projectId) {
+			subtaskMessage.value = `添加失败，名称已保留。原因：${getErrorText(cause)}`
+		}
 	}
 }
 

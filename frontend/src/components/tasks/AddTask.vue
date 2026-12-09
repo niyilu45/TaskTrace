@@ -22,6 +22,7 @@
 					class="add-task-textarea input"
 					:class="{'textarea-empty': newTaskTitle.trim() === ''}"
 					:placeholder="$t('project.list.addPlaceholder')"
+					:disabled="loading"
 					rows="1"
 					@keydown="resetEmptyTitleError"
 					@keydown.enter="handleEnter"
@@ -61,7 +62,8 @@
 import {computed, ref} from 'vue'
 import {useTasktraceUndoGuard, undoInProgress, undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
-import {tasksRelationsCreate} from '@/client/generated'
+import {createSubtaskRequestKey} from '@/helpers/taskHierarchyDepth'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
 import {useI18n} from 'vue-i18n'
 import {useElementHover} from '@vueuse/core'
 import {useRouter} from 'vue-router'
@@ -76,11 +78,12 @@ import TaskRelationService from '@/services/taskRelation'
 import TaskRelationModel from '@/models/taskRelation'
 import {getLabelsFromPrefix} from '@/modules/quickAddMagic'
 import {runWrites} from '@/helpers/runWrites'
-import {error} from '@/message'
+import {error, getErrorText} from '@/message'
+import {taskSaveFailureMessage, taskSaveStatus} from '@/helpers/taskSave'
 
 import {useAuthStore} from '@/stores/auth'
 import {useConfigStore} from '@/stores/config'
-import {useTaskStore} from '@/stores/tasks'
+import {useTaskStore, type HierarchyCreateEntry, type QuickAddTaskPreparation} from '@/stores/tasks'
 
 import {useAutoHeightTextarea} from '@/composables/useAutoHeightTextarea'
 
@@ -118,6 +121,16 @@ function resetEmptyTitleError() {
 	}
 }
 
+type PendingHierarchyRow = {
+	key: string,
+	preparation: QuickAddTaskPreparation,
+	task: ITask | null,
+}
+let pendingHierarchy: {
+	projectId: number,
+	headers: Record<string, string>,
+	rows: Map<string, PendingHierarchyRow>,
+} | undefined
 const adding = ref(false)
 const loading = computed(() => adding.value || taskStore.isLoading)
 useTasktraceUndoGuard(() => !!newTaskTitle.value.trim() || loading.value, '请先添加或清空新任务草稿，再撤销。')
@@ -134,61 +147,90 @@ async function addTask() {
 	}
 
 	const taskTitleBackup = newTaskTitle.value
-	// Keyed by the title the task had before quick add magic parsed it. A Map,
-	// because a user-entered `__proto__` would corrupt plain-object lookups.
-	const createdTasks = new Map<ITask['title'], ITask>()
-	const tasksToCreate = parseSubtasksViaIndention(newTaskTitle.value, authStore.settings.frontendSettings.quickAddMagicMode)
-
-	// We ensure all labels exist prior to passing them down to the create task method
-	// In the store it will only ever see one task at a time so there's no way to reliably 
-	// check if a new label was created before (because everything happens async).
-	const allLabels = tasksToCreate.map(({title}) => getLabelsFromPrefix(title, authStore.settings.frontendSettings.quickAddMagicMode) ?? [])
-	const requestedLabels = [...new Set(allLabels.flat())]
-	const resolvedLabels = await taskStore.ensureLabelsExist(requestedLabels)
-
-	// Skipped labels (e.g. link shares may not create them) don't block task creation; just tell the user.
-	const resolvedTitles = new Set(resolvedLabels.map(l => (l.title ?? '').toLowerCase()))
-	const failedLabels = requestedLabels.filter(title => !resolvedTitles.has(title.toLowerCase()))
-	if (failedLabels.length > 0) {
-		error({message: t('task.label.createFailed', {labels: failedLabels.join(', ')})})
-	}
-
-	let currentProjectId = authStore.settings.defaultProjectId
-	if (typeof router.currentRoute.value.params.projectId !== 'undefined') {
-		currentProjectId = Number(router.currentRoute.value.params.projectId)
-	}
+	const tasksToCreate = parseSubtasksViaIndention(taskTitleBackup, authStore.settings.frontendSettings.quickAddMagicMode)
+	const currentProjectId = Number(router.currentRoute.value.params.projectId) || authStore.settings.defaultProjectId || 0
+	const previousAttempt = pendingHierarchy?.projectId === currentProjectId ? pendingHierarchy : undefined
+	const hierarchy = isLocalBuild && (previousAttempt || tasksToCreate.some(task => task.parentIndex != null))
+	const attempt = hierarchy ? {
+		projectId: currentProjectId,
+		headers: previousAttempt?.headers ?? undoGroupHeaders(),
+		rows: new Map<string, PendingHierarchyRow>(),
+	} : undefined
 
 	adding.value = true
-	const undoHeaders = undoGroupHeaders()
 	try {
-		newTaskTitle.value = ''
-
-		const entries = await Promise.all(tasksToCreate
-			.filter(({title}) => title !== '')
-			.map(async ({title, project}) => ({
-				title,
-				projectId: (project !== null
-					? await taskStore.findProjectId({project, projectId: 0})
-					: currentProjectId) || authStore.settings.defaultProjectId || 0,
-			})))
-
-		// Input like a lone bullet passes the empty check but parses to nothing.
-		if (entries.length === 0) {
-			newTaskTitle.value = taskTitleBackup
+		if (tasksToCreate.length === 0) {
 			errorMessage.value = t('project.create.addTitleRequired')
 			return
 		}
+		if (!attempt) {
+			// Ensure all labels exist before independent bulk writes to avoid
+			// trying to create a label multiple times.
+			const allLabels = tasksToCreate.flatMap(({title}) => getLabelsFromPrefix(title, authStore.settings.frontendSettings.quickAddMagicMode) ?? [])
+			const requested = [...new Set(allLabels)]
+			const resolved = await taskStore.ensureLabelsExist(requested)
+			const available = new Set(resolved.map(label => (label.title ?? '').toLowerCase()))
+			const missing = requested.filter(title => !available.has(title.toLowerCase()))
+			if (missing.length > 0) error({message: t('task.label.createFailed', {labels: missing.join(', ')})})
+		}
 
-		// Separate from createdTasks: duplicate lines create two tasks but collapse
-		// into a single map entry.
+		const entries: HierarchyCreateEntry[] = []
+		const rowIds: string[] = []
+		const repetitions = new Map<string, number>()
+		for (const {title, project, parentIndex} of tasksToCreate) {
+			const projectId = attempt && parentIndex != null
+				? entries[parentIndex].projectId
+				: (project !== null ? taskStore.findProjectId({project, projectId: 0}) : currentProjectId) || authStore.settings.defaultProjectId || 0
+			if (!attempt) {
+				entries.push({title, projectId})
+				continue
+			}
+
+			// Keep the keys and committed tasks of unaffected rows when the user
+			// corrects a failed line. Duplicate sibling titles remain distinct.
+			const branch = `${parentIndex == null ? '' : rowIds[parentIndex]}/${JSON.stringify([projectId, title])}`
+			const count = (repetitions.get(branch) ?? 0) + 1
+			repetitions.set(branch, count)
+			const rowId = `${branch}:${count}`
+			const row = previousAttempt?.rows.get(rowId) ?? {key: createSubtaskRequestKey(), preparation: {}, task: null}
+			rowIds.push(rowId)
+			attempt.rows.set(rowId, row)
+			entries.push({title, projectId, parentIndex, previous: row.task, requestKey: row.key, preparation: row.preparation})
+		}
+		if (attempt) pendingHierarchy = attempt
+
+		newTaskTitle.value = ''
+
+		const bulk = await taskStore.createNewTasksBulk(entries, attempt?.headers ?? undoGroupHeaders())
+		if (attempt) {
+			const added = bulk.tasks.filter((task, index): task is ITask => !!task && !entries[index].previous)
+			bulk.tasks.forEach((task, index) => {
+				const row = attempt.rows.get(rowIds[index])
+				if (row && task) row.task = task
+			})
+			if (added.length) {
+				emit('tasksAdded', added)
+				publishTasktraceTaskChanges(added.map(task => task.parentTaskId
+					? {task_id: task.parentTaskId, related_task_id: task.id, project_id: task.projectId}
+					: {task_id: task.id, project_id: task.projectId},
+				))
+			}
+			if (bulk.error !== null) {
+				newTaskTitle.value = taskTitleBackup
+				const detail = taskSaveStatus(bulk.error) === 403 ? taskSaveFailureMessage(bulk.error) : getErrorText(bulk.error)
+				errorMessage.value = `已添加 ${bulk.tasks.filter(Boolean).length} 项，重试将继续添加剩余条目。${detail}`
+			} else {
+				pendingHierarchy = undefined
+			}
+			return
+		}
+
+		// Duplicate titles remain separate task rows in the upstream entry point.
+		const createdTasks = new Map<ITask['title'], ITask>()
 		const allCreated: ITask[] = []
-
-		const bulk = await taskStore.createNewTasksBulk(entries, undoHeaders)
 		entries.forEach(({title}, index) => {
 			const task = bulk.tasks[index]
-			if (task === null) {
-				return
-			}
+			if (!task) return
 			createdTasks.set(title, task)
 			allCreated.push(task)
 		})
@@ -211,14 +253,12 @@ async function addTask() {
 				return
 			}
 
-			const rel = isLocalBuild
-				? (await tasksRelationsCreate({path: {task: createdTask.id}, body: {other_task_id: createdParentTask.id, relation_kind: 'parenttask'}, headers: undoHeaders})).data
-				: await taskRelationService.create(new TaskRelationModel({
-					taskId: createdTask.id,
-					otherTaskId: createdParentTask.id,
-					relationKind: RELATION_KIND.PARENTTASK,
-				}))
-			
+			const rel = await taskRelationService.create(new TaskRelationModel({
+				taskId: createdTask.id,
+				otherTaskId: createdParentTask.id,
+				relationKind: RELATION_KIND.PARENTTASK,
+			}))
+
 			if (typeof createdTask.relatedTasks === 'undefined') {
 				createdTask.relatedTasks = {}
 			}
@@ -262,11 +302,11 @@ async function addTask() {
 		}
 	} catch (e) {
 		newTaskTitle.value = taskTitleBackup
-		if (e?.message === 'NO_PROJECT') {
+		if (e instanceof Error && e.message === 'NO_PROJECT') {
 			errorMessage.value = t('project.create.addProjectRequired')
 			return
 		}
-		throw e
+		errorMessage.value = getErrorText(e)
 	} finally {
 		adding.value = false
 	}

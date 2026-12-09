@@ -184,6 +184,9 @@ type Task struct {
 	// The UID is currently not used for anything other than CalDAV, which is why we don't expose it over json
 	UID string `xorm:"varchar(250) null" json:"-"`
 
+	creationRequest        *TaskCreationRequest
+	creationRequestChecked bool
+
 	// ParentTaskID is a creation-only request: the child and both relation rows
 	// are created in the same transaction. Existing hierarchy edits use relations.
 	localViewDeletion bool
@@ -1041,7 +1044,24 @@ func setNewTaskIndexes(s *xorm.Session, projectID int64, tasks []*Task) error {
 // @Failure 500 {object} models.Message "Internal error"
 // @Router /projects/{id}/tasks [put]
 func (t *Task) Create(s *xorm.Session, a web.Auth) (err error) {
-	return createTask(s, t, a, true, true)
+	request := t.creationRequest
+	if request != nil && request.TaskID != 0 {
+		parentID := t.ParentTaskID
+		t.ID = request.TaskID
+		if err := t.ReadOne(s, a); err != nil {
+			return err
+		}
+		t.ParentTaskID = parentID
+		return nil
+	}
+	if err := createTask(s, t, a, true, true); err != nil {
+		return err
+	}
+	if request != nil {
+		request.TaskID = t.ID
+		_, err = s.Insert(request)
+	}
+	return err
 }
 
 func createTask(s *xorm.Session, t *Task, a web.Auth, updateAssignees bool, setBucket bool) (err error) {

@@ -435,11 +435,12 @@
 						</h2>
 						<RelatedTasks
 							:ref="e => setFieldRef('relatedTasks', e)"
-							:edit-enabled="canWrite"
+							:edit-enabled="canWrite && task.id === taskId"
 							:initial-related-tasks="task.relatedTasks"
 							:project-id="task.projectId"
 							:show-no-relations-notice="true"
 							:task-id="taskId"
+							@subtaskCreated="markSubtaskCreated"
 						/>
 					</div>
 
@@ -1022,9 +1023,15 @@ async function closeDeletedTask() {
 	else await router.replace({name: 'project.index', params: {projectId: task.value.projectId}})
 }
 
+let subtaskRevision = 0
+function markSubtaskCreated(parentId: number) {
+	if (parentId === task.value.id) subtaskRevision++
+}
+
 // Keep saved fields current without replacing comments or dirty editors.
 useTasktraceTaskChanges(async changes => {
 	const id = props.taskId
+	const revision = subtaskRevision
 	if (changes?.some(change => change.task_id === id && change.deleted)) return closeDeletedTask()
 	let loaded: ITask
 	try {
@@ -1035,7 +1042,7 @@ useTasktraceTaskChanges(async changes => {
 		throw cause
 	}
 	if (id !== props.taskId) return
-	if (undoBlockReason.value) return false
+	if (undoBlockReason.value || revision !== subtaskRevision) return false
 	Object.assign(task.value, loaded, {comments: task.value.comments})
 	taskColor.value = task.value.hexColor
 	setActiveFields()
@@ -1056,7 +1063,8 @@ watch(
 				// Only request the (server-computed) count when the feature is on.
 				expand.push('time_entries_count')
 			}
-			const loaded = await taskService.get({id}, {expand})
+			const loaded = await taskService.get(new TaskModel({id}), {expand})
+			if (id !== props.taskId) return
 			Object.assign(task.value, loaded)
 			taskColor.value = task.value.hexColor
 			setActiveFields()

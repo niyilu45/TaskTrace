@@ -41,6 +41,8 @@ import type {Label, Task as ApiTask} from '@/client/generated'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {tasktraceNewTaskStoredPriority} from '@/helpers/tasktracePriority'
 import {undoGroupHeaders} from '@/helpers/tasktraceUndo'
+import {withTaskSaveDeadline} from '@/helpers/taskSave'
+import {MAX_TASK_DEPTH, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDepth'
 import {publishTasktraceTaskChanges, tasktraceDeletionScope} from '@/helpers/tasktraceTaskEvents'
 import {
 	createLabelMutationOptions,
@@ -50,38 +52,43 @@ import {
 } from '@/client/queries/labels'
 import {queryClient} from '@/client/queryClient'
 
-// Single-task writes are journaled by TaskTrace. Reuse the existing wire/model
-// adapters and retain one result slot per input so only missing tasks are retried.
+async function createTaskWithUndo(taskService: TaskService, task: ITask, headers: Record<string, string>, signal?: AbortSignal) {
+	const processed = taskService.beforeCreate(task) as unknown as ApiTask
+	// The v2 schema rejects the adapter's frontend-only properties. Keep the
+	// same create fields as TaskService.bulkCreate, including quick-add dates.
+	const body: ApiTask = {
+		title: processed.title,
+		description: processed.description,
+		done: processed.done,
+		status: processed.status,
+		due_date: processed.due_date,
+		start_date: processed.start_date,
+		end_date: processed.end_date,
+		priority: processed.priority,
+		hex_color: processed.hex_color,
+		percent_done: processed.percent_done,
+		repeat_after: processed.repeat_after,
+		repeat_mode: processed.repeat_mode,
+		is_favorite: processed.is_favorite,
+		bucket_id: processed.bucket_id,
+		parent_task_id: task.parentTaskId || undefined,
+		assignees: processed.assignees?.map(a => ({id: a.id, username: a.username})),
+		reminders: processed.reminders?.map(r => ({reminder: r.reminder, relative_period: r.relative_period, relative_to: r.relative_to})),
+	}
+	const {data} = await tasksCreate({path: {project: task.projectId}, body, headers, signal})
+	if (!data.id) throw new Error('创建任务返回了无效结果，请刷新后检查。')
+	return taskService.modelCreateFactory(data as unknown as Partial<ITask>)
+}
+
+// Single-task writes are journaled by TaskTrace. Keep one result slot per input
+// so only missing tasks are retried.
 export async function createTasksWithUndo(taskService: TaskService, tasks: ITask[], headers: Record<string, string>) {
 	const created: (ITask | null)[] = new Array(tasks.length).fill(null)
 	let error: unknown = null
 	// Each create prepends to its project's views; reverse writes preserve input order.
 	for (let index = tasks.length - 1; index >= 0; index--) {
 		try {
-			const processed = taskService.beforeCreate(tasks[index]) as unknown as ApiTask
-			// The v2 schema rejects the adapter's frontend-only properties. Keep the
-			// same create fields as TaskService.bulkCreate, including quick-add dates.
-			const body: ApiTask = {
-				title: processed.title,
-				description: processed.description,
-				done: processed.done,
-				status: processed.status,
-				due_date: processed.due_date,
-				start_date: processed.start_date,
-				end_date: processed.end_date,
-				priority: processed.priority,
-				hex_color: processed.hex_color,
-				percent_done: processed.percent_done,
-				repeat_after: processed.repeat_after,
-				repeat_mode: processed.repeat_mode,
-				is_favorite: processed.is_favorite,
-				bucket_id: processed.bucket_id,
-				assignees: processed.assignees?.map(a => ({id: a.id, username: a.username})),
-				reminders: processed.reminders?.map(r => ({reminder: r.reminder, relative_period: r.relative_period, relative_to: r.relative_to})),
-			}
-			const {data} = await tasksCreate({path: {project: tasks[index].projectId}, body, headers})
-			if (!data.id) throw new Error('创建任务返回了无效结果，请刷新后检查。')
-			created[index] = taskService.modelCreateFactory(data as unknown as Partial<ITask>)
+			created[index] = await createTaskWithUndo(taskService, tasks[index], headers)
 		} catch (cause) {
 			error = cause
 			break
@@ -89,6 +96,56 @@ export async function createTasksWithUndo(taskService: TaskService, tasks: ITask
 	}
 	return {tasks: created, error}
 }
+export type QuickAddTaskPreparation = {
+	prepared?: {task: TaskModel, parsedLabels: string[]},
+}
+
+export type HierarchyCreateEntry = {
+	title: string,
+	projectId: number,
+	parentIndex?: number | null,
+	previous?: ITask | null,
+	requestKey?: string,
+	preparation?: QuickAddTaskPreparation,
+}
+
+async function createTaskHierarchyWithUndo(taskService: TaskService, tasks: ITask[], entries: HierarchyCreateEntry[], headers: Record<string, string>) {
+	const created = entries.map(entry => entry.previous ?? null)
+	async function create(index: number): Promise<ITask> {
+		const existing = created[index]
+		if (existing) return existing
+		const {parentIndex, requestKey} = entries[index]
+		const parent = parentIndex == null ? null : await create(parentIndex)
+		const task = tasks[index]
+		if (parent) {
+			task.parentTaskId = parent.id
+			task.projectId = parent.projectId
+		}
+		const requestHeaders = requestKey ? {...headers, 'Idempotency-Key': requestKey} : headers
+		const saved = await withTaskSaveDeadline(signal => createTaskWithUndo(taskService, task, requestHeaders, signal))
+		created[index] = saved
+		if (parent) {
+			saved.parentTaskId = parent.id
+			saved.relatedTasks.parenttask = [{...parent, relatedTasks: {}}]
+			parent.relatedTasks.subtask = [...(parent.relatedTasks.subtask ?? []), {...saved, relatedTasks: {}}]
+		}
+		return saved
+	}
+
+	let error: unknown = null
+	// Create each ancestor before its descendants, while preserving normal
+	// order for siblings in views that put the most recent task first.
+	for (let index = tasks.length - 1; index >= 0; index--) {
+		try {
+			await create(index)
+		} catch (cause) {
+			error = cause
+			break
+		}
+	}
+	return {tasks: created, error}
+}
+
 interface MatchedAssignee extends IUser {
 	match: string,
 }
@@ -546,31 +603,38 @@ export const useTaskStore = defineStore('task', () => {
 		bucketId,
 		projectId,
 		position,
+		parentTaskId,
 	} :
 		Partial<ITask>,
+	useProvidedProject = Boolean(parentTaskId),
+	preparation?: QuickAddTaskPreparation,
 	): Promise<{task: TaskModel, parsedLabels: string[]}> {
+		if (preparation?.prepared) return preparation.prepared
 		const quickAddMagicMode = authStore.settings.frontendSettings.quickAddMagicMode
 		const parsedTask = parseTaskText(title, quickAddMagicMode)
 
 		if(parsedTask.text === '') {
-			return {
+			const prepared = {
 				task: new TaskModel({
 					title,
 					projectId,
 					bucketId,
 					position,
+					parentTaskId,
 					priority: tasktraceNewTaskStoredPriority(null, isLocalBuild),
 				}),
 				parsedLabels: [],
 			}
+			if (preparation) preparation.prepared = prepared
+			return prepared
 		}
 
-		const foundProjectId = await findProjectId({
+		const foundProjectId = useProvidedProject ? projectId : findProjectId({
 			project: parsedTask.project,
 			projectId: projectId || 0,
 		})
 
-		if(foundProjectId === null || foundProjectId === 0) {
+		if (!foundProjectId) {
 			throw new Error('NO_PROJECT')
 		}
 
@@ -596,6 +660,7 @@ export const useTaskStore = defineStore('task', () => {
 			assignees,
 			bucketId: bucketId || 0,
 			position,
+			parentTaskId,
 		})
 		task.repeatAfter = parsedTask.repeats
 		task.reminders = buildDefaultRemindersForQuickAdd(
@@ -607,7 +672,9 @@ export const useTaskStore = defineStore('task', () => {
 			task.repeatMode = TASK_REPEAT_MODES.REPEAT_MODE_MONTH
 		}
 
-		return {task, parsedLabels: parsedTask.labels}
+		const prepared = {task, parsedLabels: parsedTask.labels}
+		if (preparation) preparation.prepared = prepared
+		return prepared
 	}
 
 	async function createNewTask({
@@ -618,6 +685,8 @@ export const useTaskStore = defineStore('task', () => {
 		parentTaskId,
 	} :
 		Partial<ITask>,
+	headers?: Record<string, string>,
+	preparation?: QuickAddTaskPreparation,
 	) {
 		const cancel = setModuleLoading(setIsLoading)
 		try {
@@ -626,15 +695,23 @@ export const useTaskStore = defineStore('task', () => {
 				bucketId,
 				projectId,
 				position,
-			})
+				parentTaskId,
+			}, Boolean(parentTaskId), preparation)
 
-			if (parentTaskId) task.parentTaskId = parentTaskId
 			const taskService = new TaskService()
+			if (parentTaskId) {
+				const createdTask = await withTaskSaveDeadline(signal => createTaskWithUndo(taskService, task, headers ?? undoGroupHeaders(), signal))
+				// Label links are separate writes. A failure here cannot undo the
+				// committed child or require the user to submit its title again.
+				void addLabelsToTask({task: createdTask, parsedLabels}).catch(cause => {
+					console.debug('Could not add Quick Add labels to the new child task', cause)
+					error({message: '子任务已添加，部分标签未能保存。'})
+				})
+				return createdTask
+			}
+
 			const createdTask = await taskService.create(task)
-			return await addLabelsToTask({
-				task: createdTask,
-				parsedLabels,
-			})
+			return await addLabelsToTask({task: createdTask, parsedLabels})
 		} finally {
 			cancel()
 		}
@@ -643,26 +720,39 @@ export const useTaskStore = defineStore('task', () => {
 	// Returns the created tasks aligned 1:1 with entries (null = not created),
 	// error is null when nothing failed.
 	async function createNewTasksBulk(
-		entries: {title: string, projectId: number}[],
+		entries: HierarchyCreateEntry[],
 		headers = undoGroupHeaders(),
 	): Promise<{tasks: (ITask | null)[], error: unknown}> {
 		const cancel = setModuleLoading(setIsLoading)
 		try {
-			const built = await Promise.all(entries.map(async ({title, projectId}) => {
-				const {task, parsedLabels} = await buildTaskFromQuickAddTitle({title, projectId})
-				return {task, parsedLabels}
-			}))
+			const hierarchy = isLocalBuild && entries.some(entry => entry.parentIndex != null || entry.requestKey)
+			if (hierarchy) {
+				const depths: number[] = []
+				for (const [index, {parentIndex}] of entries.entries()) {
+					if (parentIndex != null && (parentIndex < 0 || parentIndex >= index)) throw new Error('无法识别子任务的上级。')
+					const depth = parentIndex == null ? 1 : depths[parentIndex] + 1
+					if (depth > MAX_TASK_DEPTH) throw new Error(TASK_DEPTH_MESSAGE)
+					depths.push(depth)
+				}
+			}
+
+			const built = await Promise.all(entries.map(({title, projectId, parentIndex, preparation}) =>
+				buildTaskFromQuickAddTitle({title, projectId}, hierarchy && parentIndex != null, preparation),
+			))
 
 			const taskService = new TaskService()
-			const {tasks, error: bulkError} = isLocalBuild
-				? await createTasksWithUndo(taskService, built.map(b => b.task), headers)
-				: await taskService.bulkCreate(built.map(b => b.task))
+			const buildTasks = built.map(entry => entry.task)
+			const {tasks, error: bulkError} = hierarchy
+				? await createTaskHierarchyWithUndo(taskService, buildTasks, entries, headers)
+				: isLocalBuild
+					? await createTasksWithUndo(taskService, buildTasks, headers)
+					: await taskService.bulkCreate(buildTasks)
 
 			// Labels remain a separate existing operation. If added after creation,
 			// server undo safely refuses to remove that task's newer dependencies.
 
 			const withLabels = built
-				.map(({parsedLabels}, index) => ({task: tasks[index], parsedLabels}))
+				.map(({parsedLabels}, index) => ({task: entries[index].previous ? null : tasks[index], parsedLabels}))
 				.filter(c => c.task !== null && c.parsedLabels.length > 0)
 
 			try {

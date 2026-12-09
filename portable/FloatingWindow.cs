@@ -560,10 +560,11 @@ internal sealed partial class FloatingWindow : Form {
         }
     }
     Dictionary<string, object> ReadObject(string value) { return json.Deserialize<Dictionary<string, object>>(value); }
-    async Task<Dictionary<string, object>> Api(string method, string path, object body, bool retry = true) {
+    async Task<Dictionary<string, object>> Api(string method, string path, object body, bool retry = true, string idempotencyKey = null) {
         using(var request = new HttpRequestMessage(new HttpMethod(method), url + "/api/v2" + path)) {
             string requestToken = token;
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", requestToken);
+            if(idempotencyKey!=null)request.Headers.Add("Idempotency-Key",idempotencyKey);
             bool teamSync=path=="/tasktrace/team/sync" || path.StartsWith("/tasktrace/team/sync?",StringComparison.Ordinal);
             bool recordUndo = undoRecording && method != "GET" && path != "/tasktrace/undo" && !teamSync && !path.StartsWith("/tasktrace/exports/", StringComparison.Ordinal) && !path.StartsWith("/oauth/", StringComparison.Ordinal);
             if(recordUndo) { request.Headers.Add("X-TaskTrace-Undo", "1"); if(undoGroup != null) request.Headers.Add("X-TaskTrace-Undo-Group", undoGroup); }
@@ -571,7 +572,7 @@ internal sealed partial class FloatingWindow : Form {
             using(var response = await SendLocalRequest(path == "/tasktrace/exports/markdown" ? markdownExportHttp : teamSync ? teamSyncHttp : http,request,path == "/tasktrace/exports/markdown" ? (TimeSpan?)TimeSpan.FromMinutes(10) : teamSync ? TimeSpan.FromSeconds(90) : (TimeSpan?)null)) {
                 if(response.StatusCode == HttpStatusCode.Unauthorized && retry) {
                     await RefreshDesktopSession(requestToken);
-                    return await Api(method, path, body, false);
+                    return await Api(method, path, body, false, idempotencyKey);
                 }
                 string responseBody = await response.Content.ReadAsStringAsync();
                 if(!response.IsSuccessStatusCode) {
@@ -614,6 +615,8 @@ internal sealed partial class FloatingWindow : Form {
     string ApiFailureMessage(HttpStatusCode code,string path,string body,string fallback) {
         try {
             var problem=ReadObject(body);object value;
+            if(code==HttpStatusCode.Conflict && path.StartsWith("/projects/",StringComparison.Ordinal) && path.EndsWith("/tasks",StringComparison.Ordinal)
+                && problem.TryGetValue("code",out value) && Convert.ToString(value)=="4090")return TaskDepthMessage;
             string summary=problem.TryGetValue("detail",out value)||problem.TryGetValue("message",out value)?Convert.ToString(value):"";
             var details=new List<string>();
             if(problem.TryGetValue("errors",out value)&&value is IEnumerable)foreach(object entry in (IEnumerable)value){var error=entry as Dictionary<string,object>;object reason;if(error!=null&&error.TryGetValue("message",out reason)&&!String.IsNullOrWhiteSpace(Convert.ToString(reason)))details.Add(Convert.ToString(reason));}
@@ -1038,13 +1041,21 @@ internal sealed partial class FloatingWindow : Form {
         }
         return span;
     }
-    async Task<long> CreateSubtask(long parentId, long projectId, string title, long existingId = 0, int priority = -1) {
-        if(await TaskHierarchySpan(parentId) >= 5) throw new Exception(TaskDepthMessage);
-        using(BeginUndoGroup()) {
-        long childId = existingId;
-        if(childId == 0) { int selectedPriority=priority<0?defaultPriority:priority;var child = await Api("POST", "/projects/" + projectId + "/tasks", new { title = title, priority = ApiPriority(selectedPriority), parent_task_id = parentId }); childId = Convert.ToInt64(child["id"]); }
-        else await Api("POST", "/tasks/" + parentId + "/relations", new { other_task_id = childId, relation_kind = "subtask" });
-        return childId;
+    static long CreatedTaskId(Dictionary<string,object> response) {
+        object value;long id;
+        if(response==null || !response.TryGetValue("id",out value) || !Int64.TryParse(Convert.ToString(value),out id) || id<=0)
+            throw new InvalidOperationException("本机服务没有返回新任务编号，无法确认创建结果。");
+        return id;
+    }
+    async Task<long> CreateSubtask(long parentId, long projectId, string title, long existingId = 0, int priority = -1, string requestKey = null) {
+        using(BeginUndoGroup(requestKey)) {
+            if(existingId>0) {
+                await Api("POST", "/tasks/" + parentId + "/relations", new { other_task_id = existingId, relation_kind = "subtask" });
+                return existingId;
+            }
+            int selectedPriority=priority<0?defaultPriority:priority;
+            var child=await Api("POST","/projects/"+projectId+"/tasks",new {title=title,priority=ApiPriority(selectedPriority),parent_task_id=parentId},idempotencyKey:requestKey??Guid.NewGuid().ToString());
+            return CreatedTaskId(child);
         }
     }
     async Task ShowSubtasks(bool verify=false) {
@@ -1055,6 +1066,7 @@ internal sealed partial class FloatingWindow : Form {
         try {
             var parent = await Api("GET", "/tasks/" + parentId, null);
             long projectId = Convert.ToInt64(parent["project_id"]);
+            bool changed=false;
             using(var dialog = DpiDialog(new Form { Text = "子任务 · " + (string)parent["title"], Size = new Size(450, 470), MinimumSize = new Size(380, 360), Font = Font, TopMost = TopMost, StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false })) {
                 var list = new ListView { Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.None };
                 list.Columns.Add("子任务", 390);
@@ -1063,30 +1075,43 @@ internal sealed partial class FloatingWindow : Form {
                 var feedback = new Label { Dock = DockStyle.Bottom, Height = 46, Text = "子任务独立完成；在主列表中选择它可记录每日进展。" };
                 var add = new Button { Text = "添加子任务", Dock = DockStyle.Fill, Width = 95 };
                 var row = TaskCreationRow(title,priority,"新子任务名称",add);row.Dock=DockStyle.Top;row.Height=70;
-                Button bulk=null;
                 var renameTitle = new TextBox { Dock = DockStyle.Fill, MaxLength = 250, AccessibleName = "修改子任务名称" };
                 var rename = new Button { Text = "保存名称", Dock = DockStyle.Fill, Enabled = false, Width = 95 };
                 var renameRow = TextFieldRow(renameTitle,"修改选中子任务名称",rename);renameRow.Dock=DockStyle.Top;renameRow.Height=58;
                 dialog.Controls.Add(list); dialog.Controls.Add(renameRow); dialog.Controls.Add(row); dialog.Controls.Add(feedback);
-                bool loading = false, writing = false; long pendingId = 0; int pendingPriority=-1; string pendingUndoGroup = null; bool depthLimit = false;
-                Func<Task> reload = async delegate {
-                    loading = true;
+                bool loading=false, writing=false;
+                string requestKey=null, submittedTitle=null;
+                int submittedPriority=-1;
+                Action<Dictionary<string,object>> showChildren = current => {
+                    loading=true;
+                    list.BeginUpdate();
                     try {
-                        depthLimit = await TaskHierarchySpan(parentId) >= 5;
-                        add.Enabled = !depthLimit;if(bulk!=null)bulk.Enabled=!depthLimit && pendingId==0; title.Enabled = !depthLimit && pendingId == 0;priority.Enabled=!depthLimit && pendingId==0;
-                        if(depthLimit) feedback.Text = TaskDepthMessage;
-                        var current = await Api("GET", "/tasks/" + parentId, null);
                         list.Items.Clear();
-                        var relations = current["related_tasks"] as Dictionary<string, object>;
-                        if(relations != null && relations.ContainsKey("subtask")) foreach(Dictionary<string, object> child in (IEnumerable)relations["subtask"]) list.Items.Add(new ListViewItem((string)child["title"]) { Tag = Convert.ToInt64(child["id"]), Checked = Convert.ToBoolean(child["done"]) });
-                    } finally { loading = false; }
+                        object value, children;
+                        var relations=current.TryGetValue("related_tasks",out value)?value as Dictionary<string,object>:null;
+                        if(relations!=null && relations.TryGetValue("subtask",out children) && children is IEnumerable)
+                            foreach(Dictionary<string,object> child in (IEnumerable)children)
+                                list.Items.Add(new ListViewItem((string)child["title"]) {Tag=Convert.ToInt64(child["id"]),Checked=Convert.ToBoolean(child["done"])});
+                    } finally {list.EndUpdate();loading=false;}
                 };
-                bulk=AddBulkButton(row,async delegate{
-                    if(writing || depthLimit || pendingId>0)return;
+                Func<string,Task> reload = async success => {
+                    feedback.Text=success;
+                    try {
+                        var current=await Api("GET","/tasks/"+parentId,null);
+                        projectId=Convert.ToInt64(current["project_id"]);
+                        showChildren(current);
+                    } catch(Exception error) {feedback.Text=success+" 列表刷新失败。"+FloatingRefreshFailure(error);}
+                };
+                var bulk=AddBulkButton(row,async delegate{
+                    if(writing)return;
                     writing=true;
-                    try{if(await ShowBulkTasks(dialog,projectId,parentId,priority.SelectedIndex,(string)parent["title"])){await reload();feedback.Text="批量任务已导入。";}}
-                    catch(Exception error){feedback.Text=error.Message;}
-                    finally{writing=false;}
+                    try {
+                        if(await ShowBulkTasks(dialog,projectId,parentId,priority.SelectedIndex,(string)parent["title"])) {
+                            changed=true;
+                            await reload("批量任务已导入。");
+                        }
+                    } catch(Exception error) {feedback.Text=FloatingSaveFailure(error);}
+                    finally {writing=false;}
                 });
                 list.SelectedIndexChanged += delegate {
                     if(writing) return;
@@ -1099,24 +1124,37 @@ internal sealed partial class FloatingWindow : Form {
                     writing = true; rename.Enabled = false; renameTitle.Enabled = false; list.Enabled = false;
                     try {
                         await Api("PATCH", "/tasks/" + childId, new { title = renameTitle.Text.Trim() });
-                        await reload(); renameTitle.Clear(); feedback.Text = "子任务名称已保存。";
+                        changed=true;renameTitle.Clear(); await reload("子任务名称已保存。");
                     } catch { feedback.Text = "名称保存失败，输入已保留，请重试。"; }
                     finally { writing = false; renameTitle.Enabled = true; list.Enabled = true; rename.Enabled = list.SelectedItems.Count > 0; }
                 };
                 renameTitle.KeyDown += delegate(object sender, KeyEventArgs e) { if(e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; rename.PerformClick(); } };
                 add.Click += async delegate {
-                    if(writing || depthLimit || string.IsNullOrWhiteSpace(title.Text)) return;
-                    writing = true; add.Enabled = false; title.Enabled = false;priority.Enabled=false;
+                    string name=title.Text.Trim();
+                    if(writing || name.Length==0)return;
+                    int selectedPriority=priority.SelectedIndex;
+                    if(requestKey==null || submittedTitle!=name || submittedPriority!=selectedPriority) {
+                        requestKey=Guid.NewGuid().ToString();
+                        submittedTitle=name;
+                        submittedPriority=selectedPriority;
+                    }
+                    writing=true;add.Enabled=false;bulk.Enabled=false;title.Enabled=false;priority.Enabled=false;
                     try {
-                        if(await TaskHierarchySpan(parentId) >= 5) { depthLimit = true; throw new Exception(TaskDepthMessage); }
-                        if(pendingUndoGroup == null) pendingUndoGroup = Guid.NewGuid().ToString();
-                        using(BeginUndoGroup(pendingUndoGroup)) {
-                        if(pendingId == 0) { pendingPriority=priority.SelectedIndex;await CreateSubtask(parentId, projectId, title.Text.Trim(),0,pendingPriority); }
-                        else await CreateSubtask(parentId, projectId, title.Text,pendingId,pendingPriority);
+                        long childId;
+                        try {
+                            using(BeginFloatingSave())childId=await CreateSubtask(parentId,projectId,name,priority:selectedPriority,requestKey:requestKey);
+                        } catch(Exception error) {
+                            feedback.Text=FloatingSaveFailure(error);
+                            return;
                         }
-                        pendingId = 0;pendingPriority=-1; pendingUndoGroup = null; title.Clear();priority.SelectedIndex=defaultPriority; feedback.Text = "子任务已添加。可独立勾选完成。"; add.Text = "添加子任务"; await reload();
-                    } catch(Exception error) { feedback.Text = depthLimit ? TaskDepthMessage : (pendingId == 0 ? "子任务未创建，输入已保留。" : "事项已创建，关联失败；点击重试，不会重复创建。")+" "+error.Message; add.Text = pendingId == 0 ? "添加子任务" : "重试关联"; }
-                    finally { writing = false; add.Enabled = !depthLimit;if(bulk!=null)bulk.Enabled=!depthLimit && pendingId==0; title.Enabled = !depthLimit && pendingId == 0;priority.Enabled=!depthLimit && pendingId==0; }
+                        changed=true;requestKey=null;
+                        title.Clear();priority.SelectedIndex=defaultPriority;
+                        if(!list.Items.Cast<ListViewItem>().Any(item=>Convert.ToInt64(item.Tag)==childId))
+                            list.Items.Add(new ListViewItem(name){Tag=childId});
+                        feedback.Text="子任务已添加。可独立勾选完成。";
+                    } finally {
+                        writing=false;add.Enabled=true;bulk.Enabled=true;title.Enabled=true;priority.Enabled=true;
+                    }
                 };
                 title.KeyDown += delegate(object sender, KeyEventArgs e) { if(e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; add.PerformClick(); } };
                 list.ItemCheck += delegate(object sender, ItemCheckEventArgs e) {
@@ -1125,7 +1163,11 @@ internal sealed partial class FloatingWindow : Form {
                     if(writing) return;
                     writing = true;
                     FloatingUi.Post(dialog,new Action(async delegate {
-                        try { await Api("PATCH", "/tasks/" + id, new { done = done }); RememberTaskCompletion(id,done); await reload(); }
+                        try {
+                            await Api("PATCH","/tasks/"+id,new {done=done});
+                            changed=true;RememberTaskCompletion(id,done);
+                            await reload("子任务状态已保存。");
+                        }
                         catch { feedback.Text = "状态未保存，请重试。"; }
                         finally { writing = false; }
                     }));
@@ -1138,9 +1180,12 @@ internal sealed partial class FloatingWindow : Form {
                         using(var bitmap=new Bitmap(dialog.Width,dialog.Height)){dialog.DrawToBitmap(bitmap,new Rectangle(Point.Empty,dialog.Size));bitmap.Save(Path.Combine(data,"floating-new-subtask-priority-test.png"));}
                     }catch(Exception e){verificationError=e;}finally{dialog.Close();}
                 };
-                await reload(); dialog.ShowDialog(this);if(verificationError!=null)throw verificationError;
+                showChildren(parent);dialog.ShowDialog(this);if(verificationError!=null)throw verificationError;
             }
-            await LoadTasks();
+            if(changed) {
+                try {await LoadTasks();}
+                catch(Exception error) {status.Text="子任务列表刷新失败。"+FloatingRefreshFailure(error);}
+            }
         } catch(Exception e) { Error(e); }
         finally { SetBusy(false); timer.Start(); }
     }

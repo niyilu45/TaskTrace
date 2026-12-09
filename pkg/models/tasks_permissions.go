@@ -45,13 +45,20 @@ func (t *Task) CanUpdate(s *xorm.Session, a web.Auth) (bool, error) {
 
 // CanCreate determines if a user has the permission to create a project task
 func (t *Task) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
+	if err := t.lockCreationRequest(s, a); err != nil {
+		return false, err
+	}
 	// A user can do a task if he has write acces to its project
 	l := &Project{ID: t.ProjectID}
 	allowed, err := l.CanWrite(s, a)
 	if err != nil || !allowed {
 		return allowed, err
 	}
-	return t.canCreateUnderParent(s, a)
+	allowed, err = t.canCreateUnderParent(s, a)
+	if err != nil || !allowed {
+		return allowed, err
+	}
+	return t.checkCreationRequest(s, a)
 }
 
 func (t *Task) canCreateUnderParent(s *xorm.Session, a web.Auth) (bool, error) {

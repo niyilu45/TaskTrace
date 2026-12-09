@@ -1,3 +1,4 @@
+import {flushPromises} from '@vue/test-utils'
 import {setActivePinia, createPinia} from 'pinia'
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 
@@ -35,6 +36,7 @@ const labelSdk = vi.hoisted(() => ({
 
 vi.mock('@/client/queries/labels', () => labelQueries)
 vi.mock('@/client/generated', () => labelSdk)
+vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
 
 import {buildDefaultRemindersForQuickAdd, createTasksWithUndo, useTaskStore} from './tasks'
 import TaskService from '@/services/task'
@@ -42,6 +44,8 @@ import TaskModel from '@/models/task'
 import UserModel from '@/models/user'
 import TaskReminderModel from '@/models/taskReminder'
 import {useKanbanStore} from './kanban'
+import {useProjectStore} from './projects'
+import ProjectModel from '@/models/project'
 import {REMINDER_PERIOD_RELATIVE_TO_TYPES} from '@/types/IReminderPeriodRelativeTo'
 import type {ITaskReminder} from '@/modelTypes/ITaskReminder'
 import type {IBucket} from '@/modelTypes/IBucket'
@@ -234,6 +238,28 @@ describe('local task creation with undo', () => {
 		expect(labelSdk.tasksCreate.mock.calls[0][0].headers).toBe(headers)
 	})
 
+	it('creates Quick Add children in the parent project and keeps success when label linking fails', async () => {
+		setActivePinia(createPinia())
+		useProjectStore().setProject(new ProjectModel({id: 8, title: 'Another project'}))
+		labelQueries.ensureLabels.mockResolvedValue([{id: 9, title: 'test'}])
+		labelSdk.taskLabelsCreate.mockRejectedValueOnce(new Error('Label permission denied'))
+		labelSdk.tasksCreate.mockResolvedValueOnce({data: {id: 104, title: 'New child', project_id: 7}})
+		const subtaskHeaders = {...headers, 'Idempotency-Key': '9de5a1c4-d4f8-408c-aad8-d12b8ebdc54e'}
+
+		await expect(useTaskStore().createNewTask({
+			title: 'New child +Another_project *test',
+			projectId: 7,
+			parentTaskId: 42,
+		}, subtaskHeaders)).resolves.toMatchObject({id: 104, projectId: 7})
+		expect(labelSdk.tasksCreate).toHaveBeenCalledWith(expect.objectContaining({
+			path: {project: 7},
+			body: expect.objectContaining({parent_task_id: 42}),
+			headers: subtaskHeaders,
+		}))
+		await flushPromises()
+		expect(labelSdk.taskLabelsCreate).toHaveBeenCalled()
+	})
+
 	it('stops at the first failure and retains aligned successful results for retry', async () => {
 		const failure = new Error('Offline')
 		labelSdk.tasksCreate.mockResolvedValueOnce({data: {id: 103, title: 'Third', project_id: 7}}).mockRejectedValueOnce(failure)
@@ -242,4 +268,57 @@ describe('local task creation with undo', () => {
 		expect(result.tasks.map(task => task?.id || null)).toEqual([null, null, 103])
 		expect(labelSdk.tasksCreate).toHaveBeenCalledTimes(2)
 	})
+	it('reuses parsed dates when retrying a Quick Add child on a different day', async () => {
+		setActivePinia(createPinia())
+		const store = useTaskStore()
+		const draft = {title: 'Child tomorrow', projectId: 7, parentTaskId: 42}
+		const preparation = {}
+		labelSdk.tasksCreate.mockRejectedValueOnce({status: 503})
+			.mockResolvedValueOnce({data: {id: 500, title: 'Child', project_id: 7}})
+		vi.useFakeTimers({toFake: ['Date']})
+		try {
+			vi.setSystemTime(new Date('2026-12-09T12:00:00'))
+			await expect(store.createNewTask(draft, headers, preparation)).rejects.toEqual({status: 503})
+			vi.setSystemTime(new Date('2026-12-10T12:00:00'))
+			await store.createNewTask(draft, headers, preparation)
+			const firstBody = labelSdk.tasksCreate.mock.calls[0][0].body
+			expect(firstBody.due_date).toBeTruthy()
+			expect(labelSdk.tasksCreate.mock.calls[1][0].body).toEqual(firstBody)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it('retries an indented child under its original row without recreating its parent', async () => {
+		setActivePinia(createPinia())
+		const store = useTaskStore()
+		const entries = [
+			{title: 'Same', projectId: 7, requestKey: 'first-parent'},
+			{title: 'First child', projectId: 7, parentIndex: 0, requestKey: 'first-key'},
+			{title: 'Same', projectId: 7, requestKey: 'second-parent'},
+			{title: 'Second child', projectId: 7, parentIndex: 2, requestKey: 'second-key'},
+		]
+		labelSdk.tasksCreate.mockResolvedValueOnce({data: {id: 301, title: 'Same', project_id: 7}})
+			.mockRejectedValueOnce({status: 503})
+			.mockResolvedValueOnce({data: {id: 302, title: 'Second child', project_id: 7}})
+			.mockResolvedValueOnce({data: {id: 303, title: 'Same', project_id: 7}})
+			.mockResolvedValueOnce({data: {id: 304, title: 'First child', project_id: 7}})
+
+		const firstTry = await store.createNewTasksBulk(entries, headers)
+		expect(firstTry.tasks.map(task => task?.id ?? null)).toEqual([null, null, 301, null])
+		expect(firstTry.error).toEqual({status: 503})
+		const retry = await store.createNewTasksBulk(entries.map((entry, index) => ({...entry, previous: firstTry.tasks[index]})), headers)
+		expect(retry.error).toBeNull()
+		expect(retry.tasks.map(task => task?.id)).toEqual([303, 304, 301, 302])
+		expect(labelSdk.tasksCreate.mock.calls.map(([request]) => [request.body.parent_task_id, request.headers['Idempotency-Key']]))
+			.toEqual([[undefined, 'second-parent'], [301, 'second-key'], [301, 'second-key'], [undefined, 'first-parent'], [303, 'first-key']])
+	})
+
+	it('rejects a six-level batch before creating any tasks', async () => {
+		setActivePinia(createPinia())
+		const entries = Array.from({length: 6}, (_, index) => ({title: 'New task', projectId: 7, parentIndex: index ? index - 1 : null}))
+		await expect(useTaskStore().createNewTasksBulk(entries, headers)).rejects.toThrow('任务最多支持 5 级')
+		expect(labelSdk.tasksCreate).not.toHaveBeenCalled()
+	})
+
 })

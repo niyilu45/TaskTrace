@@ -196,72 +196,143 @@ func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.
 	if err != nil {
 		return false, err
 	}
-	for index := range state.Bindings {
-		binding := &state.Bindings[index]
-		nodeID := taskTraceTeamNodeForTask(binding, taskID)
-		if nodeID == "" {
-			continue
-		}
-		// The local binding is authoritative for the collaboration owner and is
-		// available even while the network share is reconnecting.
-		if taskTraceTeamMembersEqual(binding.Owner, u.Username) {
-			return true, nil
-		}
-		var manifest TaskTraceTeamManifest
-		manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
-		if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
-			var busy ErrTaskTraceTeamFileBusy
-			if errors.As(err, &busy) {
-				return false, fmt.Errorf("read collaboration permissions: %w", err)
-			}
-			// A collaboration task must not silently fall back to ordinary project
-			// write access when teamData is temporarily unavailable.
-			return false, nil
-		}
-		if _, explicit := manifest.Permissions[nodeID]; explicit || taskID == binding.RootTaskID {
-			return taskTraceTeamCan(&manifest, nodeID, "", u.Username, true), nil
-		}
-		// A just-created descendant can be in the local node map before the
-		// next shared manifest is published. Inherit only through the actual
-		// parent chain in this same binding; an explicit choice always wins.
-		var session *xorm.Session
-		if len(sessions) > 0 {
-			session = sessions[0]
-		}
-		if session == nil {
-			session = db.NewReadSession()
-			defer session.Close()
-		}
-		return taskTraceTeamCanWriteUnpublishedDescendant(session, binding, &manifest, taskID, u.Username)
+	if len(state.Bindings) == 0 {
+		return true, nil
 	}
-	return true, nil
-}
+	var s *xorm.Session
+	if len(sessions) > 0 {
+		s = sessions[0]
+	}
+	if s == nil {
+		s = db.NewReadSession()
+		defer s.Close()
+	}
 
-func taskTraceTeamCanWriteUnpublishedDescendant(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, taskID int64, username string) (bool, error) {
-	visited := map[int64]bool{taskID: true}
-	for level := 1; level < MaxTaskHierarchyDepth; level++ {
-		var parents []*TaskRelation
-		if err := s.Where("task_id = ? AND relation_kind = ?", taskID, RelationKindParenttask).Limit(2).Find(&parents); err != nil {
-			return false, err
-		}
-		// Ambiguous legacy parents must not select whichever one is more permissive.
-		if len(parents) != 1 {
-			return false, nil
-		}
-		taskID = parents[0].OtherTaskID
+	var binding *TaskTraceTeamBinding
+	var manifest TaskTraceTeamManifest
+	visited := make(map[int64]bool, MaxTaskHierarchyDepth)
+	for level := 0; level < MaxTaskHierarchyDepth; level++ {
 		if visited[taskID] {
 			return false, nil
 		}
 		visited[taskID] = true
-		node := taskTraceTeamNodeForTask(binding, taskID)
-		if node == "" {
+
+		var nodeID string
+		if binding == nil {
+			// Prefer a task's own binding over its local placement. A newly
+			// added task may only be discoverable through a mapped ancestor.
+			for i := range state.Bindings {
+				candidate := &state.Bindings[i]
+				nodeID = taskTraceTeamNodeForTask(candidate, taskID)
+				if nodeID != "" || taskID == candidate.RootTaskID {
+					binding = candidate
+					break
+				}
+			}
+			if binding != nil {
+				// The local binding continues to grant the owner's access
+				// while the network share is reconnecting.
+				if taskTraceTeamMembersEqual(binding.Owner, u.Username) {
+					return true, nil
+				}
+				manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
+				if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
+					var busy ErrTaskTraceTeamFileBusy
+					if errors.As(err, &busy) {
+						return false, fmt.Errorf("read collaboration permissions: %w", err)
+					}
+					return false, nil
+				}
+			}
+		} else {
+			nodeID = taskTraceTeamNodeForTask(binding, taskID)
+		}
+		if binding != nil && taskID == binding.RootTaskID {
+			if nodeID == "" {
+				nodeID = manifest.RootNode
+			}
+			return taskTraceTeamCan(&manifest, nodeID, "", u.Username, true), nil
+		}
+		if _, explicit := manifest.Permissions[nodeID]; nodeID != "" && explicit {
+			return taskTraceTeamCan(&manifest, nodeID, "", u.Username, true), nil
+		}
+
+		var parents []taskTraceTeamPermissionParentRow
+		if err := taskTraceTeamPermissionParents(s).Where("t.id = ?", taskID).Limit(2).Find(&parents); err != nil {
+			return false, err
+		}
+		if len(parents) == 0 {
 			return false, nil
 		}
-		if _, explicit := manifest.Permissions[node]; explicit || taskID == binding.RootTaskID {
-			return taskTraceTeamCan(manifest, node, "", username, true), nil
+		if parents[0].SharedParentID != nil {
+			// Moving an imported task records its shared parent separately
+			// from the placement that is visible only on this device.
+			if *parents[0].SharedParentID == 0 {
+				return binding == nil, nil
+			}
+			taskID = *parents[0].SharedParentID
+			continue
+		}
+		if len(parents) != 1 {
+			if binding != nil {
+				return false, nil
+			}
+			return taskTraceTeamUnsharedParentPaths(s, taskID, state.Bindings, MaxTaskHierarchyDepth-level)
+		}
+		taskID = parents[0].LocalParentID
+		if taskID == 0 {
+			return binding == nil, nil
 		}
 	}
 	return false, nil
+}
+
+type taskTraceTeamPermissionParentRow struct {
+	SharedParentID *int64
+	LocalParentID  int64
+}
+
+func taskTraceTeamPermissionParents(s *xorm.Session) *xorm.Session {
+	return s.Table("tasks").Alias("t").
+		Select("t.task_trace_shared_parent_id AS shared_parent_id, COALESCE(r.other_task_id, 0) AS local_parent_id").
+		Join("LEFT", []string{"task_relations", "r"}, "r.task_id = t.id AND r.relation_kind = ?", RelationKindParenttask)
+}
+
+// Older databases can have several local parents. Preserve ordinary project
+// permissions only when no branch can reach an active collaboration binding.
+func taskTraceTeamUnsharedParentPaths(s *xorm.Session, taskID int64, bindings []TaskTraceTeamBinding, levels int) (bool, error) {
+	shared := make(map[int64]bool)
+	for _, binding := range bindings {
+		shared[binding.RootTaskID] = true
+		for _, id := range binding.NodeTasks {
+			shared[id] = true
+		}
+	}
+	seen := map[int64]bool{taskID: true}
+	pending := []int64{taskID}
+	for depth := 0; depth < levels && len(pending) > 0; depth++ {
+		for _, id := range pending {
+			if shared[id] {
+				return false, nil
+			}
+		}
+		var parents []taskTraceTeamPermissionParentRow
+		if err := taskTraceTeamPermissionParents(s).In("t.id", pending).Find(&parents); err != nil {
+			return false, err
+		}
+		pending = pending[:0]
+		for _, row := range parents {
+			id := row.LocalParentID
+			if row.SharedParentID != nil {
+				id = *row.SharedParentID
+			}
+			if id != 0 && !seen[id] {
+				seen[id] = true
+				pending = append(pending, id)
+			}
+		}
+	}
+	return len(pending) == 0, nil
 }
 
 // taskTraceTeamOwnsLocalTask reports whether the authenticated user owns the

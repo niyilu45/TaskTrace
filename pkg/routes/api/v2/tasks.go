@@ -29,6 +29,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/conditional"
+	"github.com/google/uuid"
 )
 
 // expandDoc lists the accepted expand values; shared between the by-id and
@@ -254,6 +255,18 @@ func tasksCreate(ctx context.Context, in *struct {
 	task.ProjectID = in.Project // URL wins over body
 	if err := convertToHTML(ctx, &task.Description); err != nil {
 		return nil, translateDomainError(err)
+	}
+	// Keyed task creations can be retried after an ambiguous response.
+	if ec := humabridge.EchoContextFrom(ctx); ec != nil {
+		if raw := (*ec).Request().Header.Get("Idempotency-Key"); raw != "" {
+			key, err := uuid.Parse(raw)
+			if err != nil || key == uuid.Nil || (len(raw) != 32 && len(raw) != 36) {
+				return nil, huma.Error400BadRequest("Idempotency-Key must be a UUID.")
+			}
+			if err := task.SetTaskCreationKey(key, a); err != nil {
+				return nil, translateDomainError(err)
+			}
+		}
 	}
 	if err := handler.DoCreate(ctx, task, a); err != nil {
 		return nil, translateDomainError(err)

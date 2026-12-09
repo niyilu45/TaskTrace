@@ -11,6 +11,14 @@ internal sealed class FloatingBulkLine {
     internal readonly string Id=Guid.NewGuid().ToString();
     internal string Text;
     internal long TaskId;
+    string taskRequestKey, submittedText;
+    internal string TaskRequestKey() {
+        if(taskRequestKey==null || submittedText!=Text) {
+            taskRequestKey=Guid.NewGuid().ToString();
+            submittedText=Text;
+        }
+        return taskRequestKey;
+    }
     internal bool Saved;
     internal FloatingBulkLine(string text){Text=text;}
 }
@@ -109,20 +117,24 @@ internal sealed partial class FloatingWindow {
         var button=new Button {Text="批量导入…",Dock=DockStyle.Fill,Margin=Padding.Empty,AccessibleName="批量导入任务"};
         row.RowStyles[0].Height=28;row.Controls.Add(button,2,0);button.Click+=action;return button;
     }
-    internal static async Task ImportBulkTasks(IList<FloatingBulkLine> lines,long projectId,long parentId,int priority,Func<string,string,object,Task<Dictionary<string,object>>> api,Action<int> progress) {
+    internal static async Task ImportBulkTasks(IList<FloatingBulkLine> lines,long projectId,long parentId,int priority,Func<string,string,object,string,Task<Dictionary<string,object>>> api,Action<int> progress) {
         int count=0;
         foreach(var line in lines){
             if(line.Saved){progress(++count);continue;}
-            if(line.TaskId==0){var payload=new Dictionary<string,object>{{"title",line.Text},{"priority",ApiPriority(priority)}};if(parentId>0)payload["parent_task_id"]=parentId;var created=await api("POST","/projects/"+projectId+"/tasks",payload);line.TaskId=Convert.ToInt64(created["id"]);}
-            else if(parentId>0)await api("POST","/tasks/"+parentId+"/relations",new{other_task_id=line.TaskId,relation_kind="subtask"});
+            if(line.TaskId==0) {
+                var payload=new Dictionary<string,object>{{"title",line.Text},{"priority",ApiPriority(priority)}};
+                if(parentId>0)payload["parent_task_id"]=parentId;
+                var created=await api("POST","/projects/"+projectId+"/tasks",payload,line.TaskRequestKey());
+                line.TaskId=CreatedTaskId(created);
+            }
+            else if(parentId>0)await api("POST","/tasks/"+parentId+"/relations",new{other_task_id=line.TaskId,relation_kind="subtask"},null);
             line.Saved=true;progress(++count);
         }
     }
     async Task<bool> ShowBulkTasks(Form owner,long projectId,long parentId,int priority,string destination) {
         string group=Guid.NewGuid().ToString();
         using(var dialog=new FloatingBulkImportDialog("任务",destination,priority,250,Font,async delegate(IList<FloatingBulkLine> lines,Action<int> progress){
-            if(parentId>0 && await TaskHierarchySpan(parentId)>=5)throw new Exception(TaskDepthMessage);
-            using(BeginUndoGroup(group))await ImportBulkTasks(lines,projectId,parentId,priority,(method,path,body)=>Api(method,path,body),progress);
+            using(BeginUndoGroup(group))await ImportBulkTasks(lines,projectId,parentId,priority,(method,path,body,key)=>Api(method,path,body,idempotencyKey:key),progress);
         })){
             dialog.Icon=Icon;dialog.TopMost=owner.TopMost;DpiDialog(dialog);dialog.FitToWorkArea(Screen.FromControl(owner).WorkingArea);dialog.ShowDialog(owner);
             if(dialog.HasSaved)await RefreshUndo();return dialog.HasSaved;

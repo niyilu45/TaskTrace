@@ -232,6 +232,9 @@ func captureTaskTraceUndo(s *xorm.Session, a web.Auth, method string, model any)
 		snap.TaskID = object.TaskID
 		snap.OutstandingID = object.OutstandingID
 	case *Task:
+		if method == "create" && object.creationRequest != nil && object.creationRequest.TaskID != 0 {
+			return nil, false, nil
+		}
 		if method != "create" && method != "update" && method != "delete" {
 			return nil, false, nil
 		}

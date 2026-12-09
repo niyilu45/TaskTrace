@@ -2,6 +2,7 @@ import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount} from '@vue/test-utils'
 import RelatedTasks from './RelatedTasks.vue'
 import {tasksCreate, tasksRelationsCreate} from '@/client/generated'
+import {taskHierarchySpan, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDepth'
 
 vi.mock('@/client/generated', () => ({tasksCreate: vi.fn(), tasksRelationsCreate: vi.fn(), patchTasksRead: vi.fn()}))
 vi.mock('@/services/task', () => ({default: class {loading = false}}))
@@ -14,13 +15,16 @@ vi.mock('@/stores/auth', () => ({useAuthStore: () => ({settings: {frontendSettin
 vi.mock('vue-router', () => ({useRoute: () => ({name: 'task.detail', fullPath: '/tasks/42'})}))
 vi.mock('vue-i18n', async original => ({...(await original<typeof import('vue-i18n')>()), useI18n: () => ({t: (key: string) => key})}))
 vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
-vi.mock('@/helpers/taskHierarchyDepth', () => ({taskHierarchySpan: async () => 1, assertCanAddSubtask: async () => {}, MAX_TASK_DEPTH: 5, TASK_DEPTH_MESSAGE: '最多五级'}))
+vi.mock('@/helpers/taskHierarchyDepth', () => ({taskHierarchySpan: vi.fn(async () => 1), createSubtaskRequestKey: () => crypto.randomUUID(), MAX_TASK_DEPTH: 5, TASK_DEPTH_MESSAGE: '最多五级'}))
 vi.mock('@/helpers/tasktraceUndo', () => ({useTasktraceUndoGuard: vi.fn(), undoGroupHeaders: () => ({})}))
 vi.mock('@/message', () => ({error: vi.fn(), success: vi.fn(), getErrorText: (cause: Error) => cause.message}))
 
 const global = {stubs: {XButton: true, Icon: true, Multiselect: {name: 'Multiselect', emits: ['create'], template: '<button class="quick-create" @click="$emit(\'create\', \'Quick child\')">Create</button>'}, FancyCheckbox: true, QuickAddMagic: true, Modal: {name: 'Modal', props: ['enabled'], emits: ['submit'], template: '<div v-if="enabled"><slot name="header" /><slot name="text" /><button class="confirm-delete" @click="$emit(\'submit\')">Confirm</button></div>'}, RouterLink: {template: '<a><slot /></a>'}}, mocks: {$t: (key: string) => key}, directives: {focus: {}, tooltip: {}}}
 
-beforeEach(() => vi.clearAllMocks())
+beforeEach(() => {
+	vi.clearAllMocks()
+	vi.mocked(taskHierarchySpan).mockReset().mockResolvedValue(1)
+})
 
 describe('atomic subtask creation', () => {
 	it('deletes a subtask entity instead of unlinking it into a standalone task', async () => {
@@ -73,7 +77,11 @@ describe('atomic subtask creation', () => {
 		await wrapper.get('#showRelatedTasksFormButton').trigger('click')
 		await wrapper.get('.quick-create').trigger('click')
 		await flushPromises()
-		expect(taskStore.createNewTask).toHaveBeenCalledWith({title: 'Quick child', projectId: 7, parentTaskId: 42})
+		expect(taskStore.createNewTask).toHaveBeenCalledWith(
+			{title: 'Quick child', projectId: 7, parentTaskId: 42},
+			expect.objectContaining({'Idempotency-Key': expect.any(String)}),
+			{},
+		)
 		expect(tasksRelationsCreate).not.toHaveBeenCalled()
 		expect(wrapper.text()).toContain('子任务已添加')
 		wrapper.unmount()
@@ -123,4 +131,57 @@ describe('atomic subtask creation', () => {
 		expect(wrapper.text()).not.toContain('子任务已添加')
 		wrapper.unmount()
 	})
+	it('submits without waiting for the optional hierarchy display and shows the server depth error', async () => {
+		vi.mocked(taskHierarchySpan).mockImplementationOnce(() => new Promise(() => {}))
+		vi.mocked(tasksCreate).mockRejectedValueOnce({status: 409, code: 4090})
+		const wrapper = mount(RelatedTasks, {props: {taskId: 42, projectId: 7, editEnabled: true}, global})
+		const input = wrapper.get('#subtask-title-42')
+		expect(input.attributes('disabled')).toBeUndefined()
+		await input.setValue('Depth test')
+		await wrapper.get('.subtask-quick-add').trigger('submit')
+		await flushPromises()
+		expect(tasksCreate).toHaveBeenCalledTimes(1)
+		expect(wrapper.text()).toContain(TASK_DEPTH_MESSAGE)
+		expect(input.element).toHaveProperty('value', 'Depth test')
+		wrapper.unmount()
+	})
+
+	it('uses one key for a transient retry and a fresh key for the next child with the same title', async () => {
+		vi.mocked(tasksCreate)
+			.mockRejectedValueOnce({status: 503})
+			.mockResolvedValueOnce({data: {id: 101, title: 'Child'}} as never)
+			.mockResolvedValueOnce({data: {id: 102, title: 'Child'}} as never)
+		const wrapper = mount(RelatedTasks, {props: {taskId: 42, projectId: 7, editEnabled: true}, global})
+		const input = wrapper.get('#subtask-title-42')
+		const form = wrapper.get('.subtask-quick-add')
+		await input.setValue('Child')
+		await form.trigger('submit')
+		await vi.waitFor(() => expect(input.element).toHaveProperty('value', ''))
+		const key = new Headers(vi.mocked(tasksCreate).mock.calls[0][0].headers as HeadersInit).get('Idempotency-Key')
+		expect(key).toMatch(/^[0-9a-f-]{36}$/i)
+		expect(new Headers(vi.mocked(tasksCreate).mock.calls[1][0].headers as HeadersInit).get('Idempotency-Key')).toBe(key)
+		await input.setValue('Child')
+		await form.trigger('submit')
+		await flushPromises()
+		expect(new Headers(vi.mocked(tasksCreate).mock.calls[2][0].headers as HeadersInit).get('Idempotency-Key')).not.toBe(key)
+		expect(wrapper.findAll('.tasks .task')).toHaveLength(2)
+		wrapper.unmount()
+	})
+
+	it('ignores overlapping submission and renders a child already returned by refresh only once', async () => {
+		let finish!: (value: never) => void
+		vi.mocked(tasksCreate).mockImplementationOnce(() => new Promise<never>(resolve => { finish = resolve }))
+		const wrapper = mount(RelatedTasks, {props: {taskId: 42, projectId: 7, editEnabled: true}, global})
+		await wrapper.get('#subtask-title-42').setValue('Child')
+		await wrapper.get('.subtask-quick-add').trigger('submit')
+		await wrapper.get('.subtask-quick-add').trigger('submit')
+		const child = {id: 99, title: 'Child', projectId: 7, done: false}
+		await wrapper.setProps({initialRelatedTasks: {subtask: [child as never]}})
+		finish({data: {id: 99, title: 'Child'}} as never)
+		await flushPromises()
+		expect(tasksCreate).toHaveBeenCalledTimes(1)
+		expect(wrapper.findAll('.tasks .task')).toHaveLength(1)
+		wrapper.unmount()
+	})
+
 })

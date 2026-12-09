@@ -3,6 +3,7 @@ import {getProjectFromPrefix, PrefixMode} from '@/modules/quickAddMagic'
 export interface TaskWithParent {
 	title: string,
 	parent: string | null,
+	parentIndex: number | null,
 	project: string | null,
 }
 
@@ -10,7 +11,7 @@ function cleanupTitle(title: string) {
 	return title.replace(/^((\* |\+ |- )(\[ \] )?)/g, '')
 }
 
-const spaceRegex = /^ */
+const spaceRegex = /^[ \t]*/
 
 /**
  * @param taskTitles should be multiple lines of task tiles with indention to declare their parent/subtask
@@ -19,7 +20,7 @@ const spaceRegex = /^ */
 export function parseSubtasksViaIndention(taskTitles: string, prefixMode: PrefixMode): TaskWithParent[] {
 	let titles = taskTitles
 		.split(/[\r\n]+/)
-		.filter(t => t.replace(/\s/g, '').length > 0) // Remove titles which are empty or only contain spaces / tabs
+		.filter(title => cleanupTitle(title.trimStart()).trim() !== '')
 
 	if (titles.length == 0) {
 		return []
@@ -47,6 +48,7 @@ export function parseSubtasksViaIndention(taskTitles: string, prefixMode: Prefix
 		const task: TaskWithParent = {
 			title: cleanupTitle(title),
 			parent: null,
+			parentIndex: null,
 			project: null,
 		}
 
@@ -64,7 +66,8 @@ export function parseSubtasksViaIndention(taskTitles: string, prefixMode: Prefix
 			let pi = 1
 			let parentSpaces: number
 			do {
-				task.parent = cleanupTitle(titles[index - pi])
+				task.parentIndex = index - pi
+				task.parent = cleanupTitle(titles[task.parentIndex])
 				pi++
 				const parentMatched = spaceRegex.exec(task.parent)
 				parentSpaces = parentMatched ? parentMatched[0].length : 0
