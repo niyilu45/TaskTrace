@@ -55,20 +55,29 @@ internal sealed partial class FloatingWindow {
     async Task<long> UploadEditorFile(long taskId,byte[] bytes,string name,string contentType) {
         if(bytes==null || bytes.Length==0)throw new Exception("附件内容为空，当前输入已保留，请重新选择图片或文件。");
         if(bytes.Length>64*1024*1024)throw new Exception("单个附件不能超过 64 MB，请选择较小的文件。");
-        await Api("GET","/tasks/"+taskId,null);
-        using(var body=new MultipartFormDataContent()) {
-            var file=new ByteArrayContent(bytes);file.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
-            body.Add(file,"files",Path.GetFileName(name));
-            using(var request=new HttpRequestMessage(HttpMethod.Post,url+"/api/v2/tasks/"+taskId+"/attachments")) {
-                request.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",token);request.Content=body;
-                using(var response=await SendLocalRequest(http,request)) {
-                    string responseBody=await response.Content.ReadAsStringAsync();
-                    if(!response.IsSuccessStatusCode) {
-                        string path="/tasks/"+taskId+"/attachments";
-                        string reason=ApiFailureMessage(response.StatusCode,path,responseBody,"附件上传失败，当前输入已保留，请重试。");
-                        throw new FloatingApiException((int)response.StatusCode,"POST",path,reason);
+        string path="/tasks/"+taskId+"/attachments";
+        bool renewalRetried=false,busyRetried=false;
+        for(;;) {
+            using(var body=new MultipartFormDataContent()) {
+                var file=new ByteArrayContent(bytes);file.Headers.ContentType=new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+                body.Add(file,"files",Path.GetFileName(name));
+                using(var request=new HttpRequestMessage(HttpMethod.Post,url+"/api/v2"+path)) {
+                    string requestToken=token;
+                    request.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",requestToken);request.Content=body;
+                    using(var response=await SendLocalRequest(http,request)) {
+                        if(response.StatusCode==HttpStatusCode.Unauthorized && !renewalRetried) {
+                            renewalRetried=true;await RefreshDesktopSession(requestToken);continue;
+                        }
+                        if(response.StatusCode==HttpStatusCode.ServiceUnavailable && !busyRetried) {
+                            busyRetried=true;await Task.Delay(180,SaveCancellation);continue;
+                        }
+                        string responseBody=await response.Content.ReadAsStringAsync();
+                        if(!response.IsSuccessStatusCode) {
+                            string reason=ApiFailureMessage(response.StatusCode,path,responseBody,"附件上传失败，当前输入已保留，请重试。");
+                            throw new FloatingApiException((int)response.StatusCode,"POST",path,reason);
+                        }
+                        return UploadedEditorAttachmentId(responseBody);
                     }
-                    return UploadedEditorAttachmentId(responseBody);
                 }
             }
         }

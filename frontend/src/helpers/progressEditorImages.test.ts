@@ -38,6 +38,16 @@ describe('progress editor images', () => {
 		expect(isProgressImageAttachment({file: {name: 'report.png'}} as never)).toBe(false)
 	})
 
+	it('retries an explicitly rejected attachment once during the same progress save', async () => {
+		vi.mocked(taskAttachmentsUpload).mockRejectedValueOnce({status: 503, detail: 'The database is busy.'})
+			.mockResolvedValueOnce({data: {success: [{id: 46}]}} as never)
+		const html = await persistProgressImages('<img src="data:image/png;base64,AQID">', 8)
+		expect(html).toBe('<img src="/api/v1/tasks/8/attachments/46">')
+		expect(taskAttachmentsUpload).toHaveBeenCalledTimes(2)
+		const requests = vi.mocked(taskAttachmentsUpload).mock.calls
+		expect(requests[0][0].body.files[0]).toBe(requests[1][0].body.files[0])
+	})
+
 	it('classifies only generated legacy outstanding image names as inline media', () => {
 		for (const name of [
 			'outstanding-0123456789abcdef0123456789abcdef.png',

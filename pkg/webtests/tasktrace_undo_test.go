@@ -17,6 +17,7 @@
 package webtests
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -59,6 +60,31 @@ func undoStatus(t *testing.T, e *echo.Echo, token string) models.TaskTraceUndo {
 	var status models.TaskTraceUndo
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
 	return status
+}
+
+func TestTaskTraceUndoProgressReplay(t *testing.T) {
+	e, err := setupTestEnv()
+	require.NoError(t, err)
+	token := humaTokenFor(t, &testuser1)
+
+	marker := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"id":%q,"author":%q}`, uuid.NewString(), testuser1.Username)))
+	body, err := json.Marshal(map[string]string{"comment": "<h3>Daily progress</h3><p>Retried progress</p><!--tasktrace-team:" + marker + "-->"})
+	require.NoError(t, err)
+	const commentsPath = "/api/v2/tasks/1/comments"
+	first := undoRequest(t, e, http.MethodPost, commentsPath, string(body), token, uuid.NewString(), true)
+	require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+	var saved models.TaskComment
+	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &saved))
+	require.Positive(t, saved.ID)
+	status := undoStatus(t, e, token)
+	require.Equal(t, 1, status.Count)
+
+	replay := undoRequest(t, e, http.MethodPost, commentsPath, string(body), token, uuid.NewString(), true)
+	require.Equal(t, http.StatusCreated, replay.Code, replay.Body.String())
+	var replayed models.TaskComment
+	require.NoError(t, json.Unmarshal(replay.Body.Bytes(), &replayed))
+	require.Equal(t, saved.ID, replayed.ID)
+	require.Equal(t, status, undoStatus(t, e, token))
 }
 
 func TestTaskTraceUndoHTTPAtomicGroup(t *testing.T) {

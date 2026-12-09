@@ -4,18 +4,20 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal sealed partial class FloatingWindow {
     long undoId;
-    string undoLabel = "", undoGroup;
+    string undoLabel = "";
+    readonly AsyncLocal<string> undoGroup=new AsyncLocal<string>();
     bool undoRecording = true, undoing;
     sealed class UndoScope : IDisposable {
         readonly FloatingWindow owner;
         readonly string previous;
-        public UndoScope(FloatingWindow window, string group) { owner=window; previous=window.undoGroup; if(previous==null)window.undoGroup=group ?? Guid.NewGuid().ToString(); }
-        public void Dispose() { owner.undoGroup=previous; }
+        public UndoScope(FloatingWindow window, string group) { owner=window; previous=window.undoGroup.Value; if(previous==null)window.undoGroup.Value=group ?? Guid.NewGuid().ToString(); }
+        public void Dispose() { owner.undoGroup.Value=previous; }
     }
     IDisposable BeginUndoGroup(string group = null) { return new UndoScope(this,group); }
     void InitializeUndo(ContextMenuStrip menu) {

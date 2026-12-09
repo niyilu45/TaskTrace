@@ -475,6 +475,9 @@ func finishTaskTraceUndo(s *xorm.Session, a web.Auth, method string, model any, 
 		}
 	case *TaskComment:
 		if method == "create" {
+			if object.creationReplayed {
+				return "", "", nil, false, nil
+			}
 			snap.CommentID = object.ID
 		}
 	}

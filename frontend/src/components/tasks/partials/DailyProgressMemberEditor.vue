@@ -11,9 +11,9 @@
 			<button
 				type="submit"
 				class="button is-primary"
-				:disabled="saving || restoring || unchanged"
+				:disabled="saving || restoring || importingMedia || unchanged"
 			>
-				{{ saving ? '正在保存…' : '保存此成员进展' }}
+				{{ saving ? '正在保存…' : importingMedia ? '正在插入图片或文件…' : '保存此成员进展' }}
 			</button>
 		</div>
 		<Editor
@@ -24,6 +24,7 @@
 			:upload-callback="stageProgressImages"
 			:placeholder="`修改 ${author} 在 ${date} 的进展`"
 			@save="save"
+			@uploading="importingMedia = $event"
 		/>
 		<p
 			class="member-progress-editor__status"
@@ -37,7 +38,7 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import type {TaskComment} from '@/client/generated'
-import {saveProgressComment} from '@/helpers/saveProgressComment'
+import {readProgressHistoryForSave, saveProgressComment} from '@/helpers/saveProgressComment'
 import {taskSaveFailureMessage} from '@/helpers/taskSave'
 import Editor from '@/components/input/AsyncEditor'
 import {mergedDay} from '@/helpers/progressNotes'
@@ -47,7 +48,6 @@ import {countProgressImages, persistProgressImages, stageProgressImages} from '@
 import {deleteTaskTraceDraft, forgetRememberedTaskTraceDraft, readTaskTraceDraft, rememberTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
 import {undoGroupHeaders, undoInProgress, useTasktraceUndoGuard} from '@/helpers/tasktraceUndo'
-import {readTaskHistory} from '@/helpers/sharedOutstanding'
 import {editorContentSignature} from '@/helpers/editorContentSignature'
 
 const props = defineProps<{
@@ -63,6 +63,7 @@ const progress = ref('')
 const references = ref<ProgressReference[]>([])
 const restoring = ref(true)
 const saving = ref(false)
+const importingMedia = ref(false)
 const message = ref('')
 const loadedId = ref<number>()
 const loadedTeamId = ref('')
@@ -79,13 +80,13 @@ const unchanged = computed(() => snapshot.value === savedSnapshot.value)
 const cacheDay = computed(() => `${props.date}--${encodeURIComponent(props.author.trim().toLowerCase()) || 'member'}`)
 type CachedDraft = {progress?: string, references?: ProgressReference[]}
 
-useTasktraceUndoGuard(() => saving.value || restoring.value || !unchanged.value, '请先保存协作成员的每日进展草稿。')
+useTasktraceUndoGuard(() => saving.value || importingMedia.value || restoring.value || !unchanged.value, '请先保存协作成员的每日进展草稿。')
 
 async function load() {
 	const identity = JSON.stringify([props.taskId, props.date, props.author])
 	// A synchronization refresh may update other members while this editor
 	// contains a draft. Reload pristine editors, but keep an active edit intact.
-	if (identity === loadedIdentity && (saving.value || (!restoring.value && !unchanged.value))) return
+	if (identity === loadedIdentity && (saving.value || importingMedia.value || (!restoring.value && !unchanged.value))) return
 	loadedIdentity = identity
 	const request = ++version
 	restoring.value = true
@@ -136,11 +137,11 @@ async function cacheDraft() {
 		references: normalizeProgressReferences(references.value),
 		images: [],
 	})
-	if (request === version && before === snapshot.value && !unchanged.value) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
+	if (request === version && !saving.value && before === snapshot.value && !unchanged.value) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
 }
 
 async function save() {
-	if (undoInProgress.value || saving.value || restoring.value || unchanged.value) return
+	if (undoInProgress.value || saving.value || importingMedia.value || restoring.value || unchanged.value) return
 	const taskId = props.taskId, day = props.date, author = props.author, editor = props.editor
 	const request = version, cache = cacheDay.value
 	const submittedReferences = normalizeProgressReferences(references.value)
@@ -158,7 +159,7 @@ async function save() {
 	}
 	saving.value = true
 	try {
-		const latest = await readTaskHistory(taskId, {fresh: true})
+		const latest = await readProgressHistoryForSave(taskId)
 		const selected = mergedDay(latest, day, author)
 		const body = await persistProgressImages(prepared, taskId, applyUploaded)
 		const identity = `${taskId}:${day}:${author.trim().toLowerCase()}`
@@ -193,7 +194,7 @@ async function save() {
 }
 
 useAutoSave(async () => {
-	if (autoSaveSettings.enabled) await cacheDraft()
+	if (autoSaveSettings.enabled && !saving.value) await cacheDraft()
 })
 onMounted(() => window.addEventListener('beforeunload', handleBeforeUnload))
 onBeforeUnmount(() => {

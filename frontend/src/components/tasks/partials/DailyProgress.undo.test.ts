@@ -12,8 +12,9 @@ import {undoBlockReason, undoInProgress} from '@/helpers/tasktraceUndo'
 const draftMocks = vi.hoisted(() => ({write: vi.fn(async () => {}), read: vi.fn(async () => null), remove: vi.fn(async () => {}), check: undefined as undefined | (() => Promise<void>)}))
 vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
 vi.mock('@/components/input/AsyncEditor', () => ({default: {
+	name: 'ProgressTestEditor',
 	props: ['modelValue'],
-	emits: ['update:modelValue', 'save'],
+	emits: ['update:modelValue', 'save', 'uploading'],
 	template: '<textarea class="mock-rich-editor" :value="modelValue" @input="$emit(`update:modelValue`, $event.target.value)" @keydown.ctrl.enter.prevent="$emit(`save`)" />',
 }}))
 vi.mock('@/helpers/autoSave', () => ({autoSaveSettings: {enabled: false}, useAutoSave: (check: () => Promise<void>) => { draftMocks.check = check }}))
@@ -109,7 +110,7 @@ describe('daily progress Undo drafts', () => {
 		expect(taskCommentsCreate).toHaveBeenCalledTimes(2)
 		const first = readTeamCommentMarker(vi.mocked(taskCommentsCreate).mock.calls[0][0].body?.comment || '')
 		const second = readTeamCommentMarker(vi.mocked(taskCommentsCreate).mock.calls[1][0].body?.comment || '')
-		expect(first?.id).toBeTruthy()
+		expect(first?.id).toMatch(/^local-progress-/)
 		expect(second?.id).toBe(first?.id)
 	})
 
@@ -246,6 +247,59 @@ it('refreshes saved member progress without replacing an in-progress local edit'
 
 
 describe('web progress save reliability', () => {
+	it('recovers a transient history failure with one click on the own-progress editor', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		wrapper = mount(DailyProgress, {props: {taskId: 81}})
+		await flushPromises()
+		await wrapper.get('.daily-progress__editor textarea').setValue('<p>save once</p>')
+		vi.mocked(readTaskHistory).mockRejectedValueOnce({status: 503})
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await vi.waitFor(() => expect(wrapper.get('[role=status]').text()).toContain('已正式保存'))
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(taskCommentsCreate).toHaveBeenCalledWith(expect.objectContaining({body: expect.objectContaining({comment: expect.stringContaining('save once')})}))
+	})
+
+	it('recovers a transient history failure on the first submit for a member revision', async () => {
+		const history = [{id: 21, comment: '<h3>每日进展 · 2026-12-02</h3><p>member old</p>' + serializeTeamCommentMarker({id: 'member-old', author: 'alice'})}]
+		vi.mocked(readTaskHistory).mockReset().mockRejectedValueOnce({status: 503}).mockResolvedValue(history)
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		wrapper = mount(DailyProgressMemberEditor, {props: {taskId: 81, date: '2026-12-02', author: 'alice', editor: 'current', history}})
+		await flushPromises()
+		await wrapper.get('textarea').setValue('<p>member edited</p>')
+		await wrapper.trigger('submit')
+		await vi.waitFor(() => expect(wrapper.get('[role=status]').text()).toContain('当天进展已保存'))
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(taskCommentsCreate).toHaveBeenCalledWith(expect.objectContaining({body: expect.objectContaining({comment: expect.stringContaining('data-tasktrace-team-merged="member-old"')})}))
+	})
+	it('prevents saving a partial draft while pasted images are being inserted', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		wrapper = mount(DailyProgress, {props: {taskId: 81}})
+		await flushPromises()
+		const editor = wrapper.getComponent({name: 'ProgressTestEditor'})
+		const area = editor.get('textarea')
+		const button = wrapper.get('.daily-progress__heading-row button')
+		await area.setValue('<p>Text and pasted image</p>')
+		editor.vm.$emit('uploading', true)
+		await flushPromises()
+
+		expect(button.attributes('disabled')).toBeDefined()
+		expect(button.text()).toContain('正在插入')
+		await area.trigger('keydown', {key: 'Enter', ctrlKey: true})
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+
+		await area.setValue('<p>Text and pasted image</p><img src="/api/v1/tasks/81/attachments/9">')
+		editor.vm.$emit('uploading', false)
+		await flushPromises()
+		await button.trigger('click')
+		await flushPromises()
+
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(taskCommentsCreate).toHaveBeenCalledWith(expect.objectContaining({body: expect.objectContaining({comment: expect.stringContaining('/attachments/9')})}))
+	})
 	it('reports a committed save as successful when its follow-up history read fails', async () => {
 		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([])
 		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})

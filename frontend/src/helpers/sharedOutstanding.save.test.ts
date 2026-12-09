@@ -37,6 +37,14 @@ describe('shared outstanding save recovery', () => {
 		expect(history[0].comment).toContain('Member note')
 	})
 
+	it('retries a transient list read failure before the first write', async () => {
+		list.mockRejectedValueOnce({status: 503})
+		const saved = await changeOutstanding(42, add)
+		expect(saved.map(item => item.id)).toEqual([added.id])
+		expect(list).toHaveBeenCalledTimes(2)
+		expect(create).toHaveBeenCalledOnce()
+	})
+
 	it('retries a temporary server failure with the same item id and undo group', async () => {
 		create.mockRejectedValueOnce({status: 500, detail: 'unexpected error occurred'})
 		const saved = await changeOutstanding(42, add)

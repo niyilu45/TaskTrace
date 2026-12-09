@@ -156,7 +156,15 @@ function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>,
 
 export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[]) => OutstandingItem[], headers = undoGroupHeaders()) {
 	for (let attempt = 0; ; attempt++) {
-		const current = sharedOutstanding(await readTaskHistory(taskId, {fresh: true}))
+		let history: TaskComment[]
+		try {
+			history = await readTaskHistory(taskId, {fresh: true})
+		} catch (cause) {
+			if (attempt >= 2 || !transientOutstandingFailure(cause)) throw cause
+			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
+			continue
+		}
+		const current = sharedOutstanding(history)
 		const items = change(current.items)
 		if (outstandingChangeApplied(current, items)) return current.items
 		try {

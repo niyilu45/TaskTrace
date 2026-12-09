@@ -430,7 +430,7 @@ internal sealed partial class FloatingWindow {
         output.Append((html??"").Substring(cursor));string saved=output.ToString();return description?TaskDescriptionEditorHtml(saved):ProgressSnapshotHtml(saved,taskId);
     }
 
-    Task<string> PersistProgressEditorImages(long taskId,string html) {return PersistInlineEditorImages(taskId,html,false);}
+    Task<string> PersistProgressEditorImages(long taskId,string html,Dictionary<string,long> uploaded=null) {return PersistInlineEditorImages(taskId,html,false,uploaded);}
     Task<string> PersistTaskDescriptionEditorImages(long taskId,string html) {return PersistInlineEditorImages(taskId,html,true);}
     Task<string> PersistOutstandingNoteEditorImages(long taskId,string html,Dictionary<string,long> uploaded) {return PersistInlineEditorImages(taskId,html,true,uploaded);}
 }

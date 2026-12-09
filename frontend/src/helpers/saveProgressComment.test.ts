@@ -26,6 +26,12 @@ describe('progress write recovery', () => {
 		expect(calls[0][0].body).toEqual(calls[1][0].body)
 		expect(calls[0][0].headers).toEqual(calls[1][0].headers)
 	})
+	it('recovers a write acknowledgement without a usable comment ID', async () => {
+		vi.mocked(taskCommentsCreate).mockResolvedValueOnce({data: {}} as never)
+		vi.mocked(readTaskHistory).mockResolvedValue([{id: 31, comment}])
+		expect((await saveProgressComment(8, comment, undefined, headers)).id).toBe(31)
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+	})
 	it('recognizes a lost create reply without creating another comment', async () => {
 		vi.mocked(taskCommentsCreate).mockRejectedValueOnce(new TypeError('Failed to fetch'))
 		vi.mocked(readTaskHistory).mockResolvedValue([{id: 31, comment}])

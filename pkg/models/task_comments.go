@@ -43,6 +43,7 @@ type TaskComment struct {
 
 	// Set only by the request permission check, never by collaboration replay.
 	recordOutstandingActivity bool
+	creationReplayed          bool
 
 	Created time.Time `xorm:"created" json:"created" readOnly:"true" doc:"A timestamp when this comment was created. You cannot change this value."`
 	Updated time.Time `xorm:"updated" json:"updated" readOnly:"true" doc:"A timestamp when this comment was last updated. You cannot change this value."`
@@ -111,6 +112,7 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 			}
 			candidate.Author = tc.Author
 			*tc = *candidate
+			tc.creationReplayed = true
 			return nil
 		}
 	}

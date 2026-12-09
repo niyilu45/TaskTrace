@@ -38,6 +38,8 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
     internal bool LoseNextOutstandingReply;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
+    internal bool BusyNextProgress,BusyNextImage,ExpireNextImage;
+    internal int AttachmentAttempts,FailAttachmentAttempt,Renewals;
     internal TaskCompletionSource<bool> HeldHistory;
     internal const string AttachmentFailure = "fixture: attachment could not be written";
     internal const string Failure = "fixture write denied: progress remains editable";
@@ -57,7 +59,9 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellation) {
         string path=request.RequestUri.AbsolutePath,method=request.Method.Method;
-        if(path=="/api/v2/tasktrace/team" && method=="GET")return Reply(new {enabled=false});
+        if(path=="/api/v2/oauth/token" && method=="POST"){Renewals++;return Reply(new{access_token="test.jwt.token",refresh_token="new-refresh-token"});}
+        if(path=="/api/v2/tasktrace/team" && method=="GET")return Reply(new {enabled=true,username=Environment.UserName,
+            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56},owner=Environment.UserName}}});
         if(path=="/api/v2/tasktrace/undo" && method=="GET")return Reply(new {id=0,label=""});
         if(path=="/api/v2/projects" && method=="GET")return Reply(new {items=new object[0],total=0});
         if(path=="/api/v2/tasktrace/tasks/44/priority" && method=="PUT") {
@@ -71,7 +75,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         if(!Int64.TryParse(parts[4],out taskId))throw new InvalidOperationException("Unexpected task id");
         if(parts.Length==5 && method=="GET")return Reply(new {id=taskId,title="Progress save fixture "+taskId,description=""});
         if(parts.Length==6 && parts[5]=="attachments" && method=="POST") {
-            if(FailNextAttachment){FailNextAttachment=false;return Reply(new {success=(object)null,errors=new[]{new {message=AttachmentFailure}}},HttpStatusCode.Created);}
+            AttachmentAttempts++;
+            if(ExpireNextImage){ExpireNextImage=false;return Reply(new{detail="expired"},HttpStatusCode.Unauthorized);}
+            if(BusyNextImage){BusyNextImage=false;return Reply(new{detail="database is busy"},HttpStatusCode.ServiceUnavailable);}
+            if(FailNextAttachment || AttachmentAttempts==FailAttachmentAttempt){FailNextAttachment=false;return Reply(new {success=(object)null,errors=new[]{new {message=AttachmentFailure}}},HttpStatusCode.Created);}
             var multipart=(MultipartFormDataContent)request.Content;
             long attachmentId=++sequence;
             attachments[attachmentId]=await multipart.First().ReadAsByteArrayAsync();
@@ -97,6 +104,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 bool daily=html.Contains("每日进展");
                 if(daily) {
                     DailyAttempts++;
+                    if(BusyNextProgress){BusyNextProgress=false;return Reply(new{detail="database is busy"},HttpStatusCode.ServiceUnavailable);}
                     if(FailNextProgress){FailNextProgress=false;return Reply(new {message=Failure},HttpStatusCode.Forbidden);}
                 }
                 bool outstanding=(taskId==44 || taskId==48) && html.StartsWith("<h3 data-tasktrace-comment-type=\"outstanding\">",StringComparison.Ordinal);
@@ -244,9 +252,6 @@ internal sealed partial class FloatingWindow {
             browser.Document.InvokeScript("eval",new object[]{"var e=document.getElementById('progress-editor'),r=document.createRange(),s=window.getSelection();r.selectNodeContents(e);r.collapse(false);s.removeAllRanges();s.addRange(r);rememberTaskTraceRange()"});
             browser.Document.InvokeScript("eval",new object[]{"pasteTaskTrace({preventDefault:function(){}})"});
             await SaveUntil(()=>ui.Editor.IsPastePending,"Detached async paste was not visible to original Save");
-            int before=fake.DailyWrites;
-            ui.Save.PerformClick();
-            SaveCheck(fake.DailyWrites==before && ui.Feedback.Text.Contains("正在读取粘贴"),"Original Save ignored detached paste still in progress");
             string picture;
             using(var bitmap=new Bitmap(40,24))
             using(var stream=new MemoryStream()) {
@@ -370,13 +375,22 @@ internal sealed partial class FloatingWindow {
             active.Save.PerformClick();await Task.Delay(50);
             SaveCheck(fake.DailyAttempts==beforeSwitch,"Save during date loading submitted old text under the new date");
             loading.SetResult(true);
-            await SaveUntil(()=>active.Feedback.Text.Contains("此日期尚无进展") && active.Save.Enabled,"New date failed to finish loading");
+            await SaveUntil(()=>active.Feedback.Text.Contains("请先填写当天进展") && active.Save.Enabled,"New date failed to finish loading");
             SaveCheck(Plain(active.Editor.Html)=="","Old-day editor content remained after switching to a blank date");
             SilentProgressEdit(active,"昨日独立的进展");
             await PressSave(active,fake,4,"New-day save failed after loading");
             SaveCheck(SavedDay(fake,42,yesterday)=="昨日独立的进展" && SavedDay(fake,42,DateTime.Today)=="失败后保留的输入","Date switch mixed old and new content");
             active.Day.Value=DateTime.Today;
             await SaveUntil(()=>Plain(active.Editor.Html)=="失败后保留的输入","Switching back did not restore the saved original date");
+            SilentProgressEdit(active,"暂未保存的原日期草稿");
+            loading=new TaskCompletionSource<bool>();fake.HeldHistory=loading;reads=fake.HistoryReads;beforeSwitch=fake.DailyAttempts;
+            active.Day.Value=yesterday;
+            await SaveUntil(()=>fake.HistoryReads>reads,"Failed date-switch fixture did not reach history");
+            active.Save.PerformClick();
+            loading.SetException(new HttpRequestException("fixture: requested day unavailable"));
+            await SaveUntil(()=>active.Save.Enabled && active.Day.Value.Date==DateTime.Today,"Failed date-switch did not restore the original date");
+            SaveCheck(fake.DailyAttempts==beforeSwitch && Plain(active.Editor.Html)=="暂未保存的原日期草稿",
+                "Queued save committed to the old date after the requested one could not load");
             Console.WriteLine("PASS Save is guarded during asynchronous date loading; both dates retain separate records.");
 
             await CloseSaveUi(active);active=null;
@@ -664,11 +678,9 @@ internal sealed partial class FloatingWindow {
                 long id=collaborative?56:55;
                 if(collaborative)fake.Seed(id,"<h3>每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3><p>旧记录</p>"+FloatingTeamMarkerHtml("old-retry-record",Environment.UserName));
                 ui=await OpenSaveUi(id);SilentProgressEdit(ui,"响应丢失后的安全重试");
-                int posts=fake.DailyPosts;fake.LoseNextDailyReply=true;ui.Save.PerformClick();
-                await SaveUntil(()=>!fake.LoseNextDailyReply && ui.Save.Enabled,"Interrupted write response did not restore Save");
-                SaveCheck(unsavedUpdateEditors.Last().IsDirty(),"An unconfirmed write discarded the input");
-                int attempts=fake.DailyAttempts;ui.Save.PerformClick();
-                await SaveUntil(()=>fake.DailyAttempts>attempts && ui.Save.Enabled,"Retry after a lost reply did not finish");
+                int posts=fake.DailyPosts,attempts=fake.DailyAttempts;
+                fake.LoseNextDailyReply=true;ui.Save.PerformClick();
+                await SaveUntil(()=>fake.DailyAttempts==attempts+2 && ui.Save.Enabled,"One click did not recover a lost write response");
                 SaveCheck(fake.DailyPosts==posts+1 && DailyHistory(fake.Notes(id)).Count(note=>DayOf(note)==DateTime.Today.ToString("yyyy-MM-dd"))==1 &&
                     !unsavedUpdateEditors.Last().IsDirty(),"Lost-response retry duplicated a daily record or retained dirty state");
                 await CloseSaveUi(ui);ui=null;
@@ -688,6 +700,73 @@ internal sealed partial class FloatingWindow {
         if(ui!=null)await CloseSaveUi(ui);
         if(failure!=null)throw failure;
     }
+    async Task TestFirstProgressAttempt(ProgressSaveHttp fake) {
+        SaveUi ui=null;Exception failure=null;
+        try {
+            const long taskId=58;
+            ui=await OpenSaveUi(taskId);
+            string picture;
+            using(var bitmap=new Bitmap(37,25))
+            using(var stream=new MemoryStream()) {
+                bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
+                picture="data:image/png;base64,"+Convert.ToBase64String(stream.ToArray());
+            }
+            var clipboard=new TaskCompletionSource<string>();
+            ((ProgressHtmlEditorBridge)((WebBrowser)ui.Editor.Controls[0]).ObjectForScripting).ReadClipboardHtmlAsync=()=>clipboard.Task;
+            var popup=await OpenPopout(ui.Dialog);
+            var mirror=SaveControls(popup).OfType<ProgressHtmlEditor>().Single();
+            var browser=(WebBrowser)mirror.Controls[0];
+            browser.Document.InvokeScript("eval",new object[]{"var e=document.getElementById('progress-editor'),r=document.createRange(),s=window.getSelection();r.selectNodeContents(e);r.collapse(false);s.removeAllRanges();s.addRange(r);rememberTaskTraceRange()"});
+            browser.Document.InvokeScript("eval",new object[]{"pasteTaskTrace({preventDefault:function(){}})"});
+            await SaveUntil(()=>ui.Editor.IsPastePending,"Paste had not started");
+            int writes=fake.DailyWrites,attempts=fake.DailyAttempts,attachments=fake.AttachmentWrites,renewals=fake.Renewals,reads=fake.HistoryReads;
+            fake.BusyNextProgress=true;fake.BusyNextImage=true;fake.ExpireNextImage=true;
+            ui.Save.PerformClick();
+            SaveCheck(!ui.Save.Enabled && ui.Feedback.Text.Contains("正在读取粘贴") && writes==fake.DailyWrites,"Save did not wait for pending paste");
+            clipboard.SetResult("<p>一次点击保存<img src='"+picture+"'>当天进展</p>");
+            try {await SaveUntil(()=>ui.Save.Enabled && fake.DailyWrites==writes+1,"One click did not finish paste and recover temporary save failures");}
+            catch(Exception error){throw new Exception(error.Message+" Feedback="+ui.Feedback.Text+" Editor="+Plain(ui.Editor.Html)+" PastePending="+ui.Editor.IsPastePending+" Save="+ui.Save.Enabled+" Attachments="+(fake.AttachmentWrites-attachments)+" Renewals="+(fake.Renewals-renewals)+" Daily attempts="+(fake.DailyAttempts-attempts),error);}
+            SaveCheck(fake.DailyAttempts==attempts+2 && fake.AttachmentWrites==attachments+1 && fake.Renewals==renewals+1 &&
+                fake.HistoryReads==reads+1 && fake.Notes(taskId).Count==1 && ReadShared(fake.Notes(taskId)).CommentId==0 &&
+                SavedDay(fake,taskId,DateTime.Today).Contains("一次点击保存") && !unsavedUpdateEditors.Last().IsDirty(),
+                "One-click save repeated an attachment, initialized an empty list or lost the pending paste");
+            await CloseSaveUi(ui);ui=null;
+            ui=await OpenSaveUi(taskId);
+            int puts=fake.DailyPuts;
+            SilentProgressEdit(ui,"重新打开后编辑本地进展");
+            await PressSave(ui,fake,fake.DailyWrites+1,"Reopened local progress did not save");
+            SaveCheck(fake.DailyPuts==puts+1 && fake.Notes(taskId).Count==1,"Local progress marker switched ordinary updates to append mode");
+            await CloseSaveUi(ui);ui=null;
+            ui=await OpenSaveUi(59);
+            string secondPicture;
+            using(var bitmap=new Bitmap(38,25))
+            using(var stream=new MemoryStream()) {
+                bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
+                secondPicture="data:image/png;base64,"+Convert.ToBase64String(stream.ToArray());
+            }
+            ui.Editor.SimulateUserHtmlForTest("<p>两张图片<img src='"+picture+"'><img src='"+secondPicture+"'></p>");
+            writes=fake.DailyWrites;attachments=fake.AttachmentWrites;
+            int failedAttempt=fake.AttachmentAttempts+2;fake.FailAttachmentAttempt=failedAttempt;
+            ui.Save.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && fake.AttachmentAttempts==failedAttempt,"Second attachment failure did not settle");
+            SaveCheck(fake.AttachmentWrites==attachments+1 && fake.DailyWrites==writes && unsavedUpdateEditors.Last().IsDirty(),
+                "Save lost the draft, discarded the first uploaded image or committed an incomplete progress entry");
+            await PressSave(ui,fake,writes+1,"Progress did not retry after partial image upload");
+            SaveCheck(fake.AttachmentWrites==attachments+2 && ui.Editor.ImageCount==2,"Retry duplicated an already uploaded progress image");
+            var undoReady=new TaskCompletionSource<bool>();
+            Func<string,Task<string>> simultaneousUndo=async group=>{
+                using(BeginUndoGroup(group)){await undoReady.Task;return undoGroup.Value;}
+            };
+            var first=simultaneousUndo("first-progress-save");
+            var second=simultaneousUndo("second-progress-save");
+            undoReady.SetResult(true);
+            SaveCheck(await first=="first-progress-save" && await second=="second-progress-save" && undoGroup.Value==null,
+                "Saving on two modeless editors mixed undo groups");
+            Console.WriteLine("PASS first click waits for paste, renews attachment authorization, retries busy writes, and persists one local progress record without an empty checklist.");
+        } catch(Exception error){failure=error;}
+        if(ui!=null)await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+    }
     internal static int RunProgressSaveFixture(string directory,bool baseline) {
         int code=0;Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         using(var fake=new ProgressSaveHttp())
@@ -700,6 +779,7 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestOutstandingUploadFailure(fake);
                     if(!baseline)await host.TestWebOutstandingNotes(fake);
                     if(!baseline)await host.TestBoundedSaveRecovery(fake);
+                    if(!baseline)await host.TestFirstProgressAttempt(fake);
                 }
                 catch(Exception error){code=1;Console.Error.WriteLine(error);}
                 finally{host.Close();}
