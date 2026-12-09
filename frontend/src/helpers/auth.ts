@@ -111,6 +111,7 @@ async function doRefresh(persist: boolean): Promise<void> {
 	// if another tab refreshed while we were queued.
 	const tokenBeforeLock = localStorage.getItem('token')
 	const desktopRefreshTokenBeforeLock = localStorage.getItem('desktopOAuthRefreshToken')
+	const localRefreshTokenBeforeLock = isLocalWorkspace() ? localStorage.getItem(LOCAL_REFRESH_KEY) : null
 
 	const refreshUnderLock = async () => {
 		// A logout may have happened while we waited for the lock — don't
@@ -119,18 +120,34 @@ async function doRefresh(persist: boolean): Promise<void> {
 			return
 		}
 
-		if (isLocalWorkspace()) {
-			const refreshBefore = localStorage.getItem(LOCAL_REFRESH_KEY)
+		if (localRefreshTokenBeforeLock) {
+			// A fresh launch writes a new pair without waiting for the refresh lock.
+			const localSessionChanged = () => {
+				if (loggedOutSinceStart()) return true
+				const currentRefreshToken = localStorage.getItem(LOCAL_REFRESH_KEY)
+				if (currentRefreshToken === localRefreshTokenBeforeLock) return false
+				savedToken = currentRefreshToken ? localStorage.getItem('token') : null
+				return true
+			}
+			if (localSessionChanged()) return
+
 			const {oauthToken} = await import('@/client/generated')
-			const result = await oauthToken({headers: {Authorization: ''}, body: {
-				grant_type: 'refresh_token',
-				refresh_token: refreshBefore!,
-			}})
-			if (loggedOutSinceStart()) return
-			const {access_token: accessToken, refresh_token: freshRefreshToken} = result.data
-			if (!accessToken || !freshRefreshToken) throw new Error('Invalid local session response')
-			localStorage.setItem(LOCAL_REFRESH_KEY, freshRefreshToken)
-			saveToken(accessToken, persist)
+			if (localSessionChanged()) return
+
+			try {
+				const {data} = await oauthToken({headers: {Authorization: ''}, body: {
+					grant_type: 'refresh_token',
+					refresh_token: localRefreshTokenBeforeLock,
+				}})
+				if (localSessionChanged()) return
+
+				const {access_token: accessToken, refresh_token: freshRefreshToken} = data
+				if (!accessToken || !freshRefreshToken) throw new Error('Invalid local session response')
+				saveToken(accessToken, persist)
+				localStorage.setItem(LOCAL_REFRESH_KEY, freshRefreshToken)
+			} catch (e) {
+				if (!localSessionChanged()) throw e
+			}
 			return
 		}
 		// In desktop mode, refresh via IPC to the Electron main process

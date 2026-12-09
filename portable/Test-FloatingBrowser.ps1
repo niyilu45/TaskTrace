@@ -28,6 +28,8 @@ sealed class BrowserHttp : HttpMessageHandler {
     readonly Dictionary<string,string> challenges=new Dictionary<string,string>();
     internal int Authorizations,Exchanges,Renewals,AuthorizeFailures,ExchangeFailures;
     internal bool DenyAuthorize;
+    internal int ExpiredAuthorizations,RenewalFailures;
+    internal bool DenyRenewal,BadRenewal,RejectExchange;
     internal bool RejectDesktop,Hang,BadState,BadPair,FailExchange;
     internal TaskCompletionSource<bool> Hold,AuthorizeStarted;
     HttpResponseMessage Reply(object value,HttpStatusCode code=HttpStatusCode.OK){return new HttpResponseMessage(code){Content=new StringContent(json.Serialize(value),Encoding.UTF8,"application/json")};}
@@ -36,6 +38,7 @@ sealed class BrowserHttp : HttpMessageHandler {
         if(request.Method!=HttpMethod.Post)throw new Exception("Unexpected browser method");
         switch(request.RequestUri.AbsolutePath) {
             case "/api/v2/oauth/authorize":
+                if(ExpiredAuthorizations>0){ExpiredAuthorizations--;return Reply(new {},HttpStatusCode.Unauthorized);}
                 if(RejectDesktop){RejectDesktop=false;return Reply(new {},HttpStatusCode.Unauthorized);}
                 Authorizations++;
                 if(AuthorizeFailures>0){AuthorizeFailures--;return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);}
@@ -49,10 +52,16 @@ sealed class BrowserHttp : HttpMessageHandler {
                 return Reply(new {code=code,state=BadState?"wrong-state":body["state"],redirect_uri=body["redirect_uri"]});
             case "/api/v2/oauth/token":
                 if((string)body["grant_type"]=="refresh_token") {
-                    Check((string)body["refresh_token"]=="desktop-refresh","Browser reused or rotated a browser refresh token");
-                    Renewals++;return Reply(new {access_token="renewed-desktop",refresh_token="renewed-desktop-refresh"});
+                    string supplied=(string)body["refresh_token"];
+                    Check(supplied=="desktop-refresh" || supplied=="renewed-desktop-refresh","Browser reused a browser refresh token");
+                    Renewals++;
+                    if(RenewalFailures>0){RenewalFailures--;return Reply(new {detail="fixture renewal unavailable"},HttpStatusCode.ServiceUnavailable);}
+                    if(DenyRenewal)return Reply(new {detail="Expired"},HttpStatusCode.Unauthorized);
+                    if(BadRenewal)return Reply(new {access_token="missing-refresh"});
+                    return Reply(new {access_token="fixture.renewed.desktop",refresh_token="renewed-desktop-refresh"});
                 }
                 Exchanges++;
+                if(RejectExchange)return Reply(new {detail="Rejected authorization grant"},HttpStatusCode.Unauthorized);
                 if(FailExchange)return Reply(new {detail="fixture service unavailable"},HttpStatusCode.ServiceUnavailable);
                 Check((string)body["grant_type"]=="authorization_code","Browser rotated desktop refresh token");
                 string verifier=(string)body["code_verifier"],challenge;
@@ -98,8 +107,27 @@ internal sealed partial class FloatingWindow {
             CheckBrowser(launched.Count==before+1 && window.busy && !window.browserOpening,"Queued launch did not finish once or changed editor busy state");window.busy=false;
             Console.WriteLine("PASS repeated-click protection and responsive UI while another editor is busy.");
             fake.RejectDesktop=true;await window.OpenFull();
-            CheckBrowser(fake.Renewals==1 && window.token=="renewed-desktop" && window.refresh=="renewed-desktop-refresh","Expired desktop token was not refreshed before browser authorization");
+            CheckBrowser(fake.Renewals==1 && window.token=="fixture.renewed.desktop" && window.refresh=="renewed-desktop-refresh","Expired desktop token was not refreshed before browser authorization");
             Console.WriteLine("PASS expired desktop authentication refresh followed by a separate browser session.");
+            before=launched.Count;int renewals=fake.Renewals;
+            fake.ExpiredAuthorizations=2;fake.RenewalFailures=1;
+            await window.OpenFull();
+            CheckBrowser(launched.Count==before+1 && fake.Renewals==renewals+2,"Temporary refresh endpoint failure was treated as permanent instead of recovering browser launch");
+            before=launched.Count;renewals=fake.Renewals;
+            fake.ExpiredAuthorizations=3;fake.RenewalFailures=3;
+            await window.OpenFull();
+            CheckBrowser(launched.Count==before && fake.Renewals==renewals+3 && window.lastError.Contains("HTTP 503") && window.lastError.Contains("续期悬浮窗登录") && window.lastError.Contains("/api/v2/oauth/token"),"Persistent refresh failure lacked phase, HTTP and path");
+            renewals=fake.Renewals;fake.ExpiredAuthorizations=1;fake.DenyRenewal=true;
+            await window.OpenFull();fake.DenyRenewal=false;
+            CheckBrowser(launched.Count==before && fake.Renewals==renewals+1 && window.lastError.Contains("HTTP 401") && window.lastError.Contains("重新启动"),"Actual expired refresh token must not be retried");
+            string accessBefore=window.token,refreshBefore=window.refresh;
+            fake.ExpiredAuthorizations=1;fake.BadRenewal=true;
+            await window.OpenFull();fake.BadRenewal=false;
+            CheckBrowser(launched.Count==before && window.token==accessBefore && window.refresh==refreshBefore,"Partial renewal response damaged local credentials");
+            renewals=fake.Renewals;fake.RejectExchange=true;
+            await window.OpenFull();fake.RejectExchange=false;
+            CheckBrowser(launched.Count==before && fake.Renewals==renewals && window.lastError.Contains("HTTP 401"),"An invalid browser grant tried to renew the desktop session");
+            Console.WriteLine("PASS transient and permanent desktop renewal failures, atomic credentials and rejected browser grant isolation.");
             before=launched.Count;requests=fake.Authorizations;fake.AuthorizeFailures=1;
             await window.OpenFull();CheckBrowser(launched.Count==before+1 && fake.Authorizations==requests+2,"A transient authorize 500 did not recover once");
             before=launched.Count;requests=fake.Authorizations;int exchanges=fake.Exchanges;fake.ExchangeFailures=1;

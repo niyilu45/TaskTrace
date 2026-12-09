@@ -527,16 +527,7 @@ internal sealed partial class FloatingWindow : Form {
             if(body != null) request.Content = new StringContent(json.Serialize(body), Encoding.UTF8, method == "PATCH" ? "application/merge-patch+json" : "application/json");
             using(var response = await SendLocalRequest(path == "/tasktrace/exports/markdown" ? markdownExportHttp : teamSync ? teamSyncHttp : http,request,path == "/tasktrace/exports/markdown" ? (TimeSpan?)TimeSpan.FromMinutes(10) : teamSync ? TimeSpan.FromSeconds(90) : (TimeSpan?)null)) {
                 if(response.StatusCode == HttpStatusCode.Unauthorized && retry) {
-                    await refreshGate.WaitAsync(SaveCancellation);
-                    try {
-                        if(token == requestToken) using(var renewRequest=new HttpRequestMessage(HttpMethod.Post,url+"/api/v2/oauth/token")) {
-                            renewRequest.Content=new StringContent(json.Serialize(new { grant_type = "refresh_token", refresh_token = refresh }), Encoding.UTF8, "application/json");
-                            using(var renewed=await SendLocalRequest(http,renewRequest)) {
-                            if(!renewed.IsSuccessStatusCode) throw new Exception("会话已失效，请退出并重新启动悬浮窗。");
-                            var pair = ReadObject(await renewed.Content.ReadAsStringAsync()); token = (string)pair["access_token"]; refresh = (string)pair["refresh_token"];
-                            }
-                        }
-                    } finally { refreshGate.Release(); }
+                    await RefreshDesktopSession(requestToken);
                     return await Api(method, path, body, false);
                 }
                 string responseBody = await response.Content.ReadAsStringAsync();
@@ -552,6 +543,30 @@ internal sealed partial class FloatingWindow : Form {
                 return result;
             }
         }
+    }
+    async Task RefreshDesktopSession(string rejectedAccessToken) {
+        await refreshGate.WaitAsync(SaveCancellation);
+        try {
+            if(token != rejectedAccessToken) return;
+            const string path = "/oauth/token";
+            using(var request = new HttpRequestMessage(HttpMethod.Post, url + "/api/v2" + path)) {
+                request.Content = new StringContent(json.Serialize(new { grant_type = "refresh_token", refresh_token = refresh }), Encoding.UTF8, "application/json");
+                using(var response = await SendLocalRequest(http, request)) {
+                    if(!response.IsSuccessStatusCode) {
+                        string message = response.StatusCode == HttpStatusCode.Unauthorized
+                            ? "悬浮窗登录已过期，请退出并重新启动 TaskTrace。"
+                            : "续期悬浮窗登录失败（HTTP " + (int)response.StatusCode + "）。";
+                        throw new FloatingApiException((int)response.StatusCode, "POST", path, message, sessionRenewal: true);
+                    }
+                    var pair = ReadObject(await response.Content.ReadAsStringAsync());
+                    string access = BrowserField(pair, "access_token"), renewal = BrowserField(pair, "refresh_token");
+                    if(String.IsNullOrWhiteSpace(access) || access.Split('.').Length != 3 || String.IsNullOrWhiteSpace(renewal))
+                        throw new InvalidOperationException("本机服务返回的悬浮窗登录续期信息不完整。");
+                    token = access;
+                    refresh = renewal;
+                }
+            }
+        } finally { refreshGate.Release(); }
     }
     string ApiFailureMessage(HttpStatusCode code,string path,string body,string fallback) {
         try {

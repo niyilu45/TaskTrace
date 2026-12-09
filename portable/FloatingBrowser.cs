@@ -28,7 +28,7 @@ internal sealed partial class FloatingWindow {
                 :error is System.ComponentModel.Win32Exception
                     ?"打开系统默认浏览器失败，请检查 Windows 默认浏览器设置。悬浮窗仍可继续使用。"
                     :"准备网页登录信息失败，请稍后重试。悬浮窗仍可继续使用。";
-            Error(new Exception(message,error));
+            Error(new Exception(message + "\r\nTaskTrace " + CurrentPackageVersion(), error));
             if(!selfTest && !closing && !IsDisposed)ShowErrorDetails();
         } finally {
             browserOpening=false;
@@ -62,7 +62,8 @@ internal sealed partial class FloatingWindow {
                 catch(FloatingApiException error) {
                     bool transient=error.Status==500 || error.Status==502 || error.Status==503 || error.Status==504;
                     if(!transient || attempt>=2) {
-                        string phase=error.Path=="/oauth/authorize"?"生成网页登录授权":"交换网页登录会话";
+                        string phase = error.SessionRenewal ? "续期悬浮窗登录"
+                            : error.Path == "/oauth/authorize" ? "生成网页登录授权" : "交换网页登录会话";
                         throw new InvalidOperationException("本机服务"+phase+"失败（HTTP "+error.Status+"，已尝试 "+(attempt+1)+" 次）。\r\n失败请求："+error.Method+" /api/v2"+error.Path+"\r\n服务端原因记录在数据目录的 server.log。",error);
                     }
                 }
@@ -82,7 +83,7 @@ internal sealed partial class FloatingWindow {
             var authorization=await Api("POST","/oauth/authorize",new {response_type="code",client_id="tasktrace-desktop",redirect_uri=redirect,code_challenge=challenge,code_challenge_method="S256",state=state});
             if(String.IsNullOrWhiteSpace(BrowserField(authorization,"code")) || BrowserField(authorization,"state")!=state || BrowserField(authorization,"redirect_uri")!=redirect)
                 throw new InvalidOperationException("本机服务未返回有效的网页登录授权，请重试。");
-            var pair=await Api("POST","/oauth/token",new {grant_type="authorization_code",client_id="tasktrace-desktop",redirect_uri=redirect,code=BrowserField(authorization,"code"),code_verifier=verifier});
+            var pair=await Api("POST","/oauth/token",new {grant_type="authorization_code",client_id="tasktrace-desktop",redirect_uri=redirect,code=BrowserField(authorization,"code"),code_verifier=verifier}, retry: false);
             string access=BrowserField(pair,"access_token"),renewal=BrowserField(pair,"refresh_token");
             if(String.IsNullOrWhiteSpace(access) || access.Split('.').Length!=3 || String.IsNullOrWhiteSpace(renewal))
                 throw new InvalidOperationException("本机服务未返回有效的网页登录信息，请重试。");

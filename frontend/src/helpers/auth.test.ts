@@ -25,6 +25,20 @@ vi.mock('@/helpers/desktopAuth', () => ({
 	refreshDesktopToken: desktop.refreshDesktopToken,
 }))
 
+const local = vi.hoisted(() => ({
+	isWorkspace: false,
+	refresh: vi.fn(),
+}))
+
+vi.mock('./tasktraceLocal', () => ({
+	isLocalWorkspace: () => local.isWorkspace && !!localStorage.getItem('tasktraceLocalRefresh'),
+	LOCAL_REFRESH_KEY: 'tasktraceLocalRefresh',
+}))
+
+vi.mock('@/client/generated', () => ({
+	oauthToken: local.refresh,
+}))
+
 const FAKE_TOKEN = 'header.payload.signature'
 
 describe('getTokenType', () => {
@@ -330,5 +344,106 @@ describe('refreshToken in desktop mode', () => {
 
 		expect(localStorage.getItem('token')).toBeNull()
 		expect(localStorage.getItem('desktopOAuthRefreshToken')).toBeNull()
+	})
+})
+
+
+describe('refreshToken in a local TaskTrace browser', () => {
+	const refreshKey = 'tasktraceLocalRefresh'
+	const originalLocks = navigator.locks
+
+	function seedSession(token: string, renewal: string) {
+		localStorage.setItem('token', token)
+		localStorage.setItem(refreshKey, renewal)
+	}
+
+	beforeEach(() => {
+		removeToken()
+		localStorage.clear()
+		local.isWorkspace = true
+		local.refresh.mockReset()
+		seedSession('old-access', 'old-renewal')
+		Object.defineProperty(navigator, 'locks', {
+			value: undefined,
+			configurable: true,
+			writable: true,
+		})
+	})
+
+	afterEach(() => {
+		local.isWorkspace = false
+		Object.defineProperty(navigator, 'locks', {
+			value: originalLocks,
+			configurable: true,
+			writable: true,
+		})
+	})
+
+	it('rotates the original pair when it is still current', async () => {
+		local.refresh.mockResolvedValueOnce({data: {access_token: 'renewed-access', refresh_token: 'renewed-renewal'}})
+
+		await refreshToken(true)
+
+		expect(getToken()).toBe('renewed-access')
+		expect(localStorage.getItem(refreshKey)).toBe('renewed-renewal')
+	})
+
+	it('adopts the browser launch session that appeared while waiting for the refresh lock', async () => {
+		let release = () => {}
+		const lock = new Promise<void>(resolve => {release = resolve})
+		Object.defineProperty(navigator, 'locks', {
+			value: {request: async (_name: string, callback: () => Promise<void>) => {
+				await lock
+				return callback()
+			}},
+			configurable: true,
+			writable: true,
+		})
+		local.refresh.mockResolvedValueOnce({data: {access_token: 'unexpected-access', refresh_token: 'unexpected-renewal'}})
+		expect(getToken()).toBe('old-access')
+		const pending = refreshToken(true)
+		seedSession('fresh-launch-access', 'fresh-launch-renewal')
+		release()
+		await pending
+
+		expect(local.refresh).not.toHaveBeenCalled()
+		expect(getToken()).toBe('fresh-launch-access')
+		expect(localStorage.getItem(refreshKey)).toBe('fresh-launch-renewal')
+	})
+
+	it.each([false, true])('preserves a fresh browser session after an old refresh settles (rejects: %s)', async (reject) => {
+		let settle = () => {}
+		local.refresh.mockImplementationOnce(() => new Promise((resolve, rejectRequest) => {
+			settle = () => reject
+				? rejectRequest({status: 401})
+				: resolve({data: {access_token: 'stale-access', refresh_token: 'stale-renewal'}})
+		}))
+		expect(getToken()).toBe('old-access')
+		const pending = refreshToken(true)
+		await vi.waitFor(() => expect(local.refresh).toHaveBeenCalledOnce())
+		seedSession('fresh-launch-access', 'fresh-launch-renewal')
+		settle()
+		await pending
+
+		expect(getToken()).toBe('fresh-launch-access')
+		expect(localStorage.getItem('token')).toBe('fresh-launch-access')
+		expect(localStorage.getItem(refreshKey)).toBe('fresh-launch-renewal')
+	})
+
+	it('does not restore a session cleared by another browser tab', async () => {
+		let settle = () => {}
+		local.refresh.mockImplementationOnce(() => new Promise(resolve => {
+			settle = () => resolve({data: {access_token: 'stale-access', refresh_token: 'stale-renewal'}})
+		}))
+		expect(getToken()).toBe('old-access')
+		const pending = refreshToken(true)
+		await vi.waitFor(() => expect(local.refresh).toHaveBeenCalledOnce())
+		localStorage.removeItem('token')
+		localStorage.removeItem(refreshKey)
+		settle()
+		await pending
+
+		expect(getToken()).toBeNull()
+		expect(localStorage.getItem(refreshKey)).toBeNull()
 	})
 })
