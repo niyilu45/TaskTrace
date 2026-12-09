@@ -37,8 +37,20 @@ internal sealed partial class FloatingWindow {
             if(desired==null){if(current!=null){if(!SameOutstandingItem(before,current))throw new Exception("待删除的遗留事项已在其他窗口修改，请重新读取后再删除。");result.Remove(current);}continue;}
             if(current==null){if(!SameOutstandingItem(before,desired))throw new Exception("这条遗留事项已被删除或移动，当前输入已保留。");continue;}
             current.Html=MergeOutstandingHtml(before.Html,desired.Html,current.Html);current.NoteHtml=MergeOutstandingHtml(before.NoteHtml,desired.NoteHtml,current.NoteHtml);
-            current.Priority=MergeOutstandingField(before.Priority,desired.Priority,current.Priority);current.Completion=MergeOutstandingField(before.Completion,desired.Completion,current.Completion);current.Done=MergeOutstandingField(before.Done,desired.Done,current.Done);
-            current.CompletedAt=MergeOutstandingField(before.CompletedAt,desired.CompletedAt,current.CompletedAt);current.ReminderAt=MergeOutstandingField(before.ReminderAt,desired.ReminderAt,current.ReminderAt);current.RepeatRule=MergeOutstandingField(before.RepeatRule,desired.RepeatRule,current.RepeatRule);
+            current.Priority=MergeOutstandingField(before.Priority,desired.Priority,current.Priority);
+            current.Completion=MergeOutstandingField(before.Completion,desired.Completion,current.Completion);
+            // Completion and its timestamp describe one transition. Concurrent
+            // clicks to the same state keep the first saved timestamp.
+            if(before.Done!=desired.Done) {
+                if(current.Done!=desired.Done) {
+                    current.Done=desired.Done;
+                    current.CompletedAt=desired.CompletedAt;
+                }
+            } else if(current.Done==before.Done) {
+                current.CompletedAt=MergeOutstandingField(before.CompletedAt,desired.CompletedAt,current.CompletedAt);
+            }
+            current.ReminderAt=MergeOutstandingField(before.ReminderAt,desired.ReminderAt,current.ReminderAt);
+            current.RepeatRule=MergeOutstandingField(before.RepeatRule,desired.RepeatRule,current.RepeatRule);
         }
         foreach(var added in proposed.Where(item=>!original.Any(before=>before.Id==item.Id))) {
             var current=result.FirstOrDefault(item=>item.Id==added.Id);

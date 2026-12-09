@@ -30,6 +30,7 @@ import (
 	"code.vikunja.io/api/pkg/web/handler"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/mattn/go-sqlite3"
 )
 
 // authFromCtx retrieves the authed user from a Huma handler context,
@@ -84,6 +85,10 @@ func translateDomainError(err error) error {
 			vm.Code = ve.GetCode()
 		}
 		return se
+	}
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) && (sqliteErr.Code == sqlite3.ErrBusy || sqliteErr.Code == sqlite3.ErrLocked) {
+		return huma.Error503ServiceUnavailable("The database is busy. Please wait a moment and try again.", err)
 	}
 	return err
 }

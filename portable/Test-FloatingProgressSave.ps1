@@ -35,7 +35,8 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int AttachmentWrites;
     internal int DailyAttempts,DailyWrites,DailyPosts,DailyPuts,HistoryReads;
     internal bool FailNextProgress,FailNextOutstanding,FailNextAttachment;
-    internal int OutstandingWrites,PriorityAttempts,CancelledWrites;
+    internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
+    internal bool LoseNextOutstandingReply;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
     internal TaskCompletionSource<bool> HeldHistory;
     internal const string AttachmentFailure = "fixture: attachment could not be written";
@@ -98,7 +99,11 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                     DailyAttempts++;
                     if(FailNextProgress){FailNextProgress=false;return Reply(new {message=Failure},HttpStatusCode.Forbidden);}
                 }
-                bool outstanding=taskId==44 && html.StartsWith("<h3 data-tasktrace-comment-type=\"outstanding\">",StringComparison.Ordinal);
+                bool outstanding=(taskId==44 || taskId==48) && html.StartsWith("<h3 data-tasktrace-comment-type=\"outstanding\">",StringComparison.Ordinal);
+                if(outstanding && OutstandingTransientFailures>0) {
+                    OutstandingTransientFailures--;
+                    return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);
+                }
                 if(outstanding && FailNextOutstanding) {
                     FailNextOutstanding=false;
                     return Reply(new {message="fixture: outstanding content write failed"},HttpStatusCode.Forbidden);
@@ -115,6 +120,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 } else {saved=Note(++sequence,html);Notes(taskId).Add(saved);}
                 if(daily){DailyWrites++;if(method=="POST")DailyPosts++;else DailyPuts++;}
                 if(outstanding)OutstandingWrites++;
+                if(outstanding && LoseNextOutstandingReply) {
+                    LoseNextOutstandingReply=false;
+                    return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);
+                }
                 if(daily && CancelHistoryAfterNextDailyWrite){CancelHistoryAfterNextDailyWrite=false;HangNextHistory=true;}
                 if(daily && FailHistoryAfterNextDailyWrite){FailHistoryAfterNextDailyWrite=false;FailNextHistory=true;}
                 if(daily && LoseNextDailyReply){LoseNextDailyReply=false;throw new HttpRequestException("fixture: saved response was interrupted");}
@@ -568,6 +577,23 @@ internal sealed partial class FloatingWindow {
             SaveCheck(Plain(saved.NoteHtml).Contains("悬浮窗修改网页备注") && editor.ImageCount==1 &&
                 !unsavedUpdateEditors.Last().IsDirty(),"Saving a web-created note failed: "+feedback.Text);
             Console.WriteLine("PASS editing and saving a web-created outstanding note retains images and a clean saved baseline.");
+            int uploads=fake.AttachmentWrites, writes=fake.OutstandingWrites;
+            const string image="<img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6AAAAAElFTkSuQmCC'>";
+            editor.SimulateUserHtmlForTest(editor.Html+"<p>失败后保留的共享备注</p>"+image);
+            fake.OutstandingTransientFailures=2;
+            save.PerformClick();
+            await SaveUntil(()=>fake.OutstandingTransientFailures==0 && save.Enabled,"Shared note transient write failures did not finish");
+            SaveCheck(unsavedUpdateEditors.Last().IsDirty() && feedback.Text.Contains("HTTP 500") && feedback.Text.Contains("/comments/") &&
+                editor.ImageCount==2 && fake.AttachmentWrites==uploads+1 && fake.OutstandingWrites==writes,
+                "Shared note failure lost its draft, duplicated images, or hid the failed stage: "+feedback.Text);
+            fake.LoseNextOutstandingReply=true;
+            save.PerformClick();
+            await SaveUntil(()=>!fake.LoseNextOutstandingReply && save.Enabled,"Shared note retry did not finish");
+            saved=ReadShared(fake.Notes(taskId)).Items.Single();
+            SaveCheck(saved.NoteHtml.Contains("失败后保留的共享备注") && editor.ImageCount==2 && !unsavedUpdateEditors.Last().IsDirty() &&
+                fake.AttachmentWrites==uploads+1 && fake.OutstandingWrites==writes+1,
+                "Shared note retry re-uploaded its image, rewrote a committed note, or remained dirty: "+feedback.Text);
+            Console.WriteLine("PASS shared note save with an actual editor image, transient 500, retained draft, lost successful response and no duplicate upload or comment write.");
             fake.Seed(taskId,prefix+"<p>网页刚更新的备注</p><p><img src=\"/api/v1/tasks/48/attachments/9901\"></p>"+suffix);
             ShowOutstandingItem(taskId,"web-note");
             await SaveUntil(()=>(browser.Document.GetElementById("progress-editor").InnerText??"").Contains("网页刚更新的备注"),

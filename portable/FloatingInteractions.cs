@@ -324,19 +324,25 @@ internal sealed partial class FloatingWindow {
         if(!String.IsNullOrWhiteSpace(outstandingId))payload["outstanding_id"]=outstandingId;
         await Api("PUT","/tasktrace/tasks/"+taskId+"/priority",payload);
     }
-    async Task UpdateOutstandingState(long taskId,string itemId,bool? done,int? priority) {
-        if(!done.HasValue && priority.HasValue){await SavePersonalPriority(taskId,priority.Value,itemId);return;}
-        var shared=ReadShared(await ReadHistory(taskId));var item=shared.Items.FirstOrDefault(value=>value.Id==itemId);
-        if(item==null)throw new Exception("这条遗留事项已被移动或移除，请刷新后重试。");
-        bool completionChanged=done.HasValue && item.Done!=done.Value;
-        if(done.HasValue) {
-            if(done.Value && !item.Done)item.CompletedAt=DateTimeOffset.UtcNow.ToString("o");
-            else if(!done.Value)item.CompletedAt=null;
-            item.Done=done.Value;
+    async Task<SharedList> UpdateOutstandingState(long taskId,string itemId,bool? done,int? priority) {
+        if(!done.HasValue && priority.HasValue) {
+            await SavePersonalPriority(taskId,priority.Value,itemId);
+            return null;
         }
-        if(priority.HasValue)item.Priority=Math.Max(0,Math.Min(9,priority.Value));
+        var shared=ReadShared(await ReadHistory(taskId));
+        var item=shared.Items.FirstOrDefault(value=>value.Id==itemId);
+        if(item==null)throw new Exception("这条遗留事项已被移动或移除，请刷新后重试。");
+        bool changeDone=done.HasValue && item.Done!=done.Value;
+        int selectedPriority=priority.HasValue?Math.Max(0,Math.Min(9,priority.Value)):item.Priority;
+        if(!changeDone && selectedPriority==item.Priority)return shared;
+        if(changeDone) {
+            item.Done=done.Value;
+            item.CompletedAt=item.Done?DateTimeOffset.UtcNow.ToString("o"):null;
+        }
+        item.Priority=selectedPriority;
         await WriteShared(taskId,shared);
-        if(completionChanged)RememberOutstandingCompletion(taskId,itemId,done.Value);
+        if(changeDone)RememberOutstandingCompletion(taskId,itemId,done.Value);
+        return shared;
     }
     async Task ShowPriority(){
         if(busy || closing)return;var selected=tasks.SelectedNode;long id=SelectedTaskId();var leaf=selected==null?null:selected.Tag as OutstandingLeaf;
@@ -427,6 +433,8 @@ internal sealed partial class FloatingWindow {
                 var notePopout=new FloatingEditorPopout(noteEditor,dialog,save,feedback,()=> "遗留事项 · "+TaskTitle(id)+" · "+input.Text,input);
                 var modeRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty};modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,112));modeRow.RowStyles.Add(new RowStyle(SizeType.Percent,100));modeRow.Controls.Add(mode,0,0);modeRow.Controls.Add(bulk,1,0);
                 layout.Controls.Add(list);layout.Controls.Add(modeRow);layout.Controls.Add(input);layout.Controls.Add(priorityRow);layout.Controls.Add(notePopout.CreateHeader("遗留事项备注 · 支持粘贴图片、双击查看大图。"));layout.Controls.Add(noteEditor);layout.Controls.Add(previews);layout.Controls.Add(buttons);layout.Controls.Add(feedback);dialog.Controls.Add(layout);
+                var uploadedNoteFiles=new Dictionary<string,long>();
+                string lastSubmittedNote=null;
                 var pictures=new List<PastedImage>();string editingId=null,originalText="",originalHtml="",originalNoteHtml="",originalNoteEditorHtml="",originalCompletedAt=null,originalReminderAt=null,originalAppearance="",draftId=Guid.NewGuid().ToString(),lastCached="";int originalPriority=defaultPriority,originalNoteVersion=0,editorRevision=0;bool originalDone=false,writing=false,loading=false,removeExistingImages=false,noteDraftRestored=false,updateDiscarded=false;
                 Action disposePreviews=delegate{ClearImageThumbnails(previews);};
                 Action renderPreviews=null;renderPreviews=delegate{
@@ -460,6 +468,8 @@ internal sealed partial class FloatingWindow {
                     loading=true;
                     editorRevision++;
                     try {
+                        uploadedNoteFiles.Clear();
+                        lastSubmittedNote=null;
                         editingId=item==null?null:item.Id;
                         draftId=Guid.NewGuid().ToString();
                         originalHtml=item==null?"":item.Html;
@@ -598,7 +608,8 @@ internal sealed partial class FloatingWindow {
                             bool sameText=OutstandingEditorText(existing.Html)==originalText,sameNote=SameProgressEditorContent(existing.NoteHtml,originalNoteHtml),sameImages=ProgressEditorImageKeys(existing.Html).SequenceEqual(ProgressEditorImageKeys(originalHtml),StringComparer.Ordinal),samePriority=existing.Priority==originalPriority;
                             if(deleting && (!sameText || !sameNote || !sameImages || !samePriority || existing.Done!=originalDone || existing.CompletedAt!=originalCompletedAt || existing.ReminderAt!=originalReminderAt))throw new Exception("这条事项本身已在其他窗口修改。输入已保留，请重新读取后再删除。");
                             if(textChanged && !sameText && OutstandingEditorText(existing.Html)!=OutstandingEditorText(OutstandingTextHtml(input.Text)))throw new Exception("这条事项的名称已在其他窗口修改。输入已保留，请重新读取后合并。");
-                            if(noteChanged && !sameNote && !SameProgressEditorContent(existing.NoteHtml,noteEditor.Html))throw new Exception("这条事项的备注已在其他窗口修改。输入已保留，请重新读取后合并。");
+                            if(noteChanged && !sameNote && !SameProgressEditorContent(existing.NoteHtml,noteEditor.Html) &&
+                                (lastSubmittedNote==null || !SameProgressEditorContent(existing.NoteHtml,lastSubmittedNote)))throw new Exception("这条事项的备注已在其他窗口修改。输入已保留，请重新读取后合并。");
                             if(priorityChanged && !samePriority && existing.Priority!=priority.SelectedIndex)throw new Exception("这条事项的优先级已在其他窗口修改。输入已保留，请重新读取后合并。");
                             if(removeExistingImages && !sameImages && ProgressEditorImageKeys(existing.Html).Count>0)throw new Exception("这条事项的图片已在其他窗口修改。输入已保留，请重新读取后合并。");
                         }
@@ -609,12 +620,15 @@ internal sealed partial class FloatingWindow {
                             if(removeExistingImages)body=Regex.Replace(body,@"<img\b[^>]*>","",RegexOptions.IgnoreCase);
                             string uploaded=await UploadOutstandingPictures(id,pictures);body+=uploaded;
                             string savedNote=existing==null?originalNoteHtml:existing.NoteHtml??"";
-                            if(noteChanged)savedNote=await PersistOutstandingNoteEditorImages(id,noteEditor.Html);
+                            if(noteChanged) {
+                                savedNote=await PersistOutstandingNoteEditorImages(id,noteEditor.Html,uploadedNoteFiles);
+                                lastSubmittedNote=savedNote;
+                            }
                             if(existing==null)current.Items.Add(new PendingItem{Id=draftId,Html=body,NoteHtml=savedNote,Priority=priority.SelectedIndex});else{existing.Html=body;existing.NoteHtml=savedNote;if(priorityChanged)existing.Priority=priority.SelectedIndex;}
                         }
                         // The saved list already contains the priority. The separate priority API
                         // is only needed for priority-only changes without a content write.
-                        await WriteShared(id,current);persisted=true;
+                        await WriteShared(id,current);persisted=true;uploadedNoteFiles.Clear();lastSubmittedNote=null;
                         // Commit editor baselines before optional image/view reads.
                         originalText=input.Text;originalNoteEditorHtml=noteEditor.Html;originalNoteVersion=noteEditor.ChangeVersion;noteDraftRestored=false;
                         originalPriority=priority.SelectedIndex;pictures.Clear();removeExistingImages=false;
@@ -678,7 +692,8 @@ internal sealed partial class FloatingWindow {
                         loading=true;list.SelectedIndex=list.Items.Count-1;loading=false;await edit(shared.Items.Last());
                         var editorImages=new List<GalleryImage>();CollectImages(editorImages,shared.Items.Last().Html,"遗留事项缩略图验收");
                         var noteImages=new List<GalleryImage>();CollectImages(noteImages,noteEditor.Html,"遗留事项备注多图验收");
-                        if(editorImages.Count!=2 || noteImages.Count!=2 || previews.Controls.OfType<Panel>().Count()!=4 || !Plain(shared.Items.Last().NoteHtml).Contains("备注修改验收"))throw new Exception("Saved outstanding or note images did not create every thumbnail");
+                        // Note images render inline; only the item's own images appear in the thumbnail row.
+                        if(editorImages.Count!=2 || noteImages.Count!=2 || previews.Controls.OfType<Panel>().Count()!=2 || !Plain(shared.Items.Last().NoteHtml).Contains("备注修改验收"))throw new Exception("Saved outstanding images or inline note images were lost");
                         await ShowImagePreview(editorImages[0],dialog,true);
                         input.Text+="未保存内容验收";cacheOutstanding();if(!HasDraftCache("outstanding",id,draftKey()))throw new Exception("Outstanding discard test could not create a draft cache");discardOutstandingChanges();if(dirty() || HasDraftCache("outstanding",id,draftKey()))throw new Exception("Discarding outstanding changes left dirty state or a draft cache");
                         using(var bitmap=new Bitmap(dialog.Width,dialog.Height)){dialog.DrawToBitmap(bitmap,new Rectangle(Point.Empty,dialog.Size));bitmap.Save(Path.Combine(data,"floating-outstanding-editor-test.png"));}
@@ -843,9 +858,13 @@ internal sealed partial class FloatingWindow {
             string imageHtml=await UploadOutstandingPictures(a,pictures);var source=new SharedList();source.Items.Add(new PendingItem{Id="drag-image",Html="带图片的遗留事项"+imageHtml,Done=true,Priority=3});source.Items.Add(new PendingItem{Id="drag-text",Html="其他事项"});
             var target=new SharedList();target.Items.Add(new PendingItem{Id="existing",Html="已存在的遗留事项"});
             Func<long,string,TreeNode> leaf=delegate(long id,string itemId){return node(id).Nodes.Cast<TreeNode>().Single(item=>item.Tag is OutstandingLeaf && ((OutstandingLeaf)item.Tag).Id==itemId);};
+            await WriteShared(a,source);
+            await WriteShared(b,target);
             SharedList moved=null;
             foreach(bool compact in new[]{false,true}) {
-                SetSimpleMode(compact);await WriteShared(a,source);await WriteShared(b,target);await LoadTasks();
+                SetSimpleMode(compact);
+                if(compact)await Api("POST","/tasks/"+b+"/outstanding/move",new {item_id="drag-image",target_task_id=a,before_item_id="drag-text"});
+                await LoadTasks();
                 var sourceLeaf=leaf(a,"drag-image");tasks.SelectedNode=sourceLeaf;
                 if(SelectedTaskId()!=a || MakeDropPlan(node(a),leaf(b,"existing"),0)!=null || MakeDropPlan(sourceLeaf,sourceLeaf,0)!=null)throw new Exception("Direct outstanding owner or invalid drop protection failed");
                 var append=MakeDropPlan(sourceLeaf,node(b),0);

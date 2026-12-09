@@ -408,14 +408,57 @@ internal sealed partial class FloatingWindow : Form {
         var gate=RetainOutstandingWriteLock(id);
         bool acquired=false;
         try {
-        acquired=await gate.Semaphore.WaitAsync(TimeSpan.FromSeconds(15),SaveCancellation);
-        if(!acquired)throw new TimeoutException("这项任务的遗留事项正在其他窗口保存，请稍后重试。");
-        var latest=ReadShared(await ReadHistory(id));
-        list.Items=MergeOutstandingEdits(list.OriginalItems??new List<PendingItem>(),list.Items,latest.Items);list.CommentId=latest.CommentId;
-        string html = "<h3 "+SharedTypeMarker+">"+SharedHeading+"</h3><ul>"+String.Join("",list.Items.Select(item => "<li data-id=\""+WebUtility.HtmlEncode(item.Id)+"\" data-done=\""+(item.Done?"true":"false")+"\" data-priority=\""+Math.Max(0,Math.Min(9,item.Priority))+"\" data-progress=\""+ManualCompletion(item.Completion)+"\""+(String.IsNullOrWhiteSpace(item.CompletedAt)?"":" data-completed-at=\""+WebUtility.HtmlEncode(item.CompletedAt)+"\"")+(String.IsNullOrWhiteSpace(item.ReminderAt)?"":" data-reminder=\""+WebUtility.HtmlEncode(item.ReminderAt)+"\"")+(String.IsNullOrWhiteSpace(item.RepeatRule)?"":" data-reminder-repeat=\""+WebUtility.HtmlEncode(item.RepeatRule)+"\"")+">"+item.Html+(String.IsNullOrWhiteSpace(item.NoteHtml)?"":"<aside data-tasktrace-outstanding-note=\"true\" hidden>"+item.NoteHtml+"</aside>")+"</li>"))+"</ul>";
-        var saved = await Api(list.CommentId==0 ? "POST" : "PUT", "/tasks/"+id+"/comments"+(list.CommentId==0 ? "" : "/"+list.CommentId), new {comment=html});
-        list.CommentId = Convert.ToInt64(saved["id"]);list.OriginalItems=list.Items.Select(item=>item.Copy()).ToList();
-        }finally{ReleaseOutstandingWriteLock(id,gate,acquired);}
+            acquired=await gate.Semaphore.WaitAsync(TimeSpan.FromSeconds(15),SaveCancellation);
+            if(!acquired)throw new TimeoutException("这项任务的遗留事项正在其他窗口保存，请稍后重试。");
+            var original=list.OriginalItems??new List<PendingItem>();
+            for(int attempt=0;;attempt++) {
+                try {
+                    var latest=ReadShared(await ReadHistory(id));
+                    var merged=MergeOutstandingEdits(original,list.Items,latest.Items);
+                    long commentId=latest.CommentId;
+                    bool unchanged=commentId>0 && merged.Count==latest.Items.Count &&
+                        merged.Zip(latest.Items,(item,current)=>item.Id==current.Id && SameOutstandingItem(item,current)).All(same=>same);
+                    if(!unchanged) {
+                        string path="/tasks/"+id+"/comments"+(commentId==0?"":"/"+commentId);
+                        var saved=await Api(commentId==0?"POST":"PUT",path,new {comment=OutstandingListHtml(merged)});
+                        commentId=Convert.ToInt64(saved["id"]);
+                    } else if(attempt>0 && undoRecording)await RefreshUndo();
+                    list.Items=merged;
+                    list.CommentId=commentId;
+                    list.OriginalItems=merged.Select(item=>item.Copy()).ToList();
+                    return;
+                } catch(Exception error) {
+                    var apiError=error as FloatingApiException;
+                    bool transient=apiError!=null && !apiError.SessionRenewal &&
+                        (apiError.Status==404 || apiError.Status==500 || apiError.Status==502 || apiError.Status==503 || apiError.Status==504);
+                    if(attempt>0 || SaveCancellation.IsCancellationRequested ||
+                        (!transient && !(error is TimeoutException) && !(error is HttpRequestException)))throw;
+                }
+                // Merge the original delta into the newest list, including a write
+                // that committed before its response failed. Never replay old HTML.
+                await Task.Delay(120,SaveCancellation);
+            }
+        } finally {ReleaseOutstandingWriteLock(id,gate,acquired);}
+    }
+    static string OutstandingListHtml(IEnumerable<PendingItem> items) {
+        var html=new StringBuilder("<h3 "+SharedTypeMarker+">"+SharedHeading+"</h3><ul>");
+        foreach(var item in items) {
+            html.Append("<li data-id=\"").Append(WebUtility.HtmlEncode(item.Id))
+                .Append("\" data-done=\"").Append(item.Done?"true":"false")
+                .Append("\" data-priority=\"").Append(Math.Max(0,Math.Min(9,item.Priority)))
+                .Append("\" data-progress=\"").Append(ManualCompletion(item.Completion)).Append('"');
+            AppendOutstandingAttribute(html,"data-completed-at",item.CompletedAt);
+            AppendOutstandingAttribute(html,"data-reminder",item.ReminderAt);
+            AppendOutstandingAttribute(html,"data-reminder-repeat",item.RepeatRule);
+            html.Append('>').Append(item.Html);
+            if(!String.IsNullOrWhiteSpace(item.NoteHtml))
+                html.Append("<aside data-tasktrace-outstanding-note=\"true\" hidden>").Append(item.NoteHtml).Append("</aside>");
+            html.Append("</li>");
+        }
+        return html.Append("</ul>").ToString();
+    }
+    static void AppendOutstandingAttribute(StringBuilder html,string attribute,string value) {
+        if(!String.IsNullOrWhiteSpace(value))html.Append(' ').Append(attribute).Append("=\"").Append(WebUtility.HtmlEncode(value)).Append('"');
     }
     TableLayoutPanel TextFieldRow(TextBox input, string description, Control action) {
         var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
@@ -1108,8 +1151,28 @@ internal sealed partial class FloatingWindow : Form {
     }
     async Task CompleteOutstanding(OutstandingLeaf leaf,bool done) {
         if(busy || closing || leaf==null)return;SetBusy(true);timer.Stop();
-        try {await UpdateOutstandingState(leaf.TaskId,leaf.Id,done,null);await LoadTasks();}
-        catch(Exception e){Error(e);}finally{SetBusy(false);timer.Start();}
+        bool saved=false;
+        try {
+            SharedList current;
+            using(BeginFloatingSave())current=await UpdateOutstandingState(leaf.TaskId,leaf.Id,done,null);
+            saved=true;
+            if(filterDataReady && taskCache.ContainsKey(leaf.TaskId))filterSharedLists[leaf.TaskId]=current;
+            if(!await LoadTasks(false,true))SignalAutoRefreshChange();
+        } catch(Exception error) {
+            if(saved) {
+                SignalAutoRefreshChange();
+                Error(error,"遗留事项状态已保存，列表刷新失败。点击查看详情。");
+            } else {
+                var feedback=new Exception(FloatingSaveFailure(error),error);
+                string message=error is TimeoutException || error is OperationCanceledException
+                    ? "未能确认遗留事项状态，请刷新后查看。点击查看详情。"
+                    : "遗留事项状态未保存。点击查看详情。";
+                Error(feedback,message);
+            }
+        } finally {
+            SetBusy(false);
+            if(!closing)timer.Start();
+        }
     }
     string lastError = "";
     void ShowErrorDetails() {
@@ -1130,7 +1193,8 @@ internal sealed partial class FloatingWindow : Form {
         lastRuntimeErrorNotice=DateTime.UtcNow;
         tray.ShowBalloonTip(10000,"TaskTrace · 操作未完成","发生异常，编辑窗口和未保存内容仍保留。请重试；详情见数据目录 TaskTrace-crash.log。",ToolTipIcon.Warning);
     }
-    void Error(Exception e) {
+    void Error(Exception e) { Error(e,"操作失败，点击此处查看完整错误详情。"); }
+    void Error(Exception e,string statusMessage) {
         if(closing || IsDisposed || Disposing) return;
         lastError = System.Text.RegularExpressions.Regex.Replace(e.ToString(), "#tasktrace-local=\\S+", "#tasktrace-local=[redacted]");
         for(Exception inner = e; inner != null; inner = inner.InnerException) {
@@ -1144,7 +1208,7 @@ internal sealed partial class FloatingWindow : Form {
             lastError += "\r\n\r\n错误日志：" + file;
         } catch { }
         status.ForeColor = Color.FromArgb(170, 35, 35);
-        status.Text = "操作失败，点击此处查看完整错误详情。"; UpdateSimpleModeState();
+        status.Text = statusMessage; UpdateSimpleModeState();
     }
     void HideToTray() {
         SaveSimpleMode(); SaveBounds(); hoverTimer.Stop(); progressTip.Hide(tasks);
@@ -1435,6 +1499,15 @@ internal sealed partial class FloatingWindow : Form {
             bool outstandingReopened=false;for(int attempt=0;attempt<40;attempt++){await Task.Delay(50);var state=ReadShared(await ReadHistory(childId));if(state.Items.Count==1 && !state.Items[0].Done){outstandingReopened=true;break;}}
             if(!outstandingReopened)throw new Exception("Outstanding completion box click did not persist");while(busy)await Task.Delay(20);
             var reopenedOutstanding=ReadShared(await ReadHistory(childId)).Items.Single();if(!String.IsNullOrWhiteSpace(reopenedOutstanding.CompletedAt))throw new Exception("Reopened outstanding item retained its completion time");
+            sharedLeaf=tasks.Nodes.Cast<TreeNode>().Single(node=>node.Tag is OutstandingLeaf);
+            var reopenedCheck=taskSurface.CheckBounds(sharedLeaf);
+            if(reopenedCheck.IsEmpty)throw new Exception("Reopened outstanding checkbox is not visible");
+            taskSurface.TestClick(reopenedCheck,1);
+            for(int attempt=0;attempt<80 && (completionPending || busy);attempt++)await Task.Delay(25);
+            var completedAgain=ReadShared(await ReadHistory(childId)).Items.Single();
+            if(!completedAgain.Done || String.IsNullOrWhiteSpace(completedAgain.CompletedAt) || completionPending || busy)
+                throw new Exception("Checking an outstanding item did not save and refresh its completion");
+            await CompleteOutstanding((OutstandingLeaf)sharedLeaf.Tag,false);
             grayCompleted=styleGrayBeforeTest;strikeCompleted=styleStrikeBeforeTest;completedHideDelayMinutes=hideDelayBeforeTest;tasks.StrikeCompleted=strikeCompleted;
             await UpdateOutstandingState(childId,"test-two",null,4);var updatedShared=ReadShared(await ReadHistory(childId));
             if(updatedShared.Items.Count!=1 || updatedShared.Items[0].Done || updatedShared.Items[0].Priority!=4)throw new Exception("Outstanding completion or priority update failed");

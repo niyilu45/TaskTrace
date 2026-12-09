@@ -406,12 +406,12 @@ internal sealed partial class FloatingWindow {
     Task<string> PrepareTaskDescriptionEditorHtml(long taskId,string html) {return PrepareInlineEditorHtml(taskId,html,true);}
     Task<string> PrepareOutstandingNoteEditorHtml(long taskId,string html) {return PrepareInlineEditorHtml(taskId,html,true,true);}
 
-    Task<long> UploadProgressEditorImage(long taskId,byte[] bytes,string extension) {
-        return UploadEditorFile(taskId,bytes,"tasktrace-progress-"+Guid.NewGuid().ToString("N")+"."+extension,extension=="jpg"?"image/jpeg":"image/"+extension);
+    Task<long> UploadProgressEditorImage(long taskId,byte[] bytes,string extension,Dictionary<string,long> uploaded=null) {
+        return UploadInlineDraftAttachment(taskId,bytes,"tasktrace-progress-"+Guid.NewGuid().ToString("N")+"."+extension,extension=="jpg"?"image/jpeg":"image/"+extension,uploaded,false);
     }
 
-    async Task<string> PersistInlineEditorImages(long taskId,string html,bool description) {
-        html=await PersistInlineEditorFiles(taskId,html??"");
+    async Task<string> PersistInlineEditorImages(long taskId,string html,bool description,Dictionary<string,long> uploaded=null) {
+        html=await PersistInlineEditorFiles(taskId,html??"",uploaded);
         var output=new StringBuilder();int cursor=0;
         foreach(Match image in Regex.Matches(html??"",@"<img\b[^>]*>",RegexOptions.IgnoreCase)) {
             output.Append((html??"").Substring(cursor,image.Index-cursor));cursor=image.Index+image.Length;
@@ -423,7 +423,7 @@ internal sealed partial class FloatingWindow {
             var dataImage=Regex.Match(source,@"^data:image/(?<type>png|jpe?g|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$",RegexOptions.IgnoreCase);
             if(dataImage.Success) {
                 string extension=dataImage.Groups["type"].Value.ToLowerInvariant();if(extension=="jpeg")extension="jpg";
-                long attachmentId=await UploadProgressEditorImage(taskId,Convert.FromBase64String(Regex.Replace(dataImage.Groups["data"].Value,@"\s","")),extension);
+                long attachmentId=await UploadProgressEditorImage(taskId,Convert.FromBase64String(Regex.Replace(dataImage.Groups["data"].Value,@"\s","")),extension,uploaded);
                 output.Append("<img src=\"/api/v1/tasks/").Append(taskId).Append("/attachments/").Append(attachmentId).Append("\" alt=\"").Append(description?"任务描述图片":"进展图片").Append("\">");
             }
         }
@@ -432,7 +432,7 @@ internal sealed partial class FloatingWindow {
 
     Task<string> PersistProgressEditorImages(long taskId,string html) {return PersistInlineEditorImages(taskId,html,false);}
     Task<string> PersistTaskDescriptionEditorImages(long taskId,string html) {return PersistInlineEditorImages(taskId,html,true);}
-    Task<string> PersistOutstandingNoteEditorImages(long taskId,string html) {return PersistInlineEditorImages(taskId,html,true);}
+    Task<string> PersistOutstandingNoteEditorImages(long taskId,string html,Dictionary<string,long> uploaded) {return PersistInlineEditorImages(taskId,html,true,uploaded);}
 }
 
 internal sealed partial class FloatingWindow {

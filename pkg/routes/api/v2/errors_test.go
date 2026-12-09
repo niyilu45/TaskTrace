@@ -19,6 +19,7 @@ package apiv2
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"code.vikunja.io/api/pkg/models"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -120,4 +122,18 @@ func TestTaskTraceTeamMutationErrorKeepsActionableDetail(t *testing.T) {
 	assert.Equal(t, "无法更新协作权限或受理人", model.Detail)
 	require.Len(t, model.Errors, 1)
 	assert.Equal(t, cause.Error(), model.Errors[0].Message)
+}
+
+func TestTranslateDomainErrorSQLiteContention(t *testing.T) {
+	for _, code := range []sqlite3.ErrNo{sqlite3.ErrBusy, sqlite3.ErrLocked} {
+		cause := fmt.Errorf("internal fixture context: %w", sqlite3.Error{Code: code})
+		translated := translateDomainError(cause)
+		var problem *vikunjaErrorModel
+		require.ErrorAs(t, translated, &problem)
+		assert.Equal(t, http.StatusServiceUnavailable, problem.Status)
+		assert.Contains(t, problem.Detail, "database is busy")
+		assert.Empty(t, problem.Errors, "server errors must not expose internal detail")
+	}
+	permanent := sqlite3.Error{Code: sqlite3.ErrFull}
+	require.ErrorIs(t, translateDomainError(permanent), permanent, "a full database is not a retryable lock")
 }

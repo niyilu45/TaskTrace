@@ -29,11 +29,13 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/net/html"
 	"xorm.io/xorm"
+	"xorm.io/xorm/schemas"
 )
 
 const taskTraceTeamSchema = 1
 
 const (
+	taskTraceTeamLockWait       = 10 * time.Second
 	taskTraceTeamLockHeartbeat  = 5 * time.Second
 	taskTraceTeamLockStaleAfter = 30 * time.Second
 )
@@ -348,8 +350,12 @@ func taskTraceTeamWriteJSON(path string, value interface{}) error {
 }
 
 func taskTraceTeamAcquireShareLock(binding *TaskTraceTeamBinding) (func(), error) {
+	return taskTraceTeamAcquireShareLockWithin(binding, taskTraceTeamLockWait)
+}
+
+func taskTraceTeamAcquireShareLockWithin(binding *TaskTraceTeamBinding, wait time.Duration) (func(), error) {
 	path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), ".tasktrace-write.lock")
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(wait)
 	for {
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
@@ -3044,6 +3050,7 @@ func TaskTraceTeamSync(s *xorm.Session, a web.Auth, compact ...bool) (*TaskTrace
 	if err != nil {
 		return nil, err
 	}
+	var mergeStarted bool
 	for i := range state.Bindings {
 		binding := &state.Bindings[i]
 		backupBytes, cloneErr := json.Marshal(binding)
@@ -3054,7 +3061,13 @@ func TaskTraceTeamSync(s *xorm.Session, a web.Auth, compact ...bool) (*TaskTrace
 		if cloneErr = json.Unmarshal(backupBytes, &backup); cloneErr != nil {
 			return nil, cloneErr
 		}
-		release, lockErr := taskTraceTeamAcquireShareLock(binding)
+		wait := taskTraceTeamLockWait
+		if mergeStarted && s.Engine().Dialect().URI().DBType == schemas.SQLITE {
+			// The first merge may hold SQLite's sole writer until the outer
+			// commit. Defer a contended share instead of blocking local saves.
+			wait = 0
+		}
+		release, lockErr := taskTraceTeamAcquireShareLockWithin(binding, wait)
 		if lockErr != nil {
 			binding.LastError = lockErr.Error()
 			continue
@@ -3065,6 +3078,7 @@ func TaskTraceTeamSync(s *xorm.Session, a web.Auth, compact ...bool) (*TaskTrace
 			release()
 			return nil, fmt.Errorf("start team task synchronization: %w", err)
 		}
+		mergeStarted = true
 		mergeErr := taskTraceTeamMergeBinding(s, a, &state, binding, u.Username)
 		release()
 		if mergeErr != nil {

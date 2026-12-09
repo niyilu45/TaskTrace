@@ -26,7 +26,7 @@ internal sealed partial class FloatingWindow {
         }
         output.Append(html.Substring(cursor));return output.ToString();
     }
-    async Task<string> PersistInlineEditorFiles(long taskId,string html) {
+    async Task<string> PersistInlineEditorFiles(long taskId,string html,Dictionary<string,long> uploaded) {
         var output=new StringBuilder();int cursor=0;
         foreach(Match link in Regex.Matches(html??"",@"<a\b[^>]*>",RegexOptions.IgnoreCase)) {
             output.Append(html.Substring(cursor,link.Index-cursor));cursor=link.Index+link.Length;
@@ -34,12 +34,23 @@ internal sealed partial class FloatingWindow {
             if(Regex.IsMatch(retained,@"^/api/v[12]/tasks/"+taskId+@"/attachments/[1-9][0-9]*$"))href=retained;
             else if(href.StartsWith("data:application/octet-stream;base64,",StringComparison.OrdinalIgnoreCase)) {
                 byte[] bytes=Convert.FromBase64String(href.Substring(href.IndexOf(',')+1));
-                long attachmentId=await UploadEditorFile(taskId,bytes,name,"application/octet-stream");href="/api/v1/tasks/"+taskId+"/attachments/"+attachmentId;
+                long attachmentId=await UploadInlineDraftAttachment(taskId,bytes,name,"application/octet-stream",uploaded,true);href="/api/v1/tasks/"+taskId+"/attachments/"+attachmentId;
             }
             if(EditorAttachmentHref(href))output.Append("<a href=\"").Append(WebUtility.HtmlEncode(href)).Append("\" download=\"").Append(WebUtility.HtmlEncode(name)).Append("\">");
             else output.Append(link.Value);
         }
         output.Append(html.Substring(cursor));return output.ToString();
+    }
+    async Task<long> UploadInlineDraftAttachment(long taskId,byte[] bytes,string name,string contentType,Dictionary<string,long> uploaded,bool keepName) {
+        if(uploaded==null)return await UploadEditorFile(taskId,bytes,name,contentType);
+        string digest;
+        using(var hash=System.Security.Cryptography.SHA256.Create())digest=Convert.ToBase64String(hash.ComputeHash(bytes));
+        string key=contentType+":"+digest+(keepName?":"+name:"");
+        long attachmentId;
+        if(uploaded.TryGetValue(key,out attachmentId))return attachmentId;
+        attachmentId=await UploadEditorFile(taskId,bytes,name,contentType);
+        uploaded[key]=attachmentId;
+        return attachmentId;
     }
     async Task<long> UploadEditorFile(long taskId,byte[] bytes,string name,string contentType) {
         if(bytes==null || bytes.Length==0)throw new Exception("附件内容为空，当前输入已保留，请重新选择图片或文件。");
@@ -52,7 +63,11 @@ internal sealed partial class FloatingWindow {
                 request.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",token);request.Content=body;
                 using(var response=await SendLocalRequest(http,request)) {
                     string responseBody=await response.Content.ReadAsStringAsync();
-                    if(!response.IsSuccessStatusCode)throw new Exception(ApiFailureMessage(response.StatusCode,"/tasks/"+taskId+"/attachments",responseBody,"附件上传失败，当前输入已保留，请重试。"));
+                    if(!response.IsSuccessStatusCode) {
+                        string path="/tasks/"+taskId+"/attachments";
+                        string reason=ApiFailureMessage(response.StatusCode,path,responseBody,"附件上传失败，当前输入已保留，请重试。");
+                        throw new FloatingApiException((int)response.StatusCode,"POST",path,reason);
+                    }
                     return UploadedEditorAttachmentId(responseBody);
                 }
             }

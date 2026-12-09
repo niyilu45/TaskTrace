@@ -80,6 +80,12 @@ internal sealed partial class FloatingWindow {
     static string FloatingSaveFailure(Exception error) {
         if(error is OperationCanceledException || error is TimeoutException)
             return "等待保存结果超时或已取消，输入已保留。服务端可能已收到请求，请核对后重试。"+(error is TimeoutException?" "+error.Message:"");
+        var apiError=error as FloatingApiException;
+        if(apiError!=null && apiError.Status>=500) {
+            string step=apiError.SessionRenewal?"续期登录":apiError.Path.EndsWith("/attachments",StringComparison.Ordinal)?"上传附件":"提交内容";
+            string reason=apiError.Message.Equals("unexpected error occurred",StringComparison.OrdinalIgnoreCase)?"本机服务暂时未能写入。":apiError.Message;
+            return step+"未完成（HTTP "+apiError.Status+"，"+apiError.Method+" /api/v2"+apiError.Path+"）。"+reason+" 当前输入已保留。";
+        }
         return error.Message;
     }
 }

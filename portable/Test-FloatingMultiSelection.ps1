@@ -28,9 +28,12 @@ internal sealed class SelectionApi : HttpMessageHandler {
     internal readonly HashSet<long> Denied=new HashSet<long>(),PriorityDenied=new HashSet<long>();
     readonly JavaScriptSerializer json=new JavaScriptSerializer();
     internal int Reads;
+    internal Action<long> BeforeListRead;
+    internal bool FailProjects, LoseOutstandingReply;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancel) {
         string path=request.RequestUri.AbsolutePath.Substring("/api/v2".Length);string method=request.Method.Method;
         object response;
+        if(path=="/projects" && FailProjects)return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable){Content=new StringContent("{}")};
         if(path=="/tasktrace/undo")response=new{id=1,label="batch"};
         else if(path.StartsWith("/tasktrace/tasks/")&&path.EndsWith("/priority")) {
             var parts=path.Split('/');long id=Int64.Parse(parts[3]);
@@ -41,7 +44,7 @@ internal sealed class SelectionApi : HttpMessageHandler {
                 string pattern="(<li[^>]*data-id=\""+Regex.Escape(Convert.ToString(key))+"\"[^>]*data-priority=\")"+"[0-9]+"+"(\")";
                 Lists[id]=Regex.Replace(Lists[id],pattern,match=>match.Groups[1].Value+priority+match.Groups[2].Value);
             } else Tasks[id]["priority"]=10-priority;
-            Writes.Add(method+" "+path);Groups.Add(request.Headers.GetValues("X-TaskTrace-Undo-Group").Single());
+            Writes.Add(method+" "+path);IEnumerable<string> undoGroups;Groups.Add(request.Headers.TryGetValues("X-TaskTrace-Undo-Group",out undoGroups)?undoGroups.Single():null);
             response=new{task_id=id,priority=priority,stored_priority=10-priority};
         }
         else {
@@ -49,14 +52,25 @@ internal sealed class SelectionApi : HttpMessageHandler {
             long id=Int64.Parse(parts[2]);
             if(method!="GET") {
                 if(Denied.Contains(id))return new HttpResponseMessage(HttpStatusCode.Forbidden){Content=new StringContent("{}")};
-                Writes.Add(method+" "+path);Groups.Add(request.Headers.GetValues("X-TaskTrace-Undo-Group").Single());
+                Writes.Add(method+" "+path);IEnumerable<string> undoGroups;Groups.Add(request.Headers.TryGetValues("X-TaskTrace-Undo-Group",out undoGroups)?undoGroups.Single():null);
             }
             if(parts.Length==3) {
                 if(method=="PATCH")foreach(var pair in json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync()))Tasks[id][pair.Key]=pair.Value;
                 response=Tasks[id];
             } else if(parts[3]=="comments") {
-                if(method=="GET") {Reads++;response=new{items=new[]{new{id=100+id,comment=Lists[id]}},total_pages=1};}
-                else {Lists[id]=Convert.ToString(json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync())["comment"]);response=new{id=100+id};}
+                if(method=="GET") {
+                    Reads++;
+                    if(BeforeListRead!=null)BeforeListRead(id);
+                    response=new{items=new[]{new{id=100+id,comment=Lists[id]}},total_pages=1};
+                }
+                else {
+                    Lists[id]=Convert.ToString(json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync())["comment"]);
+                    if(LoseOutstandingReply) {
+                        LoseOutstandingReply=false;
+                        return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable){Content=new StringContent("{}")};
+                    }
+                    response=new{id=100+id};
+                }
             } else throw new Exception("Unexpected request: "+path);
         }
         return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(json.Serialize(response))};
@@ -65,6 +79,7 @@ internal sealed class SelectionApi : HttpMessageHandler {
 internal sealed partial class FloatingWindow {
     internal FloatingWindow(string isolatedDirectory,SelectionApi api) {
         root=isolatedDirectory;data=isolatedDirectory;url="http://isolated.invalid";selfTest=true;token="test";
+        toolbar=new FlowLayoutPanel();
         http.Dispose();http=new HttpClient(api);taskSurface.ModelUpdating=delegate{return rendering;};taskSurface.Bind(tasks);
     }
     static void Check(bool condition,string message){if(!condition)throw new Exception(message);}
@@ -225,6 +240,44 @@ internal sealed partial class FloatingWindow {
         Check(!tasks.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Any(item=>item.Text.Contains("设置任务状态")||item.Text.Contains("设置完成状态")),"Duplicate modal status menu remains");
         Console.WriteLine("PASS direct four-state menu, saved checkmarks, batch compatibility, no-op writes, preserved manual completion and no duplicate status action.");
     }
+    internal async Task TestOutstandingCheckboxSave(SelectionApi api) {
+        const long id=91;
+        const string otherTimestamp="2026-12-09T01:02:03.000Z";
+        const string pending="<h3 data-tasktrace-comment-type=\"outstanding\">TaskTrace 遗留事项清单</h3><ul><li data-id=\"check\" data-done=\"false\" data-progress=\"40\">Keep title<img src=\"/image/91\"><aside data-tasktrace-outstanding-note=\"true\" hidden><p>Keep note</p></aside></li><li data-id=\"sibling\">Untouched</li></ul>";
+        api.Lists[id]=pending;
+        int reads=api.Reads,writes=api.Writes.Count;
+        api.BeforeListRead=taskId=>{
+            if(taskId==id && api.Reads==reads+2)
+                api.Lists[id]=pending.Replace("data-done=\"false\"", "data-done=\"true\" data-completed-at=\""+otherTimestamp+"\"").Replace("Untouched", "Edited in another window");
+        };
+        await UpdateOutstandingState(id,"check",true,null);
+        api.BeforeListRead=null;
+        var list=ReadShared(await ReadHistory(id));
+        Check(list.Items[0].Done && list.Items[0].CompletedAt==otherTimestamp && api.Writes.Count==writes,"Concurrent completion rewrote the timestamp or emitted a duplicate save");
+        Check(list.Items[1].Html.Contains("Edited in another window"),"Concurrent sibling edit was lost");
+        await UpdateOutstandingState(id,"check",false,null);
+        list=ReadShared(await ReadHistory(id));
+        Check(!list.Items[0].Done && String.IsNullOrEmpty(list.Items[0].CompletedAt) && list.Items[0].Completion==40,"Reopen lost manual completion or left a stale timestamp");
+        Check(list.Items[0].Html.Contains("/image/91") && list.Items[0].NoteHtml.Contains("Keep note"),"A state-only update damaged the note or image");
+
+        api.FailProjects=true;
+        api.LoseOutstandingReply=true;
+        writes=api.Writes.Count;
+        var leaf=(OutstandingLeaf)SelectionLeaf(id,"check","Checkbox item").Tag;
+        await CompleteOutstanding(leaf,true);
+        timer.Stop();
+        list=ReadShared(await ReadHistory(id));
+        Check(list.Items[0].Done && api.Writes.Count==writes+1,"Lost successful response caused a duplicate or incorrect state");
+        Check(status.Text.Contains("已保存") && status.Text.Contains("刷新失败") && !busy,"Post-commit list read failure was reported as an unsuccessful checkbox save");
+        api.Denied.Add(id);
+        await CompleteOutstanding(leaf,false);
+        timer.Stop();
+        list=ReadShared(await ReadHistory(id));
+        Check(list.Items[0].Done && status.Text.Contains("未保存") && !busy && lastError.Contains("写权限"),"Read-only item did not report a genuine write failure");
+        api.Denied.Remove(id);
+        api.FailProjects=false;
+        Console.WriteLine("PASS outstanding checkbox concurrent completion, reopen, persistent notes/images, lost response and independent refresh failure.");
+    }
     internal async Task TestBatchWrites(SelectionApi api) {
         for(long id=1;id<=3;id++)api.Tasks[id]=new Dictionary<string,object>{{"id",id},{"title","Task "+id},{"done",false},{"priority",3},{"description","Keep description"}};
         string list="<h3 "+SharedTypeMarker+">"+SharedHeading+"</h3><ul><li data-id=\"a\" data-priority=\"7\">Alpha<img src=\"/image/a\"><aside data-tasktrace-outstanding-note=\"true\" hidden>Keep note</aside></li><li data-id=\"b\" data-priority=\"7\">Beta</li><li data-id=\"keep\" data-priority=\"4\" data-reminder=\"2030-01-01T12:00:00Z\">Do not change</li></ul>";
@@ -256,7 +309,7 @@ internal static class FloatingMultiSelectionTests {
             using(var api=new SelectionApi())using(var window=new FloatingWindow(AppDomain.CurrentDomain.BaseDirectory,api)){
                 int result=0;window.ShowInTaskbar=false;window.Opacity=0;
                 window.Shown+=async delegate {
-                    try{window.TestSelectionAndColors();window.TestBranchMenu(api);window.TestTaskDragRedirect(api);await window.TestBatchWrites(api);await window.TestStateMenu(api);}
+                    try{window.TestSelectionAndColors();window.TestBranchMenu(api);window.TestTaskDragRedirect(api);await window.TestBatchWrites(api);await window.TestStateMenu(api);await window.TestOutstandingCheckboxSave(api);}
                     catch(Exception error){Console.Error.WriteLine(error);result=1;}finally{window.Close();}
                 };
                 Application.Run(window);if(result!=0)return result;
