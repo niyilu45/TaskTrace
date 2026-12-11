@@ -285,7 +285,7 @@ internal sealed partial class FloatingWindow {
         var one=SelectionTask(1,"Task one");var a=SelectionLeaf(1,"a","Alpha");var b=SelectionLeaf(1,"b","Beta");
         var selected=new List<TreeNode>{one,a,b};
         var result=await SaveSelectedStates(selected,null,0);Check(result.Saved==3&&result.Failures.Count==0&&api.Writes.Count==3&&api.Reads==1,"Batch priority did not use isolated per-item personal settings");
-        Check(Convert.ToInt32(api.Tasks[1]["priority"])==10&&api.Groups.Distinct().Count()==1&&!String.IsNullOrWhiteSpace(api.Groups[0])&&undoGroup==null,"Priority API conversion or undo grouping failed");
+        Check(Convert.ToInt32(api.Tasks[1]["priority"])==10&&api.Groups.Distinct().Count()==1&&!String.IsNullOrWhiteSpace(api.Groups[0])&&undoGroup.Value==null,"Priority API conversion or undo grouping failed");
         var shared=ReadShared(await ReadHistory(1));Check(shared.Items[0].Priority==0&&shared.Items[1].Priority==0&&shared.Items[0].Html.Contains("<img")&&shared.Items[0].NoteHtml=="Keep note"&&shared.Items[2].Priority==4&&shared.Items[2].ReminderAt=="2030-01-01T12:00:00Z","Batch priority lost images, memo, reminders or unselected item content");
         int writes=api.Writes.Count;result=await SaveSelectedStates(selected,null,0);Check(result.Unchanged==3&&result.Saved==0&&api.Writes.Count==writes,"Unchanged priority generated duplicate writes");
         result=await SaveSelectedStates(selected,true,null);Check(result.Saved==3&&Convert.ToBoolean(api.Tasks[1]["done"]),"Batch completion missed task or outstanding entries");

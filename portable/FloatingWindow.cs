@@ -187,11 +187,7 @@ internal sealed partial class FloatingWindow : Form {
         content.Controls.Add(projectRow, 0, 0);
         InitializeDisplayStatusFilter();
         showCompleted.CheckedChanged += async delegate { RefreshDisplayStatusMenu(); if(!rendering) { page = 1; SaveBounds(); await Reload(); } };
-        singleLine.CheckedChanged += async delegate {
-            ApplyTaskTreeLayout();
-            RefreshDisplayStatusMenu();
-            if(!rendering) { SaveBounds(); await Reload(); }
-        };
+        singleLine.CheckedChanged += async delegate { await ChangeTaskTreeLayout(); };
         Hint(entry, "输入事项，按回车新增"); Hint(search, "搜索当前项目");
         InitializePriorityChoice(entryPriority, defaultPriority);
         addRow = TaskCreationRow(entry, entryPriority, "新事项名称", "添加事项", async delegate { await AddTask(); });
@@ -508,6 +504,13 @@ internal sealed partial class FloatingWindow : Form {
         DisposeNewTaskEntryDismissal();
         entry.Clear();entryPriority.SelectedIndex=defaultPriority;addRow.Visible=false;content.RowStyles[1].Height=0;RefreshFullLayout();
     }
+    async Task ChangeTaskTreeLayout() {
+        var selection=tasks.SelectedNode;
+        if(!taskSurface.IsSelected(selection))selection=null;
+        ApplyTaskTreeLayout();
+        RefreshDisplayStatusMenu();
+        if(!rendering){SaveBounds();await Reload(selection);}
+    }
     void ApplyTaskTreeLayout() {
         bool flat=singleLine.Checked;
         tasks.SingleLinePaths=flat;
@@ -667,9 +670,9 @@ internal sealed partial class FloatingWindow : Form {
         });
     }
     void SetBusy(bool value) { busy = value; if(!closing) { content.Enabled = !value; tasks.Enabled = !value; taskSurface.Enabled=!value; toolbar.Enabled = !value; UpdateUndoControls(); UpdateSimpleModeState(); SyncCaptionSettings(); } }
-    async Task Reload() {
+    async Task Reload(TreeNode revealSelection=null) {
         if(busy || closing) return; SetBusy(true);
-        try { status.ForeColor = ForeColor; SetTaskSummary("正在同步…"); await LoadTasks(); await RefreshUndo(); }
+        try { status.ForeColor = ForeColor; SetTaskSummary("正在同步…"); await LoadTasks(revealSelection:revealSelection); await RefreshUndo(); }
         catch(Exception e) { Error(e); }
         finally { SetBusy(false); }
     }

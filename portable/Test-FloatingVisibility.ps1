@@ -34,7 +34,8 @@ internal sealed class VisibilityApi : HttpMessageHandler {
         if(request.Method!=HttpMethod.Get)throw new Exception("Visibility test tried to write data: "+request.RequestUri);
         string path=request.RequestUri.AbsolutePath;var q=HttpUtility.ParseQueryString(request.RequestUri.Query);int p=q["page"]==null?1:Int32.Parse(q["page"]);
         object result;
-        if(path.EndsWith("/projects"))result=new{items=new[]{new{id=1,title="Fixture project"}},total=1};
+        if(path.EndsWith("/tasktrace/undo"))result=new{id=0,label=""};
+        else if(path.EndsWith("/projects"))result=new{items=new[]{new{id=1,title="Fixture project"}},total=1};
         else if(path.EndsWith("/views"))result=new{items=new object[0]};
         else if(path.EndsWith("/tasks")){TaskPages++;result=new{items=Tasks.OrderByDescending(t=>Convert.ToInt64(t["id"])).Skip((p-1)*100).Take(100).ToArray(),total_pages=3,total=Tasks.Count};}
         else if(path.EndsWith("/comments")){
@@ -51,7 +52,7 @@ internal sealed partial class FloatingWindow {
         http.Dispose();http=new HttpClient(api);token="fixture";
         projects.Items.Add(new Project{Id=1,Title="Fixture project"});projects.SelectedIndex=0;projectsDirty=false;
         ShowInTaskbar=false;Opacity=0;ClientSize=new Size(450,300);
-        Controls.Add(taskSurface);taskSurface.Bind(tasks);showCompleted.Checked=true;InitializeDisplayStatusFilter();
+        Controls.Add(taskSurface);taskSurface.ModelUpdating=()=>rendering;taskSurface.Bind(tasks);showCompleted.Checked=true;InitializeDisplayStatusFilter();
         toolbar=new FlowLayoutPanel();Disposed+=delegate {toolbar.Dispose();};
         searchRow=CreateFilterRow();
         for(int row=0;row<6;row++)content.RowStyles.Add(new RowStyle(SizeType.Absolute,0));
@@ -252,6 +253,65 @@ internal sealed partial class FloatingWindow {
         RefreshDisplayStatusMenu();
         Console.WriteLine("PASS: independent row-type filters, separate deepest task and outstanding rows, tree task lock, and preference reload in full/simple modes.");
     }
+    internal async Task TestLayoutSelection(VisibilityApi api) {
+        simpleMode=false;search.Text="";displayTasks=displayOutstanding=true;SetDisplayStatuses(displayStates);
+        visiblePriorities.Clear();visiblePriorities.UnionWith(Enumerable.Range(0,10));collapsedTasks.Clear();
+        singleLine.Checked=false;ApplyTaskTreeLayout();
+        api.Tasks[178]["related_tasks"]=new Dictionary<string,object>{{"parenttask",new[]{new Dictionary<string,object>{{"id",178}}}}};
+        api.Tasks[179]["related_tasks"]=new Dictionary<string,object>{{"parenttask",new[]{new Dictionary<string,object>{{"id",179}}}}};
+        api.AddNote(179,"same-id","Identical item title",2,false);
+        api.AddNote(180,"same-id","Identical item title",8,false);
+        await ReadVisibility();
+        EventHandler changed=async delegate {await ChangeTaskTreeLayout();};
+        singleLine.CheckedChanged+=changed;
+        try {
+            SelectLayoutRow("task:180");
+            taskSurface.TestScrollTo(0,0);
+            await ToggleLayout(true,"task:180");
+            if(tasks.SelectedNode.Parent!=null || taskSurface.ScrollOffset.Y==0)
+                throw new Exception("A distant task stayed out of view in single-line mode.");
+
+            SelectLayoutRow("leaf:180:same-id");
+            taskSurface.TestScrollTo(0,0);
+            collapsedTasks.UnionWith(new[]{1L,178L,179L,180L});
+            await ToggleLayout(false,"leaf:180:same-id");
+            if(!AncestorsExpanded(tasks.SelectedNode) || FindRefreshNode("task:1").IsExpanded || !collapsedTasks.Contains(178L))
+                throw new Exception("Switching to the tree did not reveal just the selected branch without changing its saved collapse preference.");
+            await ToggleLayout(true,"leaf:180:same-id");
+            await ToggleLayout(false,"leaf:180:same-id");
+
+            SelectLayoutRow("task:178");
+            await ToggleLayout(true,"task:178");
+            if(FindRefreshNode("task:179")!=null)throw new Exception("The selected parent exception exposed other parent rows.");
+            await ReadVisibility(true);
+            AssertLayoutSelection("task:178");
+            SelectLayoutRow("task:180");
+            await ReadVisibility();
+            if(FindRefreshNode("task:178")!=null)throw new Exception("A former selection stayed pinned in single-line mode.");
+            await ToggleLayout(false,"task:180");
+        }finally{singleLine.CheckedChanged-=changed;taskSurface.ClearSelection();collapsedTasks.Clear();}
+        Console.WriteLine("PASS checkbox switches preserve exact task, parent and outstanding selection and reveal the rendered row across scroll, collapsed ancestors, identical item IDs and refresh.");
+    }
+    void SelectLayoutRow(string key) {
+        var row=FindRefreshNode(key);var bounds=taskSurface.NodeBounds(row);
+        if(bounds.IsEmpty)throw new Exception("Could not find the selection fixture "+key);
+        taskSurface.TestScrollTo(0,taskSurface.ScrollOffset.Y+bounds.Top);
+        taskSurface.TestSelectionClick(taskSurface.TitleBounds(row),MouseButtons.Left,Keys.None);
+        AssertLayoutSelection(key);
+    }
+    async Task ToggleLayout(bool flat,string key) {
+        int previousLoad=taskLoadVersion;singleLine.Checked=flat;
+        for(int i=0;busy && i<200;i++)await Task.Delay(10);
+        if(busy || taskLoadVersion!=previousLoad+1 || tasks.SingleLinePaths!=flat || status.Text.StartsWith("操作失败"))
+            throw new Exception("The checkbox did not complete its layout change.");
+        AssertLayoutSelection(key);
+    }
+    void AssertLayoutSelection(string key) {
+        var node=tasks.SelectedNode;
+        if(RefreshNodeKey(node)!=key || !taskSurface.IsSelected(node) ||
+            !taskSurface.ClientRectangle.IntersectsWith(taskSurface.NodeBounds(node)))
+            throw new Exception("Layout did not retain and reveal "+key+" (selected "+RefreshNodeKey(node)+", offset "+taskSurface.ScrollOffset+").");
+    }
     internal async Task TestEmptyDataTransitions(VisibilityApi api) {
         api.Tasks.Clear();
         api.Notes.Clear();
@@ -329,7 +389,7 @@ internal static class FloatingVisibilityTests {
     [STAThread] static int Main(){
         Application.EnableVisualStyles();var api=new VisibilityApi();int result=0;
         using(var app=new FloatingWindow(AppDomain.CurrentDomain.BaseDirectory,api)){
-            app.Shown+=async delegate{try{await app.TestSearchCounters(api);api.TaskPages=api.CommentReads=0;await app.TestVisibility(api);await app.TestStatusFilters(api);await app.TestRowTypeFilters();await app.TestNewChildrenAndLegacyLists(api);await app.TestEmptyDataTransitions(api);}catch(Exception ex){Console.Error.WriteLine(ex);result=1;}finally{app.Close();}};
+            app.Shown+=async delegate{try{await app.TestSearchCounters(api);api.TaskPages=api.CommentReads=0;await app.TestVisibility(api);await app.TestStatusFilters(api);await app.TestRowTypeFilters();await app.TestNewChildrenAndLegacyLists(api);await app.TestLayoutSelection(api);await app.TestEmptyDataTransitions(api);}catch(Exception ex){Console.Error.WriteLine(ex);result=1;}finally{app.Close();}};
             Application.Run(app);
         }
         return result;

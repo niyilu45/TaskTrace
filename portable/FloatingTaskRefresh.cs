@@ -139,7 +139,7 @@ internal sealed partial class FloatingWindow {
         var ordered=OrderCompletionNodes(nodes,all);
         RenumberSingleLineNodes(ordered);return ordered;
     }
-    List<TreeNode> FlattenTaskNodes(List<TreeNode> roots,Dictionary<long,Dictionary<string,object>> all,Dictionary<long,long> parents,Dictionary<long,SharedList> sharedLists,HashSet<long> matchingTasks=null) {
+    List<TreeNode> FlattenTaskNodes(List<TreeNode> roots,Dictionary<long,Dictionary<string,object>> all,Dictionary<long,long> parents,Dictionary<long,SharedList> sharedLists,HashSet<long> matchingTasks=null,long selectedTaskRow=0) {
         var flat=new List<TreeNode>();foreach(var root in roots)CollectFlatTaskNodes(root,flat);
         // Determine depth from the whole task hierarchy, including children hidden by filters.
         var parentIds=new HashSet<long>(parents.Values);
@@ -147,7 +147,8 @@ internal sealed partial class FloatingWindow {
         var visible=new List<TreeNode>();
         foreach(var node in flat) {
             long id=(long)node.Tag;SharedList shared;sharedLists.TryGetValue(id,out shared);
-            if(ShowTaskRows && !parentIds.Contains(id) && (matchingTasks==null || matchingTasks.Contains(id)))visible.Add(node);
+            // A selected parent remains a row while it is the current item.
+            if(ShowTaskRows && (id==selectedTaskRow || (!parentIds.Contains(id) && (matchingTasks==null || matchingTasks.Contains(id)))))visible.Add(node);
             if(!ShowOutstandingRows || shared==null || shared.Items.Count==0)continue;
             var titles=new List<string>();long cursor=id;
             while(all.ContainsKey(cursor)) {titles.Add((string)all[cursor]["title"]);if(!parents.ContainsKey(cursor))break;cursor=parents[cursor];}
@@ -216,7 +217,7 @@ internal sealed partial class FloatingWindow {
         }
         return result;
     }
-    async Task<bool> LoadTasks(bool background=false,bool filterOnly=false) {
+    async Task<bool> LoadTasks(bool background=false,bool filterOnly=false,TreeNode revealSelection=null) {
         DateTime nextCompletionRefreshUtc=DateTime.MaxValue;
         PruneRecentCompletions(DateTime.UtcNow);
         int version=++taskLoadVersion;
@@ -268,6 +269,9 @@ internal sealed partial class FloatingWindow {
         if(!filterOnly && visiblePriorities.Count>0 && (ShowTaskRows || ShowOutstandingRows))
             await ReadSharedLists(ordered,reminderSharedLists,all,current);
         if(!current())return false;
+        var selection=revealSelection??tasks.SelectedNode;
+        string selectedKey=RefreshNodeKey(selection),topKey=RefreshNodeKey(tasks.TopNode);
+        long selectedTaskRow=selection!=null && selection.Tag is long && (revealSelection!=null || taskSurface.IsSelected(selection))?(long)selection.Tag:0;
         var sharedLists=new Dictionary<long,SharedList>();
         var parentIds=new HashSet<long>(parents.Values);int searchableCount=0,searchMatches=0;
         foreach(long id in ordered) {
@@ -275,7 +279,7 @@ internal sealed partial class FloatingWindow {
             bool doneMatch=Convert.ToBoolean(all[id]["done"]);
             bool taskEligible=ShowTaskRows && !HideCompletedTask(id,doneMatch,ref nextCompletionRefreshUtc) && (doneMatch || MatchesDisplayState(TaskStatusValue(all[id]))) && MatchesPriority(all[id]);
             bool taskMatch=taskEligible && titleMatch;
-            if(taskEligible && (!singleLine.Checked || !parentIds.Contains(id))){searchableCount++;if(titleMatch)searchMatches++;}
+            if(taskEligible && (!singleLine.Checked || !parentIds.Contains(id) || id==selectedTaskRow)){searchableCount++;if(titleMatch)searchMatches++;}
             if(taskMatch)matchingTasks.Add(id);
             SharedList saved;
             if(!reminderSharedLists.TryGetValue(id,out saved))saved=new SharedList();
@@ -311,7 +315,7 @@ internal sealed partial class FloatingWindow {
         foreach(var pair in nodes) {SharedList owned;reminderSharedLists.TryGetValue(pair.Key,out owned);var taskNode=pair.Value as TaskNode;if(taskNode!=null)taskNode.ReminderCount=DirectTaskReminderCount(all[pair.Key],owned);}
         if(!TaskLoadCurrent(version,context,background))return false;
         if(singleLine.Checked){
-            roots=PrepareSingleLineNodes(FlattenTaskNodes(roots,all,parents,sharedLists,matchingTasks),all);
+            roots=PrepareSingleLineNodes(FlattenTaskNodes(roots,all,parents,sharedLists,matchingTasks,selectedTaskRow),all);
         }
         foreach(var node in roots)tasks.SyncCompletionState(node);
         page=1;
@@ -322,7 +326,6 @@ internal sealed partial class FloatingWindow {
         // Childless nodes report IsExpanded=false even when the user never collapsed
         // them. Do not carry that state onto children arriving from the web/team sync.
         var expansion=SimpleTaskNodes(tasks.Nodes).Where(node=>node.Nodes.Count>0).ToDictionary(node=>(long)node.Tag,node=>node.IsExpanded);
-        string selectedKey=RefreshNodeKey(tasks.SelectedNode),topKey=RefreshNodeKey(tasks.TopNode);
         long selectedId=SelectedTaskId();
         taskCache=all;taskParents=parents;taskOrder=order.Positions;taskViewId=order.ViewId;
         if(!filterOnly){filterDataReady=true;filterProjectId=project==null?0:project.Id;filterTaskIds=new List<long>(ordered);filterOrder=order;filterSharedLists=reminderSharedLists;}
@@ -375,8 +378,18 @@ internal sealed partial class FloatingWindow {
                 }
             }finally{rendering=false;}
         }
-        var restoredSelection=FindRefreshNode(selectedKey);if(restoredSelection!=null && tasks.SelectedNode!=restoredSelection)tasks.SelectedNode=restoredSelection;
-        var restoredTop=FindRefreshNode(topKey);if(restoredTop!=null && tasks.TopNode!=restoredTop)tasks.TopNode=restoredTop;
+        var restoredSelection=FindRefreshNode(selectedKey);
+        if(revealSelection!=null && restoredSelection!=null) {
+            rendering=true;
+            try {
+                for(var ancestor=restoredSelection.Parent;ancestor!=null;ancestor=ancestor.Parent)ancestor.Expand();
+                tasks.SelectedNode=restoredSelection;
+            } finally {rendering=false;}
+            taskSurface.RevealSelection(restoredSelection);
+        } else {
+            if(restoredSelection!=null && tasks.SelectedNode!=restoredSelection)tasks.SelectedNode=restoredSelection;
+            var restoredTop=FindRefreshNode(topKey);if(restoredTop!=null && tasks.TopNode!=restoredTop)tasks.TopNode=restoredTop;
+        }
         completedHideRefreshAfterUtc=nextCompletionRefreshUtc;
         return version==taskLoadVersion;
     }

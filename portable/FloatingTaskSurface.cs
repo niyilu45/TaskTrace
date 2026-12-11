@@ -272,7 +272,20 @@ internal sealed partial class TaskTreeSurface : Panel {
         else if(e.KeyCode==Keys.Right&&model.SelectedNode!=null){if(model.SelectedNode.Nodes.Cast<TreeNode>().Any(Real))model.SelectedNode.Expand();Rebuild(true);e.Handled=true;}
         base.OnKeyDown(e);
     }
-    void EnsureVisible(Row row) {int top=-AutoScrollPosition.Y,bottom=top+ClientSize.Height;if(row.Bounds.Top<top)AutoScrollPosition=new Point(-AutoScrollPosition.X,row.Bounds.Top);else if(row.Bounds.Bottom>bottom)AutoScrollPosition=new Point(-AutoScrollPosition.X,row.Bounds.Bottom-ClientSize.Height);Invalidate();}
+    internal void RevealSelection(TreeNode node) {
+        Rebuild(true);
+        var row=rows.FirstOrDefault(item=>item.Node==node);
+        if(row==null)return;
+        string key=SelectionKey(node);
+        if(selectedItems.Add(key) && selectionAnchor==null)selectionAnchor=key;
+        EnsureVisible(row);
+    }
+    void EnsureVisible(Row row) {
+        int top=-AutoScrollPosition.Y;
+        if(row.Bounds.Top<top || row.Bounds.Height>ClientSize.Height)SetScrollOffset(-AutoScrollPosition.X,row.Bounds.Top);
+        else if(row.Bounds.Bottom>top+ClientSize.Height)SetScrollOffset(-AutoScrollPosition.X,row.Bounds.Bottom-ClientSize.Height);
+        Invalidate();
+    }
     protected override void OnDragEnter(DragEventArgs e) {base.OnDragEnter(e);e.Effect=e.Data.GetDataPresent(typeof(TreeNode))?DragDropEffects.Move:DragDropEffects.None;}
     protected override void OnDragOver(DragEventArgs e) {
         base.OnDragOver(e);var source=e.Data.GetData(typeof(TreeNode)) as TreeNode;var row=RowAt(PointToClient(new Point(e.X,e.Y)));var target=row==null?null:row.Node;int zone=0;
