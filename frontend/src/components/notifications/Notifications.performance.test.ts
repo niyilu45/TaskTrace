@@ -1,14 +1,33 @@
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import {afterEach, beforeEach, describe, expect, it, vi, type Mock} from 'vitest'
 import {flushPromises, mount, type VueWrapper} from '@vue/test-utils'
 import {nextTick, type Ref} from 'vue'
 import Notifications from './Notifications.vue'
 import NotificationModel from '@/models/notification'
 import UserModel from '@/models/user'
 import TaskModel from '@/models/task'
+import ProjectModel from '@/models/project'
+import TeamModel from '@/models/team'
+import TaskCommentModel from '@/models/taskComment'
 import {error as showError} from '@/message'
 
+import type {TaskTraceTeamNotification} from '@/client/generated'
+
+type TeamNotice = TaskTraceTeamNotification & {id: string}
+type MockTeam = {
+	conflictCount: number
+	status: {notifications: TeamNotice[]}
+	avatarFor: () => string
+	dismissNotifications: Mock
+	markNotificationsRead: Mock
+	refresh: Mock
+	sync: Mock
+	readonly notificationCount: number
+	readonly unreadNotificationCount: number
+	readonly activityCount: number
+}
+
 const mocks = vi.hoisted(() => ({
-	read: vi.fn(), totalPages: 1, deleteOne: vi.fn(), team: undefined as any, markAllRead: vi.fn(), remove: vi.fn(), update: vi.fn(), routerPush: vi.fn(),
+	read: vi.fn(), totalPages: 1, deleteOne: vi.fn(), team: undefined as unknown as MockTeam, markAllRead: vi.fn(), remove: vi.fn(), update: vi.fn(), routerPush: vi.fn(),
 	connected: undefined as unknown as Ref<boolean>,
 	subscriber: undefined as unknown as (message: {event: string, data: unknown}) => void,
 }))
@@ -31,7 +50,7 @@ vi.mock('@/stores/tasktraceUpdate', () => ({useTasktraceUpdateStore: () => ({sta
 vi.mock('@/stores/tasktraceTeam', async () => {
 	const {reactive} = await import('vue')
 	mocks.team = reactive({
-		conflictCount: 0, status: {notifications: [] as {id: string, read?: boolean}[]}, avatarFor: () => '', dismissNotifications: vi.fn(), markNotificationsRead: vi.fn(), refresh: vi.fn(), sync: vi.fn(),
+		conflictCount: 0, status: {notifications: [] as TeamNotice[]}, avatarFor: () => '', dismissNotifications: vi.fn(), markNotificationsRead: vi.fn(), refresh: vi.fn(), sync: vi.fn(),
 		get notificationCount() { return this.status.notifications.length },
 		get unreadNotificationCount() { return this.status.notifications.filter(notice => !notice.read).length },
 		get activityCount() { return this.unreadNotificationCount },
@@ -93,6 +112,43 @@ describe('notification refresh ordering', () => {
 		wrapper!.unmount(); wrapper = undefined
 		finish([notice(1)]); await flushPromises()
 		expect(mocks.read).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe('notification destinations', () => {
+	function routedNotice(name: string) {
+		const doer = new UserModel({id: 1, username: 'tester'})
+		return new NotificationModel({id: 9, name, notification: {
+			doer, member: doer, assignee: doer, team: {...new TeamModel({id: 8}), createdBy: doer},
+			project: new ProjectModel({id: 4}), task: new TaskModel({id: 12}), comment: new TaskCommentModel({id: 34}),
+		}})
+	}
+
+	it.each([
+		['project.created', {name: 'project.index', params: {projectId: 4}}],
+		['team.member.added', {name: 'teams.edit', params: {id: 8}}],
+		['task.assigned', {name: 'task.detail', params: {id: 12}}],
+		['task.created', {name: 'task.detail', params: {id: 12}}],
+		['task.reminder', {name: 'task.detail', params: {id: 12}}],
+		['task.mentioned', {name: 'task.detail', params: {id: 12}}],
+		['task.comment', {name: 'task.detail', params: {id: 12}, hash: '#comment-34'}],
+	] as const)('opens %s at the registered destination and marks it as read', async (name, route) => {
+		mocks.read.mockResolvedValue([routedNotice(name)])
+		start(); await flushPromises(); await show()
+		await wrapper!.get('.single-notification').trigger('click'); await flushPromises()
+		expect(mocks.routerPush).toHaveBeenCalledExactlyOnceWith(route)
+		expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({id: 9, read: true}))
+	})
+
+	it('keeps the notification unread and surfaces navigation errors', async () => {
+		const failure = new Error('navigation failed')
+		mocks.read.mockResolvedValue([routedNotice('project.created')])
+		mocks.routerPush.mockRejectedValueOnce(failure)
+		start(); await flushPromises(); await show()
+		await wrapper!.get('.single-notification').trigger('click'); await flushPromises()
+		expect(mocks.update).not.toHaveBeenCalled()
+		expect(showError).toHaveBeenCalledWith(failure)
+		expect(wrapper!.find('.read-indicator:not(.read)').exists()).toBe(true)
 	})
 })
 
@@ -293,39 +349,39 @@ describe('member update navigation', () => {
 
 
 describe('archived notification navigation', () => {
- it('opens archived updates without deleting, marking read, or changing current unread notices', async () => {
-  mocks.read.mockResolvedValue([])
-  mocks.team.status.notifications = [{id: 'active', actor: 'Alice', task_title: 'Current', read: false}]
-  vi.spyOn(document, 'getElementById').mockReturnValue(document.createElement('div'))
-  start(); await flushPromises(); await show()
-  await wrapper!.get('.history-toggle').trigger('click')
-  const history = wrapper!.findComponent({name: 'NotificationHistory'})
-  expect(history.exists()).toBe(true)
-  expect(wrapper!.findAll('.team-notification-row')).toHaveLength(0)
-  history.vm.$emit('openTeam', {id: 'archived', actor: 'Alice', task_id: 12, comment_id: 34, read: true})
-  await flushPromises()
-  expect(mocks.routerPush).toHaveBeenCalledWith({name: 'task.detail', params: {id: 12}, hash: '#comment-34'})
-  expect(mocks.team.markNotificationsRead).not.toHaveBeenCalled()
-  expect(mocks.team.dismissNotifications).not.toHaveBeenCalled()
-  expect(mocks.team.status.notifications).toHaveLength(1)
-  expect(mocks.team.unreadNotificationCount).toBe(1)
- })
+	it('opens archived updates without deleting, marking read, or changing current unread notices', async () => {
+		mocks.read.mockResolvedValue([])
+		mocks.team.status.notifications = [{id: 'active', actor: 'Alice', task_title: 'Current', read: false}]
+		vi.spyOn(document, 'getElementById').mockReturnValue(document.createElement('div'))
+		start(); await flushPromises(); await show()
+		await wrapper!.get('.history-toggle').trigger('click')
+		const history = wrapper!.findComponent({name: 'NotificationHistory'})
+		expect(history.exists()).toBe(true)
+		expect(wrapper!.findAll('.team-notification-row')).toHaveLength(0)
+		history.vm.$emit('openTeam', {id: 'archived', actor: 'Alice', task_id: 12, comment_id: 34, read: true})
+		await flushPromises()
+		expect(mocks.routerPush).toHaveBeenCalledWith({name: 'task.detail', params: {id: 12}, hash: '#comment-34'})
+		expect(mocks.team.markNotificationsRead).not.toHaveBeenCalled()
+		expect(mocks.team.dismissNotifications).not.toHaveBeenCalled()
+		expect(mocks.team.status.notifications).toHaveLength(1)
+		expect(mocks.team.unreadNotificationCount).toBe(1)
+	})
 })
 
 
 describe('archive failures', () => {
- it('retains failed notices, reflects the successfully archived group, and permits retry', async () => {
-  mocks.read.mockResolvedValue([notice(1)])
-  mocks.remove.mockRejectedValueOnce(new Error('archive disk full')).mockResolvedValueOnce({})
-  mocks.team.status.notifications = [{id: 'team', actor: 'Alice', task_title: 'Archive me'}]
-  mocks.team.dismissNotifications.mockImplementation(async () => {mocks.team.status.notifications = []})
-  start(); await flushPromises(); await show()
-  await wrapper!.get('[aria-label="notification.clearAll"]').trigger('click'); await flushPromises()
-  expect(wrapper!.findAll('.single-notification')).toHaveLength(1)
-  expect(wrapper!.findAll('.team-notification-row')).toHaveLength(0)
-  expect(showError).toHaveBeenCalledWith(expect.objectContaining({message: 'archive disk full'}))
-  expect(wrapper!.get('[aria-label="notification.clearAll"]').attributes('disabled')).toBeUndefined()
-  await wrapper!.get('[aria-label="notification.clearAll"]').trigger('click'); await flushPromises()
-  expect(wrapper!.findAll('.single-notification')).toHaveLength(0)
- })
+	it('retains failed notices, reflects the successfully archived group, and permits retry', async () => {
+		mocks.read.mockResolvedValue([notice(1)])
+		mocks.remove.mockRejectedValueOnce(new Error('archive disk full')).mockResolvedValueOnce({})
+		mocks.team.status.notifications = [{id: 'team', actor: 'Alice', task_title: 'Archive me'}]
+		mocks.team.dismissNotifications.mockImplementation(async () => {mocks.team.status.notifications = []})
+		start(); await flushPromises(); await show()
+		await wrapper!.get('[aria-label="notification.clearAll"]').trigger('click'); await flushPromises()
+		expect(wrapper!.findAll('.single-notification')).toHaveLength(1)
+		expect(wrapper!.findAll('.team-notification-row')).toHaveLength(0)
+		expect(showError).toHaveBeenCalledWith(expect.objectContaining({message: 'archive disk full'}))
+		expect(wrapper!.get('[aria-label="notification.clearAll"]').attributes('disabled')).toBeUndefined()
+		await wrapper!.get('[aria-label="notification.clearAll"]').trigger('click'); await flushPromises()
+		expect(wrapper!.findAll('.single-notification')).toHaveLength(0)
+	})
 })

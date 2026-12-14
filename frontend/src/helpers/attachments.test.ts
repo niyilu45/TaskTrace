@@ -77,6 +77,26 @@ describe('fetchAttachmentBlobUrl', () => {
 })
 
 describe('clearAttachmentBlobCache', () => {
+	it('discards late images without clearing the replacement request or another task', async () => {
+		let finish!: (url: string) => void
+		getBlobUrl.mockResolvedValueOnce('blob:other')
+			.mockReturnValueOnce(new Promise<string>(resolve => {finish = resolve}))
+			.mockResolvedValueOnce('blob:replacement')
+		const other = {taskId: 50, id: 9}
+		await fetchAttachmentBlobUrl(other)
+		const old = fetchAttachmentBlobUrl(attachment)
+		clearAttachmentBlobCache(new Set([5]))
+		const replacement = fetchAttachmentBlobUrl(attachment)
+		finish('blob:old')
+		await expect(old).rejects.toMatchObject({name: 'AbortError'})
+		expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:old')
+		expect(await replacement).toBe('blob:replacement')
+		expect(await fetchAttachmentBlobUrl(attachment)).toBe('blob:replacement')
+		expect(await fetchAttachmentBlobUrl(other)).toBe('blob:other')
+		expect(getBlobUrl).toHaveBeenCalledTimes(3)
+	})
+
+
 	it('revokes the cached urls and refetches afterwards', async () => {
 		getBlobUrl.mockResolvedValueOnce('blob:a').mockResolvedValueOnce('blob:b')
 		await fetchAttachmentBlobUrl(attachment)

@@ -1,8 +1,7 @@
 import {AuthenticatedHTTPFactory} from '@/helpers/fetcher'
-import type {Method} from 'axios'
+import type {HttpMethod} from '@/client/generated/core/types.gen'
 
 import {objectToSnakeCase} from '@/helpers/case'
-import AbstractModel from '@/models/abstractModel'
 import type {IAbstract} from '@/modelTypes/IAbstract'
 import type {Permission} from '@/constants/permissions'
 
@@ -11,6 +10,9 @@ declare module 'axios' {
 		payloadTransformed?: boolean
 	}
 }
+
+// A collection route can be scoped by IDs, without a complete result model.
+type RouteParams = IAbstract | Record<string, unknown>
 
 interface Paths {
 	create : string
@@ -170,13 +172,13 @@ export default abstract class AbstractService<Model extends IAbstract = IAbstrac
 	 * )
 	 * // { "{taskId}": 7, "{userId}": 2 }
 	 */
-	getRouteReplacements(route : string, parameters : Record<string, unknown> = {}) {
+	getRouteReplacements(route : string, parameters : RouteParams = {}) {
 		const replace$$1: Record<string, unknown> = {}
 		let pattern = this.getRouteParameterPattern()
 		pattern = new RegExp(pattern instanceof RegExp ? pattern.source : pattern, 'g')
 
 		for (let parameter; (parameter = pattern.exec(route)) !== null;) {
-			replace$$1[parameter[0]] = parameters[parameter[1]]
+			replace$$1[parameter[0]] = Reflect.get(parameters, parameter[1])
 		}
 
 		return replace$$1
@@ -195,7 +197,7 @@ export default abstract class AbstractService<Model extends IAbstract = IAbstrac
 	 * getReplacedRoute('/projects/{projectId}/tasks', { projectId: 3 })
 	 * === '/projects/{projectId}/tasks'
 	 */
-	getReplacedRoute(path : string, pathparams : Record<string, unknown>) : string {
+	getReplacedRoute(path : string, pathparams : RouteParams) : string {
 		const replacements = this.getRouteReplacements(path, pathparams)
 		return Object.entries(replacements).reduce(
 			(result, [parameter, value]) => result.replace(parameter, value as string),
@@ -270,7 +272,7 @@ export default abstract class AbstractService<Model extends IAbstract = IAbstrac
 	/**
 	 * Default preprocessor for get requests
 	 */
-	beforeGet(model : Model) {
+	beforeGet<T extends RouteParams>(model : T) {
 		return model
 	}
 
@@ -316,7 +318,7 @@ export default abstract class AbstractService<Model extends IAbstract = IAbstrac
 	 * This is a more abstract implementation which only does a get request.
 	 * Services which need more flexibility can use this.
 	 */
-	async getM(url : string, model : Model = new AbstractModel({}), params: Record<string, unknown> = {}) {
+	async getM(url : string, model : RouteParams = {}, params: Record<string, unknown> = {}) {
 		const cancel = this.setLoading()
 
 		model = this.beforeGet(model)
@@ -332,7 +334,7 @@ export default abstract class AbstractService<Model extends IAbstract = IAbstrac
 		}
 	}
 
-	async getBlobUrl(url : string, method : Method = 'GET', data = {}): Promise<string> {
+	async getBlobUrl(url : string, method : HttpMethod | Uppercase<HttpMethod> = 'GET', data = {}): Promise<string> {
 		const response = await this.http({
 			url,
 			method,
@@ -370,12 +372,12 @@ export default abstract class AbstractService<Model extends IAbstract = IAbstrac
 	 * @param params Optional query parameters
 	 * @param page The page to get
 	 */
-	async getAll(model : Model = new AbstractModel({}), params = {}, page = 1): Promise<Model[]> {
+	async getAll(model : RouteParams = {}, params = {}, page = 1): Promise<Model[]> {
 		if (this.paths.getAll === '') {
 			throw new Error('This model is not able to get data.')
 		}
 
-		params.page = page
+		Object.assign(params, {page})
 
 		const cancel = this.setLoading()
 		model = this.beforeGet(model)

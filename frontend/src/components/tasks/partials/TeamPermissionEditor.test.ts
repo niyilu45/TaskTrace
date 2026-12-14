@@ -2,32 +2,37 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount, type VueWrapper} from '@vue/test-utils'
 import {reactive} from 'vue'
 
+import type {TaskTraceTeamBindingStatus, TaskTraceTeamPermissionTarget} from '@/client/generated'
 import TeamPermissionEditor from './TeamPermissionEditor.vue'
 
-const mocks = vi.hoisted(() => ({store: {} as any, success: vi.fn(), error: vi.fn()}))
+const mocks = vi.hoisted(() => ({store: {} as ReturnType<typeof makeStore>, success: vi.fn(), error: vi.fn()}))
 vi.mock('@/stores/tasktraceTeam', () => ({useTasktraceTeamStore: () => mocks.store}))
 vi.mock('@/message', () => ({success: mocks.success, error: mocks.error}))
 let wrapper: VueWrapper | undefined
-const target = () => ({kind: 'task', node_id: 'node', task_id: 1, can_manage: true, permissions: [
+const target = (): TaskTraceTeamPermissionTarget => ({kind: 'task', node_id: 'node', task_id: 1, can_manage: true, permissions: [
 	{username: 'owner', read: true, write: true, owner: true},
 	{username: 'member', read: true, write: false},
 ]})
 
-beforeEach(() => {
-	vi.clearAllMocks()
-	mocks.store = reactive({
-		status: {bindings: []},
+function makeStore() {
+	return reactive({
+		status: {bindings: [], username: 'owner'},
 		binding: {share_id: 'share', permission_targets: [target()]},
 		memberKey: (name: string) => name,
 		avatarFor: () => '',
 		maximumAccessFor: (name: string) => name === 'owner' ? 'write' : 'read',
 		setMemberAccessWithConsent: vi.fn().mockResolvedValue({}),
 		configurePermissions: vi.fn().mockResolvedValue({}),
-		bindingForTask: () => mocks.store.binding,
+		bindingForTask: (): TaskTraceTeamBindingStatus => mocks.store.binding,
 	})
+}
+
+beforeEach(() => {
+	vi.clearAllMocks()
+	mocks.store = makeStore()
 })
 
-afterEach(() => wrapper?.unmount())
+afterEach(() => {wrapper?.unmount(); vi.unstubAllGlobals()})
 
 function open() {
 	wrapper = mount(TeamPermissionEditor, {props: {taskId: 1, binding: mocks.store.binding}, global: {stubs: {
@@ -43,6 +48,56 @@ async function save() {
 	await wrapper!.findAll('button').find(button => button.text() === '保存权限')!.trigger('click')
 	await flushPromises()
 }
+
+describe('permissions while Windows authorization is pending', () => {
+	function pauseAuthorization() {
+		let resume!: () => void
+		mocks.store.setMemberAccessWithConsent.mockReturnValueOnce(new Promise<boolean>(resolve => {resume = () => resolve(true)}))
+		return resume
+	}
+
+	it('keeps the same target and permission values during a delayed authorization', async () => {
+		const resume = pauseAuthorization()
+		mocks.store.binding.permission_targets.push({...target(), kind: 'outstanding', outstanding_id: 'other'})
+		vi.stubGlobal('confirm', vi.fn(() => true))
+		open()
+		await save()
+		const other = wrapper!.findAll('.permission-targets button')[1]
+		await other.trigger('click')
+		resume()
+		await flushPromises()
+		expect(mocks.store.configurePermissions).toHaveBeenCalledExactlyOnceWith('share', 1, '', [
+			{username: 'owner', read: true, write: true},
+			{username: 'member', read: true, write: true},
+		])
+		expect(window.confirm).not.toHaveBeenCalled()
+	})
+
+	it.each(['account', 'share', 'task', 'revoked', 'closed'])('cancels the pending write after a change to %s', async change => {
+		const resume = pauseAuthorization()
+		open()
+		await save()
+		expect(mocks.store.setMemberAccessWithConsent).toHaveBeenCalledOnce()
+		if (change === 'closed') {
+			wrapper!.unmount()
+			wrapper = undefined
+		} else if (change === 'account') {
+			mocks.store.status.username = 'someone else'
+		} else if (change === 'task') {
+			await wrapper!.setProps({taskId: 2, binding: {...mocks.store.binding, permission_targets: [{...target(), task_id: 2}]}})
+		} else if (change === 'revoked') {
+			await wrapper!.setProps({binding: {...mocks.store.binding, permission_targets: [{...target(), can_manage: false}]}})
+		} else {
+			await wrapper!.setProps({binding: {...mocks.store.binding, share_id: 'other-share', permission_targets: [target()]}})
+		}
+		await flushPromises()
+		resume()
+		await flushPromises()
+		expect(mocks.store.configurePermissions).not.toHaveBeenCalled()
+		expect(mocks.success).not.toHaveBeenCalled()
+		if (wrapper) expect((wrapper.get('input[aria-label="member 的写权限"]').element as HTMLInputElement).checked).toBe(false)
+	})
+})
 
 describe('collaboration permission consent', () => {
 	it('does not save task permissions when the user declines a required Windows permission', async () => {

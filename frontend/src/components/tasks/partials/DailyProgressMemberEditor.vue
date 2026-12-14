@@ -99,6 +99,7 @@ const cacheDay = computed(() => {
 type CachedDraft = {progress?: string, references?: ProgressReference[], source?: string}
 const conflict = ref<ProgressBase | null>(null)
 let originalComment = ''
+let hasCachedDraft = false
 
 function currentDraft() {
 	return {progress: progress.value, references: normalizeProgressReferences(references.value), images: [], source: originalComment}
@@ -131,6 +132,7 @@ async function load() {
 	// contains a draft. Reload pristine editors, but keep an active edit intact.
 	if (identity === loadedIdentity && (saving.value || importingMedia.value || (!restoring.value && !unchanged.value))) return
 	loadedIdentity = identity
+	hasCachedDraft = false
 	const request = ++version
 	restoring.value = true
 	message.value = ''
@@ -142,6 +144,7 @@ async function load() {
 			progress.value = stripTeamCommentMarkers(draft.progress)
 			references.value = normalizeProgressReferences(draft.references)
 			if (!unchanged.value) {
+				hasCachedDraft = true
 				if (typeof draft.source === 'string') originalComment = draft.source
 				message.value = '已恢复 .cache 中的草稿，内容尚未保存。'
 			}
@@ -155,8 +158,12 @@ async function load() {
 watch(() => [props.taskId, props.date, props.author, props.history] as const, load, {immediate: true, deep: true})
 watch(snapshot, () => {
 	if (!restoring.value) {
-		if (unchanged.value) forgetRememberedTaskTraceDraft('progress', props.taskId, cacheDay.value)
-		else rememberTaskTraceDraft('progress', props.taskId, cacheDay.value, currentDraft())
+		if (!unchanged.value) rememberTaskTraceDraft('progress', props.taskId, cacheDay.value, currentDraft())
+		else if (hasCachedDraft) {
+			hasCachedDraft = false
+			message.value = ''
+			void deleteTaskTraceDraft('progress', props.taskId, cacheDay.value).catch(() => {})
+		} else forgetRememberedTaskTraceDraft('progress', props.taskId, cacheDay.value)
 	}
 	if (!restoring.value && !unchanged.value) message.value = '内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。'
 })
@@ -171,6 +178,7 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 async function cacheDraft() {
 	if (restoring.value || unchanged.value) return
 	const request = version, before = snapshot.value
+	hasCachedDraft = true
 	await writeTaskTraceDraft('progress', props.taskId, cacheDay.value, currentDraft())
 	if (request === version && !saving.value && before === snapshot.value && !unchanged.value) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
 }
@@ -227,6 +235,7 @@ async function save() {
 		mergedTeamIds.value = absorbedTeamIds
 		savedSnapshot.value = JSON.stringify([editorContentSignature(body), submittedReferences])
 		if (unchanged.value) {
+			hasCachedDraft = false
 			forgetRememberedTaskTraceDraft('progress', taskId, cache)
 			void deleteTaskTraceDraft('progress', taskId, cache).catch(() => {})
 		} else rememberTaskTraceDraft('progress', taskId, cache, currentDraft())

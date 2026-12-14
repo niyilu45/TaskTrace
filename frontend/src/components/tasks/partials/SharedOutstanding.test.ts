@@ -4,7 +4,9 @@ import {taskAttachmentsUpload, taskCommentsCreate, taskCommentsDelete, taskComme
 import SharedOutstanding from './SharedOutstanding.vue'
 import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
 import {readTaskHistory} from '@/helpers/sharedOutstanding'
-import {readTaskTraceDraft, deleteTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
+import {readTaskTraceDraft, deleteTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
+import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
+import {autoSaveSettings} from '@/helpers/autoSave'
 
 vi.mock('@/client/generated', () => ({
 	taskAttachmentsUpload: vi.fn(),
@@ -70,6 +72,7 @@ async function paste(...names: string[]) {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	autoSaveSettings.enabled = false
 	// The save-helper suite checks actual Web Crypto digests. Make this UI
 	// suite's fake timers independent of the native crypto worker queue.
 	vi.spyOn(crypto.subtle, 'digest').mockResolvedValue(new ArrayBuffer(32))
@@ -107,6 +110,117 @@ afterEach(() => {
 	vi.useRealTimers()
 	vi.unstubAllGlobals()
 	vi.restoreAllMocks()
+})
+
+describe('outstanding draft recovery', () => {
+
+	it('clears a draft reverted while its cache write is pending', async () => {
+		autoSaveSettings.enabled = true
+		await open()
+		await startNew()
+		vi.useFakeTimers()
+		let finish!: () => void
+		vi.mocked(writeTaskTraceDraft).mockReturnValueOnce(new Promise<void>(resolve => {finish = resolve}))
+		await wrapper.get('textarea').setValue('Draft')
+		await vi.advanceTimersByTimeAsync(800)
+		expect(writeTaskTraceDraft).toHaveBeenCalledOnce()
+		await wrapper.get('textarea').setValue('')
+		wrapper.unmount()
+		finish()
+		await flushPromises()
+		expect(deleteTaskTraceDraft).toHaveBeenCalledWith('outstanding', 42, 'new')
+	})
+
+	it.each([false, true])('can still edit the title when an image preview fails, cached %s', async cached => {
+		history = [{id: 1, comment: shared('<li data-id="first"><p>Original</p><img src="/api/v1/tasks/42/attachments/8"></li>')}]
+		await open()
+		if (cached) {
+			vi.mocked(readTaskTraceDraft).mockResolvedValueOnce({text: 'Cached', images: [{attachmentId: 8}], itemId: 'first'})
+			vi.mocked(fetchAttachmentBlobUrl).mockResolvedValueOnce('blob:attachment-8')
+		}
+		vi.mocked(fetchAttachmentBlobUrl).mockRejectedValueOnce(new Error('offline'))
+		await click('编辑')
+		expect(wrapper.get('textarea').element.value).toBe(cached ? 'Cached' : 'Original')
+		expect(wrapper.text()).toContain('暂时无法预览')
+		await wrapper.get('textarea').setValue('Edited')
+		await click('保存修改')
+		expect(history[0].comment).toContain('attachments/8')
+		expect(history[0].comment).toContain('Edited')
+		expect(upload).not.toHaveBeenCalled()
+	})
+
+	it('retains embedded and cross-task image references when appending another picture', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first"><p>Original</p><img src="data:image/png;base64,AA=="><img src="/api/v1/tasks/11/attachments/8"></li>')}]
+		await open()
+		await click('编辑')
+		await paste('extra.png')
+		await click('保存修改')
+		expect(history[0].comment).toContain('data:image/png;base64,AA==')
+		expect(history[0].comment).toContain('/tasks/11/attachments/8')
+		expect(history[0].comment).toContain('/tasks/42/attachments/1')
+		expect(upload).toHaveBeenCalledOnce()
+	})
+
+	it('keeps the last selected item when a previous draft loads late', async () => {
+		history = [{id: 3, comment: shared('<li data-id="slow">Slow</li><li data-id="fast">Fast</li>')}]
+		await open()
+		let complete!: () => void
+		const gate = new Promise<null>(resolve => {complete = () => resolve(null)})
+		vi.mocked(readTaskTraceDraft).mockReturnValueOnce(gate)
+		const edit = wrapper.findAll('button').filter(button => button.text() === '编辑')
+		await edit[0].trigger('click')
+		await flushPromises()
+		await edit[1].trigger('click')
+		await flushPromises()
+		await wrapper.get('textarea').setValue('Last selected')
+		complete()
+		await flushPromises()
+		expect(wrapper.get('textarea').element.value).toBe('Last selected')
+		await click('保存修改')
+		expect(history[0].comment).toContain('Slow')
+		expect(history[0].comment).toContain('Last selected')
+	})
+
+	it('caches all open drafts even when the component is immediately closed', async () => {
+		autoSaveSettings.enabled = true
+		history = [{id: 1, comment: shared('<li data-id="first">Existing</li>')}]
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Draft one')
+		await click('编辑')
+		await wrapper.get('textarea').setValue('Draft two')
+		wrapper.unmount()
+		await flushPromises()
+		expect(vi.mocked(writeTaskTraceDraft).mock.calls.map(call => call[2]).sort()).toEqual(['first', 'new'])
+	})
+
+	it.each([true, false])('keeps the original edit baseline across cache restore when overlapping edits are %s', async overlap => {
+		autoSaveSettings.enabled = true
+		history = [{id: 1, comment: shared('<li data-id="first">Existing</li>')}]
+		await open()
+		await click('编辑')
+		if (overlap) await wrapper.get('textarea').setValue('My title')
+		else {
+			await click('添加遗留事项备注')
+			await wrapper.get('.mock-note-editor').setValue('<p>My note</p>')
+		}
+		wrapper.unmount()
+		await flushPromises()
+		const cached = vi.mocked(writeTaskTraceDraft).mock.calls[0][3]
+		vi.mocked(readTaskTraceDraft).mockResolvedValueOnce(cached)
+		history[0].comment = shared('<li data-id="first">Title from another member</li>')
+		await open()
+		await click('编辑')
+		await click('保存修改')
+		expect(history[0].comment).toContain('Title from another member')
+		if (overlap) {
+			expect(update).not.toHaveBeenCalled()
+			expect(wrapper.get('textarea').element.value).toBe('My title')
+			expect(wrapper.get('[role="alert"]').text()).toContain('同一内容')
+		} else {
+			expect(history[0].comment).toContain('My note')
+		}
+	})
 })
 
 describe('outstanding item images', () => {

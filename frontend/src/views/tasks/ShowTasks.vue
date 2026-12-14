@@ -76,7 +76,20 @@
 				{{ $t('task.show.overdue') }}
 			</FancyCheckbox>
 		</p>
-		<template v-if="!loading && (!tasks || tasks.length === 0) && showNothingToDo && !hasEmptyProjectGroups">
+		<p
+			v-if="readFailed"
+			role="alert"
+		>
+			任务读取失败，请检查连接。
+			<button
+				class="button is-small"
+				type="button"
+				@click="updateTasks"
+			>
+				重新读取
+			</button>
+		</p>
+		<template v-else-if="!loading && (!tasks || tasks.length === 0) && showNothingToDo && !hasEmptyProjectGroups">
 			<h3 class="has-text-centered mbs-6">
 				{{ $t('task.show.noTasks') }}
 			</h3>
@@ -136,6 +149,8 @@ import type {TaskFilterParams} from '@/services/taskCollection'
 import TaskCollectionService from '@/services/taskCollection'
 import TaskService from '@/services/task'
 import {queueProgressRead} from '@/helpers/projectProgress'
+import {useTasktraceTaskChanges} from '@/composables/useTasktraceTaskChanges'
+import {undoBlockReason} from '@/helpers/tasktraceUndo'
 
 const props = withDefaults(defineProps<{
 	dateFrom?: Date | string,
@@ -170,6 +185,7 @@ const {t} = useI18n({useScope: 'global'})
 const tasks = ref<ITask[]>([])
 const ancestors = ref<ITask[]>([])
 const hierarchyLoading = ref(false)
+const readFailed = ref(false)
 let loadVersion = 0
 onBeforeUnmount(() => { ++loadVersion })
 const showNothingToDo = ref<boolean>(false)
@@ -302,6 +318,7 @@ async function loadPendingTasks(from: Date|string, to: Date|string, filterId: nu
 
 	const request = ++loadVersion
 	hierarchyLoading.value = true
+	readFailed.value = false
 	try {
 		const service = projectId === null ? new TaskService() : new TaskCollectionService()
 		const matches: ITask[] = []
@@ -328,12 +345,18 @@ async function loadPendingTasks(from: Date|string, to: Date|string, filterId: nu
 		const matchedIds = new Set(matches.map(task => task.id))
 		ancestors.value = [...known.values()].filter(task => !matchedIds.has(task.id))
 		emit('tasksLoaded', true)
+	} catch {
+		if (request === loadVersion) readFailed.value = true
 	} finally { if (request === loadVersion) hierarchyLoading.value = false }
 }
 
 function updateTasks() {
-	void loadPendingTasks(props.dateFrom, props.dateTo, filterIdUsedOnOverview.value)
+	return loadPendingTasks(props.dateFrom, props.dateTo, filterIdUsedOnOverview.value)
 }
+
+// Both new matches and tasks leaving the current filter need a fresh query.
+useTasktraceTaskChanges(updateTasks, () => true, () => hierarchyLoading.value || !!undoBlockReason.value)
+
 // Keep sidebar setting changes from reloading tasks.
 watch(
 	[() => props.dateFrom, () => props.dateTo, filterIdUsedOnOverview, () => props.showOverdue, () => props.showNulls, selectedStatuses, () => props.labelIds],

@@ -237,7 +237,7 @@ function handleTaskDragStart({task}: TaskDragPayload) {
 }
 
 async function saveTreeMove(parentId: number, beforeTaskId: number) {
-	if (!draggedTaskId.value || dragMoveSaving.value) return
+	if (!draggedTaskId.value || dragMoveSaving.value || !allTasks.value.some(task => task.id === draggedTaskId.value)) return
 	dragMoveSaving.value = true
 	try {
 		await tasksTasktraceMove({

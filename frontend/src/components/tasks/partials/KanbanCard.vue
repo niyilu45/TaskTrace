@@ -229,23 +229,20 @@ function openTaskDetail() {
 
 const coverImageBlobUrl = ref<string | null>(null)
 
-async function maybeDownloadCoverImage() {
-	if (!props.task.coverImageAttachmentId) {
-		coverImageBlobUrl.value = null
-		return
-	}
-
-	const attachment = props.task.attachments.find(a => a.id === props.task.coverImageAttachmentId)
-	if (!attachment || !SUPPORTED_IMAGE_SUFFIX.some((suffix) => attachment.file.name.toLowerCase().endsWith(suffix))) {
-		return
-	}
-
-	coverImageBlobUrl.value = await fetchAttachmentBlobUrl(attachment, PREVIEW_SIZE.LG)
-}
-
 watch(
-	() => props.task.coverImageAttachmentId,
-	maybeDownloadCoverImage,
+	() => props.task.attachments?.find(a => a.id === props.task.coverImageAttachmentId),
+	async (attachment, _, onCleanup) => {
+		let current = true
+		onCleanup(() => { current = false })
+		coverImageBlobUrl.value = null
+		if (!attachment?.file?.name || !SUPPORTED_IMAGE_SUFFIX.some(suffix => attachment.file.name.toLowerCase().endsWith(suffix))) return
+		try {
+			const url = await fetchAttachmentBlobUrl(attachment, PREVIEW_SIZE.LG)
+			if (current) coverImageBlobUrl.value = url
+		} catch {
+			// Keep the card usable when access changes during a preview request.
+		}
+	},
 	{immediate: true},
 )
 </script>

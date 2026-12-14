@@ -26,7 +26,7 @@
 			</header>
 			<div class="permission-card__sync">
 				<TeamSyncDetails
-					:related-bindings="teamStore.status.bindings"
+					:related-bindings="teamStore.status.bindings ?? []"
 					:binding="binding"
 				/>
 			</div>
@@ -44,6 +44,7 @@
 						:key="targetKey(target)"
 						type="button"
 						:class="{'is-active': targetKey(target) === activeKey}"
+						:disabled="saving"
 						@click="selectTarget(target)"
 					>
 						<span>{{ target.kind === 'task' ? '任务' : '遗留事项' }}</span>
@@ -240,6 +241,7 @@ function loadTarget(target?: TaskTraceTeamPermissionTarget) {
 }
 
 function selectTarget(target: TaskTraceTeamPermissionTarget) {
+	if (saving.value) return
 	if (changed.value && !window.confirm('当前权限尚未保存，确定切换吗？')) return
 	loadTarget(target)
 }
@@ -266,39 +268,43 @@ function initials(username: string) {
 	return username.trim().slice(0, 2).toUpperCase() || '?'
 }
 
-async function ensureMaximumAccess() {
-	for (const permission of draftPermissions.value) {
+async function ensureMaximumAccess(permissions: Pick<EditablePermission, 'username' | 'read' | 'write'>[], current: () => boolean) {
+	for (const permission of permissions) {
+		if (!current()) return false
 		const required = permission.write ? 'write' : permission.read ? 'read' : undefined
 		if (!required) continue
-		const current = teamStore.maximumAccessFor(permission.username)
-		if (current === 'write' || current === required) continue
+		const access = teamStore.maximumAccessFor(permission.username)
+		if (access === 'write' || access === required) continue
 		if (!await teamStore.setMemberAccessWithConsent(permission.username, required)) return false
 	}
-	return true
+	return current()
 }
+
+const contextKey = computed(() => JSON.stringify([props.binding.share_id, props.taskId, teamStore.memberKey(teamStore.status.username || '')]))
+let contextVersion = 0
 
 async function save() {
 	const target = activeTarget.value
-	if (!target || !props.binding.share_id || !target.task_id || saving.value) return
+	const shareId = props.binding.share_id
+	if (!target?.can_manage || !shareId || !target.task_id || saving.value) return
+
+	// Windows share authorization may outlive this editor or the selected task.
+	// Snapshot the target and its choices together before asking for permission.
+	const {task_id: taskId, outstanding_id: outstandingId = '', kind} = target
+	const key = targetKey(target)
+	const version = contextVersion, context = contextKey.value
+	const current = () => contextVersion === version && contextKey.value === context && activeKey.value === key && canManageTarget.value
+	const permissions = draftPermissions.value.map(({username, read, write}) => ({username, read, write}))
 	saving.value = true
 	try {
-		if (!await ensureMaximumAccess()) return
-		if (!await teamStore.configurePermissions(
-			props.binding.share_id,
-			target.task_id,
-			target.outstanding_id || '',
-			draftPermissions.value.map(permission => ({
-				username: permission.username,
-				read: permission.read,
-				write: permission.write,
-			})),
-		)) return
-		const refreshedBinding = teamStore.bindingForTask(props.taskId)
-		const refreshedTarget = refreshedBinding?.permission_targets?.find(item => targetKey(item) === activeKey.value)
+		if (!await ensureMaximumAccess(permissions, current) || !current()) return
+		if (!await teamStore.configurePermissions(shareId, taskId, outstandingId, permissions) || !current()) return
+		const refreshedBinding = teamStore.bindingForTask(taskId)
+		const refreshedTarget = refreshedBinding?.permission_targets?.find(item => targetKey(item) === key)
 		loadTarget(refreshedTarget)
-		success({message: target.kind === 'task' ? '协作权限已保存，并已同步到子任务和遗留事项。' : '协作权限已保存。'})
+		success({message: kind === 'task' ? '协作权限已保存，并已同步到子任务和遗留事项。' : '协作权限已保存。'})
 	} catch (cause) {
-		error(cause)
+		if (current()) error(cause)
 	} finally {
 		saving.value = false
 	}
@@ -310,15 +316,20 @@ function closeOnEscape(event: KeyboardEvent) {
 	emit('close')
 }
 
-watch(targets, value => {
-	const current = value.find(target => targetKey(target) === activeKey.value)
-	// Status polling must not replace choices that the user is editing or saving.
-	if (saving.value || (current && changed.value)) return
+watch([contextKey, targets], ([context, value], [previous]) => {
+	const current = context === previous ? value.find(target => targetKey(target) === activeKey.value) : undefined
+	// Refreshes of the same target must preserve unsaved edits, but don't carry
+	// those choices into another task, account, or share with the same node ID.
+	if (!current?.can_manage) ++contextVersion
+	else if (saving.value || changed.value) return
 	loadTarget(current ?? value[0])
-}, {immediate: true})
+}, {immediate: true, deep: true})
 
 onMounted(() => window.addEventListener('keydown', closeOnEscape))
-onBeforeUnmount(() => window.removeEventListener('keydown', closeOnEscape))
+onBeforeUnmount(() => {
+	++contextVersion
+	window.removeEventListener('keydown', closeOnEscape)
+})
 </script>
 
 <style scoped lang="scss">

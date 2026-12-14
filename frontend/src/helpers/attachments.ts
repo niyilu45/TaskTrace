@@ -24,26 +24,34 @@ export function fetchAttachmentBlobUrl(attachment: Pick<IAttachment, 'id' | 'tas
 		return pending
 	}
 
-	const request = blobService.getBlobUrl(attachment, size)
+	const request: Promise<string> = blobService.getBlobUrl(attachment, size)
 		.then(url => {
+			if (pendingBlobRequests.get(key) !== request) {
+				window.URL.revokeObjectURL(url)
+				throw new DOMException('Attachment preview invalidated', 'AbortError')
+			}
 			blobUrlCache.set(key, url)
-			pendingBlobRequests.delete(key)
 			return url
 		})
-		.catch(e => {
-			// drop the rejected promise, else every retry rethrows it
-			pendingBlobRequests.delete(key)
-			throw e
+		.finally(() => {
+			// An earlier response cannot release a new request for the same image.
+			if (pendingBlobRequests.get(key) === request) pendingBlobRequests.delete(key)
 		})
 
 	pendingBlobRequests.set(key, request)
 	return request
 }
 
-export function clearAttachmentBlobCache() {
-	blobUrlCache.forEach(url => window.URL.revokeObjectURL(url))
-	blobUrlCache.clear()
-	pendingBlobRequests.clear()
+export function clearAttachmentBlobCache(taskIds?: ReadonlySet<number>) {
+	const included = (key: string) => !taskIds || taskIds.has(Number(key.slice(0, key.indexOf('-'))))
+	for (const [key, url] of blobUrlCache) {
+		if (!included(key)) continue
+		window.URL.revokeObjectURL(url)
+		blobUrlCache.delete(key)
+	}
+	for (const key of pendingBlobRequests.keys()) {
+		if (included(key)) pendingBlobRequests.delete(key)
+	}
 }
 
 export async function uploadFile(taskId: number, file: File, onSuccess?: (url: string) => void): Promise<IAttachment[]> {

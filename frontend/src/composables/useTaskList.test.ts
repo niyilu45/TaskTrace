@@ -8,6 +8,7 @@ import type {ITask} from '@/modelTypes/ITask'
 import TaskModel from '@/models/task'
 
 const getAll = vi.fn<(...args: unknown[]) => Promise<ITask[]>>(async () => [])
+vi.mock('@/stores/projects', () => ({useProjectStore: () => ({projects: {}})}))
 vi.mock('@/services/taskCollection', async (importOriginal) => {
 	const actual = await importOriginal<typeof import('@/services/taskCollection')>()
 	return {
@@ -71,12 +72,12 @@ async function mountTaskList(query: Record<string, string>): Promise<Router> {
 	await router.push({path: '/', query})
 	await router.isReady()
 
-	const TestComponent = defineComponent({
+	const TestComponent = {
 		setup() {
 			useTaskList(() => 1, () => 1)
 			return () => h('div')
 		},
-	})
+	}
 
 	mount(TestComponent, {global: {plugins: [router]}})
 	await flushPromises()
@@ -85,6 +86,12 @@ async function mountTaskList(query: Record<string, string>): Promise<Router> {
 }
 
 describe('useTaskList sort handling for relevance ranking', () => {
+	it('does not drop a primary sort when the id tie-breaker is explicitly last', async () => {
+		await mountTaskList({sort: 'priority:asc,id:desc'})
+		expect(lastRequestParams().sort_by).toEqual(['priority', 'id'])
+		expect(lastRequestParams().order_by).toEqual(['asc', 'desc'])
+	})
+
 	beforeEach(() => {
 		localStorage.clear()
 		setActivePinia(createPinia())
@@ -157,20 +164,16 @@ async function mountRoutedTaskList() {
 			return () => h('div')
 		},
 	})
-	const View = defineComponent({
-		props: {projectId: Number, viewId: Number},
-		setup: props => () => h(List, {projectId: props.projectId!, viewId: props.viewId!}),
-	})
 	const router = createRouter({
 		history: createMemoryHistory(),
 		routes: [{
 			path: '/projects/:projectId/:viewId',
-			component: View,
+			component: List,
 			props: route => ({projectId: Number(route.params.projectId), viewId: Number(route.params.viewId)}),
 		}],
 	})
 	await router.push('/projects/1/11')
-	mount(defineComponent({render: () => h(RouterView)}), {global: {plugins: [router]}})
+	mount(RouterView, {global: {plugins: [router]}})
 	await flushPromises()
 	return {router, taskList: taskList!}
 }

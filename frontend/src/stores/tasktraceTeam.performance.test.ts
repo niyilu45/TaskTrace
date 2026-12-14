@@ -2,6 +2,7 @@ import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {createPinia, setActivePinia} from 'pinia'
 import {effectScope, nextTick, ref, watch} from 'vue'
 import {useTasktraceTaskChanges, type TasktraceTaskChange} from '@/composables/useTasktraceTaskChanges'
+import * as attachments from '@/helpers/attachments'
 import * as websocket from '@/composables/useWebSocket'
 import {tasktraceTeamStatus, tasktraceTeamSync, tasktraceTeamMembersSearch, tasksTeamShare, tasktraceTeamNotificationsRead, tasktraceTeamNotificationsDelete} from '@/client/generated'
 import {useTasktraceTeamStore} from './tasktraceTeam'
@@ -19,6 +20,26 @@ beforeEach(() => {
 	vi.mocked(tasktraceTeamSync).mockImplementation(async () => ({data: snapshot()}) as never)
 })
 describe('collaboration refresh work', () => {
+	it('invalidates previews for a hidden child and a hidden item, without clearing unrelated tasks', async () => {
+		const clear = vi.spyOn(attachments, 'clearAttachmentBlobCache')
+		try {
+			const store = useTasktraceTeamStore()
+			const before = {...snapshot(), bindings: [{share_id: 's', root_task_id: 4, task_ids: [4, 5, 6],
+				permission_targets: [{task_id: 4, outstanding_id: 'private'}]}]}
+			const after = {...snapshot(), bindings: [{share_id: 's', root_task_id: 4, task_ids: [4, 6], permission_targets: []}]}
+			vi.mocked(tasktraceTeamStatus).mockResolvedValueOnce({data: before} as never).mockResolvedValue({data: after} as never)
+			await store.refresh(true)
+			expect(clear).not.toHaveBeenCalled()
+			await store.refresh(true)
+			expect(clear).toHaveBeenCalledWith(new Set([4, 5]))
+			await store.refresh(true)
+			expect(clear).toHaveBeenCalledOnce()
+		} finally {
+			clear.mockRestore()
+		}
+	})
+
+
 	it('catches up after opening offline and merges repeated desktop notifications while an editor is busy', async () => {
 		vi.useFakeTimers()
 		const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

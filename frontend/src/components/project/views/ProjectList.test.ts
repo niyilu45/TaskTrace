@@ -1,19 +1,19 @@
 import {shallowMount, flushPromises} from '@vue/test-utils'
 import {describe, expect, it, vi, beforeEach} from 'vitest'
 import {nextTick, ref} from 'vue'
-import draggable from 'zhyswan-vuedraggable'
+import SingleTaskInProject from '@/components/tasks/partials/SingleTaskInProject.vue'
 
 import type {ITask} from '@/modelTypes/ITask'
 
-const {updatePosition} = vi.hoisted(() => ({updatePosition: vi.fn()}))
+const {moveTask} = vi.hoisted(() => ({moveTask: vi.fn()}))
 
 const allTasks = ref<ITask[]>([])
 
-vi.mock('@/services/taskPosition', () => ({
-	default: class {
-		update = updatePosition
-	},
+vi.mock('@/client/generated', async original => ({
+	...await original<typeof import('@/client/generated')>(),
+	tasksTasktraceMove: moveTask,
 }))
+vi.mock('@/message', () => ({success: vi.fn(), error: vi.fn()}))
 
 vi.mock('@/composables/useTaskList', () => ({
 	useTaskList: () => ({
@@ -70,6 +70,7 @@ async function mountList() {
 		global: {
 			mocks: {$t: (key: string) => key},
 			stubs: {
+				Card: {template: '<div><slot /></div>'},
 				ProjectWrapper: {template: '<div><slot name="default"/></div>'},
 			},
 		},
@@ -81,39 +82,37 @@ async function mountList() {
 	return wrapper
 }
 
-function dragEndEvent(taskId: string, newIndex: number) {
-	const item = document.createElement('li')
-	item.dataset.taskId = taskId
-	const list = document.createElement('ul')
-	return {item, to: list, from: list, newIndex}
-}
-
 describe('ProjectList', () => {
 	beforeEach(() => {
 		allTasks.value = []
-		updatePosition.mockReset()
-		updatePosition.mockResolvedValue(undefined)
+		moveTask.mockReset()
+		moveTask.mockResolvedValue(undefined)
 	})
 
 	it('saves the position of the dropped task', async () => {
 		const wrapper = await mountList()
 
-		// The DOM index sortable reports can point past the last task
-		wrapper.findComponent(draggable).vm.$emit('end', dragEndEvent('2', 42))
+		// The tree API addresses the same position (200, between 100 and 300)
+		// with the next sibling's id, independently of DOM indices.
+		const rows = wrapper.findAllComponents(SingleTaskInProject)
+		rows[1].vm.$emit('taskDragStart', {task: allTasks.value[1]})
+		rows[2].vm.$emit('taskDrop', {task: allTasks.value[2], zone: 'before'})
 		await flushPromises()
 
-		expect(updatePosition).toHaveBeenCalledWith(expect.objectContaining({
-			taskId: 2,
-			position: 200,
-		}))
+		expect(moveTask).toHaveBeenCalledOnce()
+		expect(moveTask).toHaveBeenCalledWith({
+			path: {task: 2},
+			body: {project_view_id: 10, parent_id: 0, before_task_id: 3},
+		})
 	})
 
 	it('does nothing when the dropped task is gone', async () => {
 		const wrapper = await mountList()
-
-		wrapper.findComponent(draggable).vm.$emit('end', dragEndEvent('404', 0))
+		const rows = wrapper.findAllComponents(SingleTaskInProject)
+		rows[1].vm.$emit('taskDragStart', {task: allTasks.value[1]})
+		allTasks.value.splice(1, 1)
+		rows[0].vm.$emit('taskDrop', {task: allTasks.value[0], zone: 'after'})
 		await flushPromises()
-
-		expect(updatePosition).not.toHaveBeenCalled()
+		expect(moveTask).not.toHaveBeenCalled()
 	})
 })

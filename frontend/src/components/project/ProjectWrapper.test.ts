@@ -1,6 +1,11 @@
 import {shallowMount} from '@vue/test-utils'
 import {describe, expect, it, vi} from 'vitest'
 
+vi.mock('vue-router', async importOriginal => ({
+	...await importOriginal<typeof import('vue-router')>(),
+	useRoute: () => ({query: {}}),
+}))
+
 vi.mock('@/stores/projects', () => ({
 	useProjectStore: () => ({
 		projects: {

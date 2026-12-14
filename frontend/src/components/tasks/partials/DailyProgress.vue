@@ -352,7 +352,12 @@ function stash() {
 	if (undoInProgress.value || restoring.value || !date.value) return
 	const key = draftKey()
 	if (snapshot() === lastSaved.value) {
-		drafts.delete(key)
+		// A date switch can reload this key before the next autosave tick.
+		if (drafts.delete(key) && cachedSnapshots.delete(key)) {
+			void deleteTaskTraceDraft('progress', props.taskId, date.value).catch(() => {
+				if (!cachedSnapshots.has(key)) cachedSnapshots.set(key, '')
+			})
+		}
 		return
 	}
 	drafts.set(key, {html: progress.value, source: originalComment, references: normalizeProgressReferences(references.value)})
@@ -380,18 +385,21 @@ async function cacheChangedDrafts() {
 	for (const key of [...cachedSnapshots.keys()]) {
 		if (!key.startsWith(prefix) || drafts.has(key)) continue
 		await deleteTaskTraceDraft('progress', props.taskId, key.slice(prefix.length))
-		cachedSnapshots.delete(key)
+		if (!drafts.has(key)) cachedSnapshots.delete(key)
 		changed = true
 	}
 	for (const [key, draft] of drafts) {
 		if (!key.startsWith(prefix)) continue
 		const signature = JSON.stringify(draft)
 		if (cachedSnapshots.get(key) === signature) continue
-		await writeTaskTraceDraft('progress', props.taskId, key.slice(prefix.length), {progress: draft.html, source: draft.source, references: draft.references, images: []})
-		if (drafts.has(key) && JSON.stringify(drafts.get(key)) === signature) {
-			cachedSnapshots.set(key, signature)
-			changed = true
+		cachedSnapshots.set(key, signature)
+		try {
+			await writeTaskTraceDraft('progress', props.taskId, key.slice(prefix.length), {progress: draft.html, source: draft.source, references: draft.references, images: []})
+		} catch (error) {
+			if (cachedSnapshots.get(key) === signature) cachedSnapshots.set(key, '')
+			throw error
 		}
+		if (cachedSnapshots.get(key) === signature) changed = true
 	}
 	if (changed && !restoring.value && !saving.value && snapshot() !== lastSaved.value) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击“保存进展”后才会正式提交。'
 }
@@ -425,6 +433,7 @@ async function switchDate(value: string, initial = false) {
 		if (!draft) {
 			try {
 				const cached = await readTaskTraceDraft<CachedProgressDraft>('progress', taskId, value)
+				if (request !== version || taskId !== props.taskId) return false
 				const legacy = JSON.parse(localStorage.getItem(`tasktrace-progress-draft-${taskId}`) || 'null')
 				const saved = cached || (legacy?.date === value ? legacy : null)
 				if (saved?.progress !== undefined) {

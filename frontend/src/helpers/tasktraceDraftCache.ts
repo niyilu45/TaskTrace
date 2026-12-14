@@ -2,6 +2,9 @@ import {apiV2Url, AuthenticatedHTTPFactory} from '@/helpers/fetcher'
 import {withTaskSaveDeadline} from './taskSave'
 
 const draftWrites = new Map<string, Promise<void>>()
+// Keep generations only while requests are pending, so a save that clears the
+// cache can invalidate an older GET without tracking every previously opened day.
+const draftReads = new Map<string, {count: number}>()
 function queueDraftWrite(key: string, operation: () => Promise<void>) {
 	const previous = draftWrites.get(key) || Promise.resolve()
 	const current = previous.catch(() => {}).then(operation)
@@ -34,7 +37,9 @@ export function rememberTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number,
 }
 
 export function forgetRememberedTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string) {
-	try { localStorage.removeItem(emergencyKey(kind, taskId, key)) } catch { /* Ignore unavailable browser storage. */ }
+	const id = emergencyKey(kind, taskId, key)
+	draftReads.delete(id)
+	try { localStorage.removeItem(id) } catch { /* Ignore unavailable browser storage. */ }
 }
 
 function path(kind: TaskTraceDraftKind, taskId: number, key: string) {
@@ -42,18 +47,26 @@ function path(kind: TaskTraceDraftKind, taskId: number, key: string) {
 }
 
 export async function readTaskTraceDraft<T>(kind: TaskTraceDraftKind, taskId: number, key: string): Promise<T | null> {
-	let emergency = readEmergencyDraft<T>(kind, taskId, key)
+	const id = emergencyKey(kind, taskId, key)
+	const generation = draftReads.get(id) ?? {count: 0}
+	generation.count++
+	draftReads.set(id, generation)
+	const hadLocalCopy = !!readEmergencyDraft<T>(kind, taskId, key)
 	try {
-		await draftWrites.get(emergencyKey(kind, taskId, key))?.catch(() => {})
-		emergency = readEmergencyDraft<T>(kind, taskId, key)
+		await draftWrites.get(id)?.catch(() => {})
 		const {data} = await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().get(path(kind, taskId, key), {signal}), 10_000)
-		if (!data?.exists || typeof data.content !== 'string') return emergency?.value ?? null
+		const emergency = readEmergencyDraft<T>(kind, taskId, key)
+		if (draftReads.get(id) !== generation || (!emergency && hadLocalCopy) || !data?.exists || typeof data.content !== 'string') return emergency?.value ?? null
 		const remoteUpdated = Date.parse(data.updated || '')
 		if (emergency && (!Number.isFinite(remoteUpdated) || emergency.updated >= remoteUpdated)) return emergency.value
 		return JSON.parse(data.content) as T
 	} catch (error) {
+		const emergency = readEmergencyDraft<T>(kind, taskId, key)
 		if (emergency) return emergency.value
+		if (hadLocalCopy || draftReads.get(id) !== generation) return null
 		throw error
+	} finally {
+		if (--generation.count === 0 && draftReads.get(id) === generation) draftReads.delete(id)
 	}
 }
 

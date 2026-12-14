@@ -300,9 +300,10 @@
 			>
 				<figure
 					v-for="(picture, index) in draft.images"
-					:key="picture.preview"
+					:key="picture.source || picture.preview || picture.attachmentId"
 				>
 					<a
+						v-if="picture.preview"
 						:href="picture.preview"
 						target="_blank"
 						rel="noopener noreferrer"
@@ -311,6 +312,7 @@
 						:src="picture.preview"
 						:alt="`遗留事项图片 ${index + 1}`"
 					></a>
+					<span v-else>图片 {{ index + 1 }} 暂时无法预览，已保留原图引用。</span>
 					<button
 						type="button"
 						class="button is-small"
@@ -404,10 +406,10 @@ import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {getErrorText} from '@/message'
 
 
-type ImageDraft = {file?: File, preview: string, attachmentId?: number}
+type ImageDraft = {file?: File, preview: string, attachmentId?: number, source?: string}
 type DraftBase = {text: string, note: string, imageKeys: string[], priority: number}
 type Draft = {text: string, note: string, images: ImageDraft[], itemId: string, priority: number, original: string, base: DraftBase}
-type CachedDraft = {text: string, note?: string, images: Array<{attachmentId?: number, data?: string, name?: string, type?: string}>, itemId: string, priority?: number}
+type CachedDraft = {text: string, note?: string, base?: DraftBase, images: Array<{attachmentId?: number, source?: string, data?: string, name?: string, type?: string}>, itemId: string, priority?: number}
 const props = defineProps<{taskId: number, disabled?: boolean}>()
 const emit = defineEmits<{saved: [], busy: [value: boolean]}>()
 
@@ -446,6 +448,7 @@ const draft = computed(() => {
 const canSave = computed(() => draft.value.images.length > 0 || !!draft.value.text.trim())
 const noteImageCount = computed(() => countProgressImages(draft.value.note))
 let loadVersion = 0
+let selectionVersion = 0
 let mounted = true
 let cacheTimer: ReturnType<typeof setTimeout> | undefined
 useTasktraceUndoGuard(() => busy.value || [...drafts].some(([key, value]) => draftChanged(key, value)), '请先保存或清空遗留事项的输入和待保存图片。')
@@ -504,7 +507,9 @@ useTasktraceTaskChanges(load, change => change.task_id === props.taskId, () => b
 async function selectItem(id: string) {
 	error.value = ''
 	message.value = ''
+	const request = ++selectionVersion
 	if (!drafts.has(`${props.taskId}:${id}`)) await restoreDraft(id)
+	if (!mounted || request !== selectionVersion) return
 	activeId.value = id
 	showComposer.value = true
 	noteExpanded.value = false
@@ -512,16 +517,20 @@ async function selectItem(id: string) {
 	textInput.value?.focus()
 }
 
+async function storedImage(source: string): Promise<ImageDraft> {
+	// Keep the original reference independent of preview availability and the
+	// current task. Older clients may have embedded or linked another task's image.
+	const match = source.match(/\/tasks\/(\d+)\/attachments\/(\d+)(?:$|[?#])/)
+	if (!match) return {source, preview: /^data:image\/(?:png|gif|jpe?g|webp);base64,/i.test(source) ? source : ''}
+	const attachmentId = Number(match[2])
+	const taskId = Number(match[1]) || props.taskId
+	const preview = await fetchAttachmentBlobUrl({taskId, id: attachmentId}).catch(() => '')
+	return {attachmentId, source, preview}
+}
+
 async function draftFromItem(item: OutstandingItem): Promise<Draft> {
 	const state = outstandingItemState(item)
-	const images: ImageDraft[] = []
-	for (const source of state.imageSources) {
-		const match = source.match(/\/tasks\/(\d+)\/attachments\/(\d+)(?:$|[?#])/)
-		if (!match) continue
-		const attachmentId = Number(match[2])
-		const taskId = Number(match[1]) || props.taskId
-		images.push({attachmentId, preview: await fetchAttachmentBlobUrl({taskId, id: attachmentId})})
-	}
+	const images = await Promise.all(state.imageSources.map(storedImage))
 	const result = {text: state.text, note: item.note || '', images, itemId: item.id, priority: item.priority ?? TASKTRACE_DEFAULT_PRIORITY, original: '', base: {text: state.text, note: item.note || '', imageKeys: state.imageKeys, priority: item.priority ?? TASKTRACE_DEFAULT_PRIORITY}}
 	result.original = draftSignature(result)
 	return result
@@ -530,21 +539,32 @@ async function draftFromItem(item: OutstandingItem): Promise<Draft> {
 function cacheKey(id: string) { return id || 'new' }
 
 async function restoreDraft(id: string) {
+	const taskId = props.taskId, request = selectionVersion
+	const current = () => mounted && request === selectionVersion && taskId === props.taskId
 	const key = `${props.taskId}:${id}`
 	const item = id ? items.value.find(candidate => candidate.id === id) : undefined
 	const base = item ? await draftFromItem(item) : {text: '', note: '', images: [], itemId: crypto.randomUUID(), priority: TASKTRACE_DEFAULT_PRIORITY, original: '', base: emptyDraftBase()}
 	base.original = draftSignature(base)
 	try {
-		const cached = await readTaskTraceDraft<CachedDraft>('outstanding', props.taskId, cacheKey(id))
+		if (!current()) return
+		const cached = await readTaskTraceDraft<CachedDraft>('outstanding', taskId, cacheKey(id))
+		if (!current()) return
 		if (cached) {
 			const pictures: ImageDraft[] = []
 			for (const picture of cached.images || []) {
-				if (picture.attachmentId) pictures.push({attachmentId: picture.attachmentId, preview: await fetchAttachmentBlobUrl({taskId: props.taskId, id: picture.attachmentId})})
+				if (picture.source || picture.attachmentId) pictures.push(await storedImage(picture.source || `/api/v1/tasks/${taskId}/attachments/${picture.attachmentId}`))
 				else if (picture.data) {
 					const file = await dataUrlAsFile(picture.data, picture.name, picture.type)
 					pictures.push({file, preview: URL.createObjectURL(file)})
 				}
 			}
+			if (!current()) {
+				for (const picture of pictures) if (picture.file) URL.revokeObjectURL(picture.preview)
+				return
+			}
+			// The saved list may have changed while this draft was closed. Compare
+			// edits to what the user originally saw, not to the just-fetched fields.
+			if (id && cached.base && Array.isArray(cached.base.imageKeys)) base.base = cached.base
 			base.text = typeof cached.text === 'string' ? cached.text : base.text
 			base.note = typeof cached.note === 'string' ? cached.note : base.note
 			base.images = pictures
@@ -562,12 +582,15 @@ async function restoreDraft(id: string) {
 				message.value = '已恢复 .cache 中的草稿，内容尚未保存；点击保存后才会正式提交。'
 			}
 		}
-	} catch { error.value = '草稿缓存读取失败，已载入正式保存的内容。' }
+	} catch {
+		if (!current()) return
+		error.value = '草稿缓存读取失败，已载入正式保存的内容。'
+	}
 	drafts.set(key, base)
 }
 
 function draftSignature(value: Pick<Draft, 'text' | 'note' | 'images' | 'priority'>) {
-	return JSON.stringify([value.text.replace(/\r\n?/g, '\n'), editorContentSignature(value.note), value.priority, value.images.map(image => image.attachmentId ? `attachment:${image.attachmentId}` : image.preview)])
+	return JSON.stringify([value.text.replace(/\r\n?/g, '\n'), editorContentSignature(value.note), value.priority, value.images.map(image => image.attachmentId ? `attachment:${image.attachmentId}` : image.source || image.preview)])
 }
 
 function emptyDraftBase(): DraftBase {
@@ -613,23 +636,31 @@ async function cacheDraft(key: string, value: Draft) {
 	if (!draftChanged(key, value)) {
 		if (cachedSignatures.has(key)) {
 			await deleteTaskTraceDraft('outstanding', taskId, itemKey)
-			cachedSignatures.delete(key)
+			if (!draftChanged(key, value)) cachedSignatures.delete(key)
 		}
 		return
 	}
 	if (cachedSignatures.get(key) === signature) return
-	const images = await Promise.all(value.images.map(async picture => picture.attachmentId
-		? {attachmentId: picture.attachmentId}
+	const images = await Promise.all(value.images.map(async picture => picture.source || picture.attachmentId
+		? {source: picture.source, attachmentId: picture.attachmentId}
 		: {data: picture.file ? await fileAsDataUrl(picture.file) : picture.preview, name: picture.file?.name, type: picture.file?.type}))
-	if (retiredDrafts.has(value)) return
-	await writeTaskTraceDraft('outstanding', taskId, itemKey, {text: value.text, note: value.note, images, itemId: value.itemId, priority: value.priority})
-	if (!mounted || retiredDrafts.has(value) || draftSignature(value) !== signature) return
+	if (retiredDrafts.has(value) || draftSignature(value) !== signature) return
+	// Queue a later undo/delete behind the PUT even if its reply is pending.
 	cachedSignatures.set(key, signature)
+	try {
+		await writeTaskTraceDraft('outstanding', taskId, itemKey, {text: value.text, note: value.note, images, itemId: value.itemId, priority: value.priority, base: value.base})
+	} catch (error) {
+		if (cachedSignatures.get(key) === signature) cachedSignatures.set(key, '')
+		throw error
+	}
+	if (!mounted || retiredDrafts.has(value) || draftSignature(value) !== signature) return
 	if (key === `${props.taskId}:${activeId.value}`) message.value = '草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。'
 }
 
 async function cacheChangedDrafts() {
-	for (const [key, value] of drafts) await cacheDraft(key, value)
+	// Unmount clears the live map synchronously. Start every draft write now,
+	// including those after a pending image conversion or failed request.
+	await Promise.all(Array.from(drafts, ([key, value]) => cacheDraft(key, value)))
 }
 
 function recoverDraft() {
@@ -877,7 +908,7 @@ async function save() {
 		const result = await changeOutstanding(taskId, existing => {
 			const current = targetId ? existing.find(item => item.id === targetId) : undefined
 			if (targetId && !current) throw new Error('Outstanding item no longer exists')
-			const images = savedDraft.images.map(picture => picture.attachmentId ? `/api/v1/tasks/${taskId}/attachments/${picture.attachmentId}` : picture.preview)
+			const images = savedDraft.images.map(picture => picture.source || (picture.attachmentId ? `/api/v1/tasks/${taskId}/attachments/${picture.attachmentId}` : picture.preview))
 			let text = savedDraft.text
 			let note = savedNote
 			let priority = savedDraft.priority
@@ -969,6 +1000,7 @@ async function remove(id: string) {
 }
 
 watch(() => props.taskId, () => {
+	++selectionVersion
 	for (const id of completionTimers.keys()) clearCompletionTimer(id)
 	activeId.value = ''
 	showComposer.value = false

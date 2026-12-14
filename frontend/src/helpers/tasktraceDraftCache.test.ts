@@ -16,6 +16,27 @@ beforeEach(() => {
 })
 
 describe('TaskTrace emergency drafts', () => {
+	it('does not revive a stale draft read that overlapped an explicit save', async () => {
+		let finish!: (input: unknown) => void
+		http.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve })).mockResolvedValue({data: {exists: false}})
+		rememberTaskTraceDraft('progress', 42, 'today', {progress: 'old'})
+		const reading = readTaskTraceDraft('progress', 42, 'today')
+		await vi.waitFor(() => expect(http.get).toHaveBeenCalledOnce())
+		await deleteTaskTraceDraft('progress', 42, 'today')
+		finish({data: {exists: true, content: JSON.stringify({progress: 'old'})}})
+		await expect(reading).resolves.toBeNull()
+	})
+
+	it('prefers the newer editor input written while a cache read was waiting', async () => {
+		let finish!: (input: unknown) => void
+		http.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+		const reading = readTaskTraceDraft('progress', 42, 'today')
+		await vi.waitFor(() => expect(http.get).toHaveBeenCalledOnce())
+		rememberTaskTraceDraft('progress', 42, 'today', {progress: 'new'})
+		finish({data: {exists: false}})
+		await expect(reading).resolves.toEqual({progress: 'new'})
+	})
+
 	it('restores the latest browser draft when the server was stopped', async () => {
 		rememberTaskTraceDraft('progress', 42, '2026-09-24', {progress: 'last input'})
 		http.get.mockRejectedValue(new Error('server stopped'))

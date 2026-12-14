@@ -23,6 +23,7 @@ import {
 	type TaskTraceTeamResolution,
 	type TaskTraceTeamStatus,
 } from '@/client/generated'
+import {clearAttachmentBlobCache} from '@/helpers/attachments'
 import {overrideTeamLinkRepository} from '@/helpers/tasktraceTeam'
 import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
 import {useWebSocket} from '@/composables/useWebSocket'
@@ -57,8 +58,23 @@ async function withRequestTimeout<T>(
 	}
 }
 
-function publishSyncedTasks(before: TaskTraceTeamStatus, after: TaskTraceTeamStatus, explicit: boolean) {
+function removedVisibility(before: TaskTraceTeamStatus, after: TaskTraceTeamStatus) {
 	const ids = new Set<number>()
+	const remaining = new Map(after.bindings?.map(binding => [binding.share_id, binding]))
+	for (const binding of before.bindings ?? []) {
+		const next = remaining.get(binding.share_id)
+		const tasks = new Set(next?.task_ids)
+		for (const id of binding.task_ids ?? []) if (!tasks.has(id)) ids.add(id)
+		if (!next && binding.root_task_id) ids.add(binding.root_task_id)
+		const items = new Set(next?.permission_targets?.map(target => [target.task_id, target.outstanding_id].join(':')))
+		for (const target of binding.permission_targets ?? []) {
+			if (target.task_id && target.outstanding_id && !items.has([target.task_id, target.outstanding_id].join(':'))) ids.add(target.task_id)
+		}
+	}
+	return ids
+}
+
+function publishSyncedTasks(before: TaskTraceTeamStatus, after: TaskTraceTeamStatus, explicit: boolean, ids: Set<number>) {
 	if (explicit) {
 		// A manual sync may return unchanged metadata after the desktop process
 		// already imported the edits. Include removed children to refresh old views.
@@ -102,8 +118,10 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 			const before = status.value
 			if (!equal(before, next)) status.value = next
 			const missedEvents = loaded.value && !authenticated.value && before !== status.value
-			if (next.enabled && (synced || missedEvents)) {
-				publishSyncedTasks(before, next, synced)
+			const removed = before !== status.value ? removedVisibility(before, next) : new Set<number>()
+			if (removed.size) clearAttachmentBlobCache(new Set(removed))
+			if (next.enabled && (synced || missedEvents || removed.size)) {
+				publishSyncedTasks(before, next, synced, removed)
 			}
 			lastReadAt = Date.now()
 			rememberMemberProfiles((next.profiles ?? []).map(profile => ({

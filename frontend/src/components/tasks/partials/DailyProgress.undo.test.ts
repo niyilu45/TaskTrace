@@ -10,6 +10,7 @@ import {readTeamCommentMarker, serializeTeamCommentMarker} from '@/helpers/taskt
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import {serializeProgressReferences} from '@/helpers/progressReferences'
 import {undoBlockReason, undoInProgress} from '@/helpers/tasktraceUndo'
+import {autoSaveSettings} from '@/helpers/autoSave'
 
 const draftMocks = vi.hoisted(() => ({write: vi.fn(async () => {}), read: vi.fn(async () => null), remove: vi.fn(async () => {}), check: undefined as undefined | (() => Promise<void>)}))
 vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
@@ -54,6 +55,7 @@ afterEach(() => {
 	localStorage.clear()
 	undoInProgress.value = false
 	draftMocks.check = undefined
+	autoSaveSettings.enabled = false
 	vi.restoreAllMocks()
 	vi.clearAllMocks()
 })
@@ -219,6 +221,46 @@ describe('daily progress Undo drafts', () => {
 		const editor = wrapper.get('.member-progress-editor')
 		expect(editor.text()).toContain('alice')
 		expect(editor.get<HTMLTextAreaElement>('textarea').element.value).toContain('alice synced')
+	})
+
+	it('does not restore undone progress after switching to another date and back before autosave', async () => {
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		wrapper = mount(DailyProgress, {props: {taskId: 81}})
+		await flushPromises()
+		const {switchDate} = wrapper.vm as unknown as {switchDate: (date: string) => Promise<boolean>}
+		await switchDate('2026-09-18')
+		const field = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		const original = field.element.value
+		await field.setValue('<p>discarded</p>')
+		await draftMocks.check!()
+		await field.setValue(original)
+		await switchDate('2026-09-19')
+		const cleared = draftMocks.remove.mock.calls.length > 0
+		draftMocks.read.mockResolvedValueOnce(cleared ? null : {progress: '<p>discarded</p>'} as never)
+		await switchDate('2026-09-18')
+		expect(wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea').element.value).toBe(original)
+		expect(draftMocks.remove).toHaveBeenCalledWith('progress', 81, '2026-09-18')
+	})
+
+	it('forgets a reverted day even if the first autosave is still pending at close', async () => {
+		autoSaveSettings.enabled = true
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		wrapper = mount(DailyProgress, {props: {taskId: 81}})
+		await flushPromises()
+		const date = wrapper.get<HTMLInputElement>('input[type=date]').element.value
+		const field = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		const original = field.element.value
+		await field.setValue('<p>draft</p>')
+		let finish!: () => void
+		draftMocks.write.mockReturnValueOnce(new Promise<void>(resolve => {finish = resolve}))
+		const pending = draftMocks.check!()
+		await flushPromises()
+		expect(draftMocks.write).toHaveBeenCalledOnce()
+		await field.setValue(original)
+		wrapper.unmount()
+		finish()
+		await pending
+		expect(draftMocks.remove).toHaveBeenCalledWith('progress', 81, date)
 	})
 
 	it('caches changed progress without submitting it and clears the cache after explicit save', async () => {
@@ -476,6 +518,21 @@ describe('daily progress editor isolation', () => {
 		await wrapper.get('.daily-progress__heading-row button').trigger('click')
 		await vi.waitFor(() => expect(wrapper.emitted('saved')).toHaveLength(1))
 		expect(vi.mocked(taskCommentsUpdate).mock.calls[1][0].headers).toMatchObject({'X-TaskTrace-Comment-SHA256': await checksum(remote)})
+	})
+
+	it('removes the cached member draft when a user undoes all changes', async () => {
+		autoSaveSettings.enabled = true
+		wrapper = mount(DailyProgressMemberEditor, {props: {taskId: 81, date: day, author: 'alice', editor: 'current', history: [member]}})
+		await flushPromises()
+		const text = wrapper.get<HTMLTextAreaElement>('textarea')
+		const original = text.element.value
+		await text.setValue('<p>do not restore this reverted edit</p>')
+		await draftMocks.check!()
+		expect(draftMocks.write).toHaveBeenCalledOnce()
+		await text.setValue(original)
+		await draftMocks.check!()
+		expect(draftMocks.remove).toHaveBeenCalledWith('progress', 81, day + '--alice')
+		expect(undoBlockReason.value).toBe('')
 	})
 
 	it('uses a valid stable draft key for the same member across account formats', async () => {

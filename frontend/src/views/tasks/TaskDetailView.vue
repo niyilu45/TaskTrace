@@ -3,10 +3,23 @@
 		ref="taskViewContainer"
 		class="loader-container task-view-container"
 		:class="{
-			'is-loading': taskService.loading || !visible,
+			'is-loading': taskService.loading || (!visible && !readFailed),
 			'is-modal': isModal,
 		}"
 	>
+		<p
+			v-if="readFailed"
+			role="alert"
+		>
+			任务读取失败，请检查连接。
+			<button
+				class="button is-small"
+				type="button"
+				@click="retryRead++"
+			>
+				重新读取
+			</button>
+		</p>
 		<!-- Removing everything until the task is loaded to prevent empty initialization of other components -->
 		<div
 			v-if="visible"
@@ -761,7 +774,7 @@ import AssigneeList from '@/components/tasks/partials/AssigneeList.vue'
 import BucketSelect from '@/components/tasks/partials/BucketSelect.vue'
 import Reactions from '@/components/input/Reactions.vue'
 
-import {uploadFile} from '@/helpers/attachments'
+import {generateAttachmentUrl, uploadFile} from '@/helpers/attachments'
 import {getProjectTitle} from '@/helpers/getProjectTitle'
 import {scrollIntoView} from '@/helpers/scrollIntoView'
 import {TASK_REPEAT_MODES} from '@/types/IRepeatMode'
@@ -879,6 +892,9 @@ const taskColor = ref<ITask['hexColor']>('')
 
 // Used to avoid flashing of empty elements if the task content is not yet loaded.
 const visible = ref(false)
+const readFailed = ref(false)
+const retryRead = ref(0)
+const taskRevision = ref(0)
 
 const project = computed(() => projectStore.projects[task.value.projectId])
 
@@ -915,13 +931,20 @@ const color = computed(() => {
 
 const isModal = computed(() => Boolean(props.backdropView))
 
-async function attachmentUpload(file: File, onSuccess?: (url: string) => void) {
-	const uploaded = await uploadFile(props.taskId, file, onSuccess)
-	if (uploaded.length > 0) {
-		onAttachmentsUpdated([...task.value.attachments, ...uploaded])
+const attachmentUpload = computed(() => {
+	// Clipboard conversion can finish after the editor that started it was closed.
+	const id = props.taskId, revision = taskRevision.value
+	const current = () => id === props.taskId && id === task.value.id && revision === taskRevision.value
+	return async (file: File, onSuccess?: (url: string) => void) => {
+		if (!current()) throw new Error('任务已切换，已取消图片上传。')
+		const uploaded = await uploadFile(id, file)
+		if (!uploaded.length) throw new Error('图片上传失败，未收到附件。')
+		if (current()) onAttachmentsUpdated([...(task.value.attachments ?? []), ...uploaded])
+		const url = generateAttachmentUrl(id, uploaded[0].id)
+		onSuccess?.(url)
+		return url
 	}
-	return uploaded
-}
+})
 
 function onAttachmentsUpdated(attachments: IAttachment[]) {
 	task.value.attachments = attachments
@@ -1031,17 +1054,18 @@ function markSubtaskCreated(parentId: number) {
 // Keep saved fields current without replacing comments or dirty editors.
 useTasktraceTaskChanges(async changes => {
 	const id = props.taskId
-	const revision = subtaskRevision
+	const revision = subtaskRevision, session = taskRevision.value
 	if (changes?.some(change => change.task_id === id && change.deleted)) return closeDeletedTask()
 	let loaded: ITask
 	try {
 		loaded = await taskService.get(new TaskModel({id}), {expand: ['reactions', 'buckets']})
 	} catch (cause) {
 		const failure = cause as {status?: number, response?: {status?: number}}
-		if (id === props.taskId && (failure.status ?? failure.response?.status) === 404) return closeDeletedTask()
+		if (session !== taskRevision.value || id !== props.taskId) return
+		if ((failure.status ?? failure.response?.status) === 404) return closeDeletedTask()
 		throw cause
 	}
-	if (id !== props.taskId) return
+	if (session !== taskRevision.value || id !== props.taskId) return
 	if (undoBlockReason.value || revision !== subtaskRevision) return false
 	Object.assign(task.value, loaded, {comments: task.value.comments})
 	taskColor.value = task.value.hexColor
@@ -1051,11 +1075,16 @@ useTasktraceTaskChanges(async changes => {
 
 // load task
 watch(
-	() => props.taskId,
-	async (id) => {
-		if (id === undefined) {
-			return
-		}
+	[() => props.taskId, retryRead],
+	async ([id], _, onCleanup) => {
+		const revision = taskRevision.value
+		const current = () => id === props.taskId && revision === taskRevision.value
+		onCleanup(() => { taskRevision.value++ })
+		visible.value = false
+		readFailed.value = false
+		taskNotFound.value = false
+		if (id === undefined) return
+		let detailsLoaded = false
 
 		try {
 			const expand = ['reactions', 'comments', 'is_unread', 'buckets']
@@ -1064,13 +1093,15 @@ watch(
 				expand.push('time_entries_count')
 			}
 			const loaded = await taskService.get(new TaskModel({id}), {expand})
-			if (id !== props.taskId) return
+			if (!current()) return
 			Object.assign(task.value, loaded)
+			detailsLoaded = true
 			taskColor.value = task.value.hexColor
 			setActiveFields()
 
 			if (task.value.isUnread) {
 				await taskStore.markTaskAsRead(task.value.id)
+				if (!current()) return
 				task.value.isUnread = false
 			}
 
@@ -1078,23 +1109,30 @@ watch(
 				await baseStore.handleSetCurrentProjectIfNotSet(lastProject.value)
 			}
 		} catch (e) {
+			if (!current()) return
+			const status = (e as {response?: {status?: number}})?.response?.status
 			// 403 means the task exists but is not visible to us; treat it like
 			// a 404 so we route away instead of rendering an empty task shell.
-			if (e?.response?.status === 404 || e?.response?.status === 403) {
+			if (status === 404 || status === 403) {
 				taskNotFound.value = true
 				if (isLocalBuild && undoAffectedTaskIds.value.includes(Number(id))) { router.replace({name: 'home'}); return }
 				router.replace({name: 'not-found'})
 				return
 			}
 
-			throw e
-		} finally {
-			await nextTick()
-			scrollToHeading()
-			resolveScrollContainer()
-			updateScrollable()
-			visible.value = true
+			if (!detailsLoaded) {
+				readFailed.value = true
+				return
+			}
+			error(e)
 		}
+		if (!current()) return
+		visible.value = true
+		await nextTick()
+		if (!current()) return
+		scrollToHeading()
+		resolveScrollContainer()
+		updateScrollable()
 	}, {immediate: true})
 
 type FieldType =
@@ -1262,7 +1300,7 @@ async function saveTask(
 useTaskDetailShortcuts({
 	task: () => task.value,
 	taskTitle: () => taskTitle.value,
-	onSave: saveTask,
+	onSave: () => { if (visible.value && task.value.id === props.taskId) void saveTask() },
 })
 
 const showDeleteModal = ref(false)

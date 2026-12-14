@@ -586,14 +586,22 @@ function hidePopup(e: MouseEvent) {
 
 function getNotificationRoute(n: INotification): RouteLocationRaw | null {
 	switch (n.name) {
-		case names.TASK_COMMENT:
+		case names.TASK_COMMENT: {
+			const commentId = 'comment' in n.notification ? n.notification.comment?.id : undefined
+			if (!('task' in n.notification)) return null
+			return {
+				name: 'task.detail',
+				params: {id: n.notification.task.id},
+				...(commentId && commentId > 0 ? {hash: `#comment-${commentId}`} : {}),
+			}
+		}
 		case names.TASK_ASSIGNED:
 		case names.TASK_REMINDER:
 		case names.TASK_MENTIONED:
 		case names.TASK_CREATED:
 			return {name: 'task.detail', params: {id: (n.notification as {task: {id: number}}).task.id}}
 		case names.PROJECT_CREATED:
-			return {name: 'task.index', params: {projectId: (n.notification as {project: {id: number}}).project.id}}
+			return {name: 'project.index', params: {projectId: (n.notification as {project: {id: number}}).project.id}}
 		case names.TEAM_MEMBER_ADDED:
 			return {name: 'teams.edit', params: {id: (n.notification as {team: {id: number}}).team.id}}
 		default:
@@ -633,10 +641,12 @@ function to(n: INotification) {
 		}
 		const route = getNotificationRoute(n)
 		if (route === null) return
-		const failure = await router.push(route)
-		if (failure && !isNavigationFailure(failure, NavigationFailureType.duplicated)) return
-		await markNotificationRead(n)
-		showNotifications.value = false
+		try {
+			const failure = await router.push(route)
+			if (failure && !isNavigationFailure(failure, NavigationFailureType.duplicated)) return
+			await markNotificationRead(n)
+			showNotifications.value = false
+		} catch (cause) { showError(cause) }
 	}
 }
 

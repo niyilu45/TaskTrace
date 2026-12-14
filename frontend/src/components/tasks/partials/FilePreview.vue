@@ -67,7 +67,10 @@ const isPdf = computed(() => props.modelValue && canPreviewPdf(props.modelValue)
 const isAudio = computed(() => props.modelValue && canPreviewAudio(props.modelValue))
 const isVideo = computed(() => props.modelValue && canPreviewVideo(props.modelValue))
 
-watchEffect(async () => {
+watchEffect(async onCleanup => {
+	let current = true
+	onCleanup(() => { current = false })
+	blobUrl.value = undefined
 	const attachment = props.modelValue
 	if (!attachment || !canPreviewImage(attachment)) {
 		return
@@ -76,7 +79,7 @@ watchEffect(async () => {
 	try {
 		const url = await fetchAttachmentBlobUrl(attachment, PREVIEW_SIZE.MD)
 		// a newer attachment may have won the race while this one was in flight
-		if (props.modelValue === attachment) {
+		if (current && props.modelValue === attachment) {
 			blobUrl.value = url
 		}
 	} catch {
