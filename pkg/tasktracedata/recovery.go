@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -93,25 +91,17 @@ func Detect(extraPath string, selectedTeam ...string) (TaskTraceDataDetection, e
 			continue
 		}
 		seen[key] = true
-		candidate, inspectErr := inspectCandidate(candidatePath)
+		candidate, inspectErr := inspectRecoveryPair(candidatePath, selectedTeam)
 		if inspectErr == nil {
-			if len(selectedTeam) > 0 && strings.TrimSpace(selectedTeam[0]) != "" {
-				candidate.TeamDataDirectory, err = resolveTeamDataDirectory(candidatePath, selectedTeam[0])
-				if err != nil {
-					return TaskTraceDataDetection{}, fmt.Errorf("检测配套团队数据失败：%w", err) //nolint:gosmopolitan // Explain which of the two recovery paths failed.
-				}
-			}
-			candidate.TeamShares, err = countTeamShares(candidate.TeamDataDirectory)
-			if err != nil {
-				return TaskTraceDataDetection{}, fmt.Errorf("检测团队数据失败：%w", err) //nolint:gosmopolitan // Distinguish a team repository error from a personal database error.
-			}
 			candidates = append(candidates, candidate)
 		} else if inspectionError == nil {
+			// A missing or invalid sibling must not hide other valid pairs.
 			inspectionError = inspectErr
 		}
 	}
-	if strings.TrimSpace(extraPath) != "" && len(candidates) == 0 && inspectionError != nil {
-		return TaskTraceDataDetection{}, fmt.Errorf("找到数据库但无法读取，请确认已完整复制 data 文件夹：%w", inspectionError) //nolint:gosmopolitan // Actionable local recovery message for the Chinese desktop UI.
+	explicit := strings.TrimSpace(extraPath) != "" || (len(selectedTeam) > 0 && strings.TrimSpace(selectedTeam[0]) != "")
+	if explicit && len(candidates) == 0 && inspectionError != nil {
+		return TaskTraceDataDetection{}, inspectionError
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
@@ -123,6 +113,24 @@ func Detect(extraPath string, selectedTeam ...string) (TaskTraceDataDetection, e
 		CurrentTeamDataDirectory: currentTeam,
 		Candidates:               candidates,
 	}, nil
+}
+
+func inspectRecoveryPair(path string, selectedTeam []string) (TaskTraceDataCandidate, error) {
+	candidate, err := inspectRecoverySource(path)
+	if err != nil {
+		return TaskTraceDataCandidate{}, fmt.Errorf("找到数据库但无法读取，请确认已完整复制 data 文件夹：%w", err) //nolint:gosmopolitan // Actionable local recovery message for the Chinese desktop UI.
+	}
+	if len(selectedTeam) > 0 && strings.TrimSpace(selectedTeam[0]) != "" {
+		candidate.TeamDataDirectory, err = resolveTeamDataDirectory(path, selectedTeam[0])
+		if err != nil {
+			return TaskTraceDataCandidate{}, fmt.Errorf("检测配套团队数据失败：%w", err) //nolint:gosmopolitan // Explain which of the two recovery paths failed.
+		}
+	}
+	candidate.TeamShares, err = countTeamShares(candidate.TeamDataDirectory)
+	if err != nil {
+		return TaskTraceDataCandidate{}, fmt.Errorf("检测团队数据失败：%w", err) //nolint:gosmopolitan // Distinguish a team repository error from a personal database error.
+	}
+	return candidate, nil
 }
 
 func Import(request TaskTraceDataImportRequest) (TaskTraceDataImportResult, error) {
@@ -147,43 +155,25 @@ func Import(request TaskTraceDataImportRequest) (TaskTraceDataImportResult, erro
 	if err != nil {
 		return TaskTraceDataImportResult{}, err
 	}
-	if sourceCandidate.Tasks == 0 && sourceCandidate.Projects == 0 && sourceCandidate.Users == 0 {
-		return TaskTraceDataImportResult{}, errors.New("the selected database does not contain TaskTrace data")
-	}
 
 	stamp := time.Now().Format("20060102-150405.000000000")
 	destinationData := filepath.Join(packageRoot(), "data", "imports", stamp)
 	destinationTeam := filepath.Join(packageRoot(), "teamData", "imports", stamp)
-	stagingRoot := filepath.Join(packageRoot(), ".cache", "data-import-staging", stamp)
+	importCache := filepath.Join(packageRoot(), ".cache", "data-import-staging")
+	if err = os.MkdirAll(importCache, 0o700); err != nil {
+		return TaskTraceDataImportResult{}, err
+	}
+	stagingRoot, err := os.MkdirTemp(importCache, stamp+"-")
+	if err != nil {
+		return TaskTraceDataImportResult{}, err
+	}
+	defer os.RemoveAll(stagingRoot)
 	stagedData := filepath.Join(stagingRoot, "data")
 	stagedTeam := filepath.Join(stagingRoot, "teamData")
-	defer os.RemoveAll(stagingRoot)
-	if err = copyDirectory(sourceData, stagedData); err != nil {
-		return TaskTraceDataImportResult{}, fmt.Errorf("copy old data: %w", err)
-	}
-
-	copiedCandidate, err := inspectCandidate(stagedData)
-	if err != nil || copiedCandidate.Tasks != sourceCandidate.Tasks || copiedCandidate.Projects != sourceCandidate.Projects || copiedCandidate.Users != sourceCandidate.Users {
-		if err != nil {
-			return TaskTraceDataImportResult{}, fmt.Errorf("verify copied data: %w", err)
-		}
-		return TaskTraceDataImportResult{}, errors.New("copied database verification did not match the source")
-	}
-
-	sourceTeam := strings.TrimSpace(request.TeamDataDirectory)
-	if sourceTeam == "" {
-		sourceTeam = sourceCandidate.TeamDataDirectory
-	}
-	if sourceTeam != "" {
-		sourceTeam, err = resolveTeamDataDirectory(sourceData, sourceTeam)
-		if err != nil {
-			return TaskTraceDataImportResult{}, fmt.Errorf("resolve old team data directory: %w", err)
-		}
-		if err = copyDirectory(sourceTeam, stagedTeam); err != nil {
-			return TaskTraceDataImportResult{}, fmt.Errorf("copy old team data: %w", err)
-		}
-	} else if err = os.MkdirAll(stagedTeam, 0o700); err != nil {
-		return TaskTraceDataImportResult{}, fmt.Errorf("prepare imported team data directory: %w", err)
+	if err := withStableDatabase(filepath.Join(sourceData, "tasktrace.db"), func() error {
+		return stageImportedData(stagingRoot, sourceCandidate, request.TeamDataDirectory)
+	}); err != nil {
+		return TaskTraceDataImportResult{}, err
 	}
 	if err = rebaseImportedTeamBindings(stagedData, stagedTeam, destinationTeam); err != nil {
 		return TaskTraceDataImportResult{}, fmt.Errorf("restore collaboration paths: %w", err)
@@ -217,6 +207,72 @@ func Import(request TaskTraceDataImportRequest) (TaskTraceDataImportResult, erro
 	}, nil
 }
 
+func stageImportedData(stagingRoot string, sourceCandidate TaskTraceDataCandidate, selectedTeam string) error {
+	sourceData := sourceCandidate.DataDirectory
+	stagedData, stagedTeam := filepath.Join(stagingRoot, "data"), filepath.Join(stagingRoot, "teamData")
+	manifest, err := sourceBackupManifest(sourceData)
+	if err != nil {
+		return err
+	}
+	if manifest == nil {
+		err = copyPersonalData(sourceData, stagedData, false)
+	} else {
+		err = copyDirectoryFiltered(sourceData, stagedData, nil)
+	}
+	if err != nil {
+		return fmt.Errorf("copy old data: %w", err)
+	}
+
+	copiedCandidate, err := inspectCandidate(stagedData)
+	if err != nil || copiedCandidate.Tasks != sourceCandidate.Tasks || copiedCandidate.Projects != sourceCandidate.Projects || copiedCandidate.Users != sourceCandidate.Users {
+		if err != nil {
+			return fmt.Errorf("verify copied data: %w", err)
+		}
+		return errors.New("copied database verification did not match the source")
+	}
+
+	sourceTeam := strings.TrimSpace(selectedTeam)
+	if sourceTeam == "" {
+		sourceTeam = sourceCandidate.TeamDataDirectory
+	}
+	if sourceTeam != "" {
+		sourceTeam, err = resolveTeamDataDirectory(sourceData, sourceTeam)
+		if err != nil {
+			return fmt.Errorf("resolve old team data directory: %w", err)
+		}
+		if err = copyTeamData(sourceTeam, stagedTeam, manifest != nil); err != nil {
+			return fmt.Errorf("copy old team data: %w", err)
+		}
+	} else if err = os.MkdirAll(stagedTeam, 0o700); err != nil {
+		return fmt.Errorf("prepare imported team data directory: %w", err)
+	}
+	if _, err := countTeamShares(stagedTeam); err != nil {
+		return fmt.Errorf("verify copied team data: %w", err)
+	}
+	if manifest != nil {
+		if err := verifyBackupPayload(stagingRoot, *manifest); err != nil {
+			return err
+		}
+		if err := dropStagedLocks(stagedTeam); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func inspectRecoverySource(directory string) (TaskTraceDataCandidate, error) {
+	manifest, err := sourceBackupManifest(directory)
+	if err != nil {
+		return TaskTraceDataCandidate{}, err
+	}
+	if manifest != nil {
+		if err := verifyBackupPayload(filepath.Dir(directory), *manifest); err != nil {
+			return TaskTraceDataCandidate{}, err
+		}
+	}
+	return inspectCandidate(directory)
+}
+
 func inspectCandidate(dataDirectory string) (TaskTraceDataCandidate, error) {
 	databasePath := filepath.Join(dataDirectory, "tasktrace.db")
 	info, err := os.Stat(databasePath)
@@ -239,6 +295,12 @@ func inspectCandidate(dataDirectory string) (TaskTraceDataCandidate, error) {
 		if err != nil {
 			return TaskTraceDataCandidate{}, fmt.Errorf("inspect candidate table %s: %w", table, err)
 		}
+	}
+
+	// Use the same eligibility test for detection, import, backup and
+	// retention. An empty schema cannot replace the last restorable copy.
+	if counts[0] == 0 && counts[1] == 0 && counts[2] == 0 {
+		return TaskTraceDataCandidate{}, errors.New("the selected database does not contain TaskTrace data")
 	}
 
 	dataBase, relative := dataLayout(dataDirectory)
@@ -320,6 +382,9 @@ func writeImportedSettings(dataDirectory, teamDirectory, stamp string) (string, 
 		if err = json.Unmarshal(content, &settings); err != nil {
 			return "", fmt.Errorf("read existing TaskTrace settings: %w", err)
 		}
+		if settings == nil {
+			return "", errors.New("invalid TaskTrace settings: expected a JSON object")
+		}
 		backup = filepath.Join(packageRoot(), "tasktrace-settings.backup."+stamp+".json")
 		if err = os.WriteFile(backup, content, 0o600); err != nil {
 			return "", fmt.Errorf("back up existing TaskTrace settings: %w", err)
@@ -346,58 +411,6 @@ func portablePath(path string) string {
 		return filepath.ToSlash(relative)
 	}
 	return filepath.ToSlash(path)
-}
-
-func copyDirectory(source, destination string) error {
-	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(destination, relative)
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symbolic links are not supported: %s", path)
-		}
-		if entry.IsDir() {
-			return os.MkdirAll(target, 0o700)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return err
-		}
-		input, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		temporary := target + ".tmp"
-		output, err := os.OpenFile(temporary, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
-		if err != nil {
-			_ = input.Close()
-			return err
-		}
-		_, copyErr := io.Copy(output, input)
-		closeOutputErr := output.Close()
-		closeInputErr := input.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeOutputErr != nil {
-			return closeOutputErr
-		}
-		if closeInputErr != nil {
-			return closeInputErr
-		}
-		return renameDataFile(temporary, target)
-	})
 }
 
 func canonicalDirectory(path string) (string, error) {

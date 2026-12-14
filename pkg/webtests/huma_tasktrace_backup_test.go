@@ -27,20 +27,32 @@ func TestHumaTaskTraceBackupManagement(t *testing.T) {
 	require.NoError(t, os.MkdirAll(team, 0o700))
 	engine, err := xorm.NewEngine("sqlite3", filepath.Join(data, "tasktrace.db"))
 	require.NoError(t, err)
+	defer engine.Close()
 	require.NoError(t, engine.Sync(new(models.Task), new(models.Project), new(user.User)))
-	require.NoError(t, engine.Close())
 	t.Setenv("TASKTRACE_PACKAGE_ROOT", root)
 	t.Setenv("TASKTRACE_DATA_ROOT", data)
 	t.Setenv("TASKTRACE_TEAM_ROOT", team)
-	created, err := tasktracedata.RunBackup()
-	require.NoError(t, err)
 	token := humaTokenFor(t, &testuser1)
+	const run = "/api/v2/tasktrace/data-recovery/backup/run"
 	const base = "/api/v2/tasktrace/data-recovery/backups"
-	rec := humaRequest(t, e, http.MethodGet, base, "", token, "")
+	// An uninitialized database must not replace a recoverable backup.
+	rec := humaRequest(t, e, http.MethodPost, run, "", token, "")
+	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	// A freshly initialized installation has an account even before the first task.
+	_, err = engine.Insert(&user.User{Username: testuser1.Username})
+	require.NoError(t, err)
+	rec = humaRequest(t, e, http.MethodPost, run, "", token, "")
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var created tasktracedata.TaskTraceBackupRunResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.True(t, created.Created)
+	rec = humaRequest(t, e, http.MethodGet, base, "", token, "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var listed tasktracedata.TaskTraceBackupList
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listed))
 	require.Len(t, listed.Backups, 1)
+	require.Equal(t, int64(1), listed.Backups[0].Candidate.Users)
+	require.Zero(t, listed.Backups[0].Candidate.Tasks)
 	path := base + "/" + listed.Backups[0].ID
 	for _, request := range []struct{ method, path, body string }{
 		{http.MethodGet, base, ""},

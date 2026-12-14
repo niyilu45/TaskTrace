@@ -108,7 +108,7 @@ func TestBackupWithWindowsRuntimeFilesLocked(t *testing.T) {
 		"files/session.lock": "user attachment",
 		"secret.txt":         "persistent secret",
 		"local-user-id.txt":  "1",
-		"team-sync.json":     "collaboration bindings",
+		"team-sync.json":     "{\"schema\":1,\"bindings\":[]}",
 	}
 	for relative, content := range files {
 		path := filepath.Join(data, relative)

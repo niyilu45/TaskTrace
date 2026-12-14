@@ -36,10 +36,29 @@ func IsInitialized() bool {
 // This value is a mere fallback for other modules that could but shouldn't be used before calling ConfigureLogger
 var logPath = "."
 
+// Only handlers created for a log file own the underlying writer. Standard
+// streams remain open when the logger is reconfigured.
+type fileLogHandler struct {
+	slog.Handler
+	io.Closer
+}
+
+func setStandardHandler(handler slog.Handler) {
+	previous := logInstance
+	logInstance = slog.New(handler)
+	if previous != nil {
+		if file, ok := previous.Handler().(fileLogHandler); ok {
+			if err := file.Close(); err != nil {
+				logInstance.Error("Closing previous log file", "error", err)
+			}
+		}
+	}
+}
+
 // InitLogger initializes the global log handler
 func InitLogger() {
 	handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
-	logInstance = slog.New(handler)
+	setStandardHandler(handler)
 }
 
 func makeLogHandler(enabled bool, output string, logfile string, level string, format string) slog.Handler {
@@ -70,7 +89,11 @@ func makeLogHandler(enabled bool, output string, logfile string, level string, f
 		writer = getLogWriter(output, logfile)
 	}
 
-	return createHandler(writer, slogLevel, format)
+	handler := createHandler(writer, slogLevel, format)
+	if file, ok := writer.(*os.File); ok && output == "file" {
+		return fileLogHandler{Handler: handler, Closer: file}
+	}
+	return handler
 }
 
 // createHandler creates a consistent slog handler for all loggers
@@ -103,7 +126,7 @@ func NewHTTPLogger(enabled bool, output string, level string, format string) *sl
 func ConfigureStandardLogger(enabled bool, output string, path string, level string, format string) {
 	logPath = path
 	handler := makeLogHandler(enabled, output, "standard", level, format)
-	logInstance = slog.New(handler)
+	setStandardHandler(handler)
 }
 
 // wrapLogger is used for libraries requiring a Debugf method.

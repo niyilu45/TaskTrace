@@ -121,6 +121,9 @@ func WriteBackupSettings(settings TaskTraceBackupSettings) (TaskTraceBackupSetti
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return TaskTraceBackupSettings{}, fmt.Errorf("read TaskTrace settings: %w", err)
 	}
+	if root == nil {
+		return TaskTraceBackupSettings{}, errors.New("invalid TaskTrace settings: expected a JSON object")
+	}
 	root["backup"] = settings
 	encoded, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
@@ -271,18 +274,12 @@ func runBackup(now time.Time) (TaskTraceBackupRunResult, error) {
 	}
 
 	stamp := now.Format("20060102-150405.000000000")
-	staging := filepath.Join(backupRoot, ".tasktrace-staging-"+stamp)
 	final := filepath.Join(backupRoot, backupDirectoryPrefix+stamp)
-	defer os.RemoveAll(staging)
-	if err = snapshotData(filepath.Join(staging, "data")); err != nil {
+	staging, err := stageBackup(backupRoot, snapshotBackup)
+	if err != nil {
 		return TaskTraceBackupRunResult{}, err
 	}
-	if err = copyDirectoryFiltered(teamDataRoot(), filepath.Join(staging, "teamData"), nil); err != nil {
-		return TaskTraceBackupRunResult{}, fmt.Errorf("copy team data: %w", err)
-	}
-	if err = backupBoundLocalTeamShares(filepath.Join(staging, "data"), filepath.Join(staging, "teamData"), backupRoot); err != nil {
-		return TaskTraceBackupRunResult{}, fmt.Errorf("copy active collaboration data: %w", err)
-	}
+	defer os.RemoveAll(staging)
 	digest, err := directoryDigest(staging)
 	if err != nil {
 		return TaskTraceBackupRunResult{}, fmt.Errorf("calculate backup digest: %w", err)
@@ -291,7 +288,7 @@ func runBackup(now time.Time) (TaskTraceBackupRunResult, error) {
 	if err != nil {
 		return TaskTraceBackupRunResult{}, err
 	}
-	if len(entries) > 0 && entries[0].manifest.Digest == digest {
+	if len(entries) > 0 && entries[0].manifest.Digest == digest && validBackupCopy(backupRoot, entries[0]) {
 		removed, pruneErr := pruneBackups(backupRoot, settings, now)
 		if pruneErr != nil {
 			return TaskTraceBackupRunResult{}, pruneErr
@@ -317,19 +314,36 @@ func runBackup(now time.Time) (TaskTraceBackupRunResult, error) {
 }
 
 func snapshotData(destination string) error {
+	if err := copyPersonalData(dataRoot(), destination, true); err != nil {
+		return fmt.Errorf("copy personal data: %w", err)
+	}
+	return nil
+}
+
+func copyPersonalData(source, destination string, online bool) error {
+	if err := checkCopyDestination(source, destination); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(destination, 0o700); err != nil {
 		return fmt.Errorf("prepare data backup: %w", err)
 	}
-	databaseSource := filepath.Join(dataRoot(), "tasktrace.db")
+	databaseSource := filepath.Join(source, "tasktrace.db")
 	databaseDestination := filepath.Join(destination, "tasktrace.db")
-	if err := snapshotSQLite(databaseSource, databaseDestination); err != nil {
-		return err
+	// Plain, offline copies retain their exact SQLite bytes. A database with
+	// WAL or a rollback journal must be read through SQLite, never copied as
+	// separate files while commits may be changing those files.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(databaseSource + suffix); err == nil {
+			online = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	// The launcher keeps its session lock and redirected logs open with
 	// FileShare.None on Windows. They are transient process state, not task data.
 	// Match only root-relative names so identically named attachments stay intact.
 	skip := map[string]bool{
-		"tasktrace.db":         true,
+		"tasktrace.db":         online,
 		"tasktrace.db-wal":     true,
 		"tasktrace.db-shm":     true,
 		"tasktrace.db-journal": true,
@@ -337,12 +351,15 @@ func snapshotData(destination string) error {
 		"server.log":           true,
 		"server-error.log":     true,
 	}
-	if err := copyDirectoryFiltered(dataRoot(), destination, func(relative string, entry fs.DirEntry) bool {
-		return !skip[strings.ToLower(filepath.ToSlash(relative))] && (entry.IsDir() || !quickMemoBackupArtifact(relative))
-	}); err != nil {
-		return fmt.Errorf("copy personal data: %w", err)
+	if online {
+		if err := snapshotSQLite(databaseSource, databaseDestination); err != nil {
+			return err
+		}
 	}
-	return nil
+	return copyDirectoryFiltered(source, destination, func(relative string, entry fs.DirEntry) bool {
+		name := strings.ToLower(filepath.ToSlash(relative))
+		return !skip[name] && (entry.IsDir() || (!quickMemoBackupArtifact(name) && !syncStateArtifact(name)))
+	})
 }
 
 // The memo writer replaces these files concurrently; only memo.html is committed content.
@@ -380,6 +397,9 @@ func snapshotSQLite(source, destination string) error {
 }
 
 func copyDirectoryFiltered(source, destination string, include func(string, fs.DirEntry) bool) error {
+	if err := checkCopyDestination(source, destination); err != nil {
+		return err
+	}
 	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -402,8 +422,11 @@ func copyDirectoryFiltered(source, destination string, include func(string, fs.D
 			return os.MkdirAll(target, 0o700)
 		}
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil {
 			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unsupported data file: %s", path)
 		}
 		if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			return err
@@ -426,11 +449,26 @@ func copyDirectoryFiltered(source, destination string, include func(string, fs.D
 		if outputErr != nil {
 			return outputErr
 		}
-		return inputErr
+		if inputErr != nil {
+			return inputErr
+		}
+		after, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !sameSnapshotFile(info, after) {
+			return fmt.Errorf("%w: %s", errSnapshotChanged, path)
+		}
+		return nil
 	})
 }
 
 func directoryDigest(root string) (string, error) {
+	manifest, note := filepath.Join(root, "backup-manifest.json"), filepath.Join(root, "backup-note.json")
+	return digestFiles(root, func(path string) bool { return path != manifest && path != note })
+}
+
+func digestFiles(root string, include func(string) bool) (string, error) {
 	files := make([]string, 0)
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -439,7 +477,10 @@ func directoryDigest(root string) (string, error) {
 		if entry.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("symbolic links are not supported: %s", path)
 		}
-		if !entry.IsDir() {
+		if !entry.IsDir() && include(path) {
+			if !entry.Type().IsRegular() {
+				return fmt.Errorf("unsupported data file: %s", path)
+			}
 			files = append(files, path)
 		}
 		return nil
@@ -506,9 +547,22 @@ func pruneBackups(root string, settings TaskTraceBackupSettings, now time.Time) 
 		return 0, err
 	}
 	cutoff := now.Add(-time.Duration(settings.RetentionDays) * 24 * time.Hour)
-	removed := 0
-	for index, entry := range entries {
-		if index < settings.MinimumBackups || !entry.manifest.CreatedAt.Before(cutoff) {
+	if len(entries) <= settings.MinimumBackups || !entries[len(entries)-1].manifest.CreatedAt.Before(cutoff) {
+		return 0, nil
+	}
+	removed, retained := 0, 0
+	for _, entry := range entries {
+		expired := entry.manifest.CreatedAt.Before(cutoff)
+		if retained >= settings.MinimumBackups && !expired {
+			continue
+		}
+		// An incomplete backup is neither a replacement for a good copy nor
+		// safe to remove automatically. Leave it available for manual salvage.
+		if !safeForRetention(root, entry) {
+			continue
+		}
+		if retained < settings.MinimumBackups || !expired {
+			retained++
 			continue
 		}
 		if err = os.RemoveAll(entry.path); err != nil {
@@ -588,9 +642,11 @@ func ensureSafeBackupDirectory(directory string) error {
 		if err != nil {
 			return err
 		}
-		relative, err := filepath.Rel(canonicalSource, directory)
-		if err == nil && (relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))) {
+		if pathContains(canonicalSource, directory) {
 			return fmt.Errorf("backup directory cannot be inside %s", canonicalSource)
+		}
+		if err := checkCopyDestination(canonicalSource, directory); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	return nil

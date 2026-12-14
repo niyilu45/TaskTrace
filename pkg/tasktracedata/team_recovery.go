@@ -187,7 +187,7 @@ func backupBoundLocalTeamShares(data, team, backupDirectory string) error {
 		if err := os.RemoveAll(target); err != nil {
 			return err
 		}
-		if err := copyDirectoryFiltered(source, target, nil); err != nil {
+		if err := copyTeamShare(source, target); err != nil {
 			return err
 		}
 	}

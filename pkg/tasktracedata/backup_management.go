@@ -45,7 +45,7 @@ func ListRecoverableBackups() (TaskTraceBackupList, error) {
 		Backups:   []TaskTraceRecoverableBackup{},
 	}
 	for _, entry := range entries {
-		if err = validateManagedBackup(root, entry.path); err != nil {
+		if !validBackupCopy(root, entry) {
 			continue
 		}
 		candidate, inspectErr := inspectCandidate(filepath.Join(entry.path, "data"))
@@ -55,12 +55,12 @@ func ListRecoverableBackups() (TaskTraceBackupList, error) {
 		if candidate.TeamDataDirectory != "" {
 			candidate.TeamShares, err = countTeamShares(candidate.TeamDataDirectory)
 			if err != nil {
-				return TaskTraceBackupList{}, err
+				continue
 			}
 		}
 		note, readErr := readBackupNote(entry.path)
 		if readErr != nil {
-			return TaskTraceBackupList{}, readErr
+			note = TaskTraceBackupNote{}
 		}
 		result.Backups = append(result.Backups, TaskTraceRecoverableBackup{
 			ID:        backupID(entry),
@@ -99,6 +99,9 @@ func DeleteBackup(id string) error {
 	defer backupRunMu.Unlock()
 	entry, err := findManagedBackup(id)
 	if err != nil {
+		return err
+	}
+	if err := protectBoundRepositories(entry.path); err != nil {
 		return err
 	}
 	// Refuse linked descendants as well as a linked backup root. Never follow a

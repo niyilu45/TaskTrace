@@ -17,6 +17,7 @@
 package log
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,8 +26,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func temporaryLogDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	previous := logPath
+	t.Cleanup(func() {
+		InitLogger()
+		logPath = previous
+	})
+	return dir
+}
+
 func TestConfigureStandardLoggerWithPath(t *testing.T) {
-	tempDir := t.TempDir()
+	tempDir := temporaryLogDir(t)
 
 	ConfigureStandardLogger(true, "file", tempDir, "INFO", "text")
 
@@ -41,7 +53,7 @@ func TestConfigureStandardLoggerWithPath(t *testing.T) {
 }
 
 func TestMakeLogHandlerCreatesCorrectLogFile(t *testing.T) {
-	tempDir := t.TempDir()
+	tempDir := temporaryLogDir(t)
 	logPath = tempDir
 
 	tests := []struct {
@@ -58,7 +70,9 @@ func TestMakeLogHandlerCreatesCorrectLogFile(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_ = makeLogHandler(true, "file", tt.logfile, "INFO", "text")
+			handler, ok := makeLogHandler(true, "file", tt.logfile, "INFO", "text").(fileLogHandler)
+			require.True(t, ok)
+			t.Cleanup(func() { require.NoError(t, handler.Close()) })
 
 			expectedPath := filepath.Join(tempDir, tt.expected)
 			_, err := os.Stat(expectedPath)
@@ -68,7 +82,7 @@ func TestMakeLogHandlerCreatesCorrectLogFile(t *testing.T) {
 }
 
 func TestConfigureStandardLoggerSetsPathBeforeHandler(t *testing.T) {
-	tempDir := t.TempDir()
+	tempDir := temporaryLogDir(t)
 
 	// This test verifies the fix for issue #2020
 	// The path must be set BEFORE makeLogHandler is called
@@ -80,4 +94,13 @@ func TestConfigureStandardLoggerSetsPathBeforeHandler(t *testing.T) {
 	expectedPath := filepath.Join(tempDir, "standard.log")
 	_, err := os.Stat(expectedPath)
 	require.NoError(t, err, "Log file must be created in the configured path, not the default")
+}
+
+func TestReconfigureStandardLoggerReleasesPreviousFile(t *testing.T) {
+	dir := temporaryLogDir(t)
+	ConfigureStandardLogger(true, "file", dir, "INFO", "text")
+	previous := logInstance.Handler()
+
+	ConfigureStandardLogger(true, "stdout", dir, "INFO", "text")
+	require.ErrorIs(t, previous.Handle(t.Context(), slog.Record{}), os.ErrClosed)
 }
