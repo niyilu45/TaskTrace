@@ -529,7 +529,7 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 				if base.CompletionKnown {
 					task.PercentDone = taskTraceCompletionPointer(base.PercentDone)
 				}
-				task.Comments = nil
+				task.Comments = taskTraceWritableItemActivities(nil, task, manifest, snapshot.Actor)
 				acknowledged.Title = base.Title
 				acknowledged.Description = base.Description
 				acknowledged.Done = base.Done
@@ -575,6 +575,26 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 	return filtered
 }
 
+// An explicit item grant includes the generated activity for that item, even
+// if its containing task is read-only. It does not grant ordinary comment access.
+func taskTraceWritableItemActivities(previous []TaskTraceTeamComment, task TaskTraceTeamTask, manifest *TaskTraceTeamManifest, actor string) []TaskTraceTeamComment {
+	known := make(map[string]bool, len(previous))
+	comments := append([]TaskTraceTeamComment(nil), previous...)
+	for _, comment := range previous {
+		known[comment.ID] = true
+	}
+	for _, comment := range task.Comments {
+		if comment.Deleted || known[comment.ID] || !taskTraceTeamMembersEqual(comment.Author, actor) {
+			continue
+		}
+		id := taskTraceActivityItem(comment.Body)
+		if id != "" && taskTraceTeamCan(manifest, task.NodeID, id, actor, true) {
+			comments = append(comments, comment)
+		}
+	}
+	return comments
+}
+
 func taskTraceTeamProtectSnapshotPermissions(current *TaskTraceTeamSnapshot, previous *TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, actor string) {
 	if current == nil || previous == nil {
 		return
@@ -589,7 +609,9 @@ func taskTraceTeamProtectSnapshotPermissions(current *TaskTraceTeamSnapshot, pre
 		if !taskTraceTeamCan(manifest, task.NodeID, "", actor, true) && hasOld {
 			currentOutstanding := task.Outstanding
 			currentAttachments := task.Attachments
+			comments := taskTraceWritableItemActivities(old.Comments, task, manifest, actor)
 			task = old
+			task.Comments = comments
 			task.Outstanding = taskTraceTeamProtectOutstandingChanges(currentOutstanding, old.Outstanding, task.NodeID, actor, manifest)
 			task.Attachments = taskTraceTeamMergeAttachmentMetadata(old.Attachments, currentAttachments)
 		} else if hasOld {

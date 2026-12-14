@@ -28,7 +28,7 @@ func taskTraceTeamRemovedLocalViews(s *xorm.Session, binding *TaskTraceTeamBindi
 		ids = append(ids, id)
 	}
 	rows := map[int64]*Task{}
-	if err := s.In("id", ids).Where("task_trace_hidden_by <> 0").
+	if err := s.In("id", ids).Where("task_trace_hidden_by > 0").
 		Cols("id", "task_trace_hidden_by", "task_trace_view_pruned").Find(&rows); err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func taskTracePruneLocalTask(s *xorm.Session, id int64) error {
 			return err
 		}
 	}
-	_, err := s.ID(id).Where("task_trace_hidden_by <> 0").NoAutoTime().
+	_, err := s.ID(id).Where("task_trace_hidden_by > 0").NoAutoTime().
 		Cols("title", "description", "done", "status", "percent_done", "cover_image_attachment_id", "task_trace_view_pruned").
 		Update(&Task{TaskTraceViewPruned: true})
 	return err

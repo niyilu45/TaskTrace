@@ -276,3 +276,44 @@ func TestTaskTraceTeamPermissionsAllowIndependentOutstandingWrite(t *testing.T) 
 	require.Contains(t, items["pending"], "Updated item")
 	require.Equal(t, map[string]string{"pending": "2"}, taskTraceTeamOutstandingPriorities(current.Tasks[0].Outstanding))
 }
+
+func TestTaskTraceTeamOtherReadableBinding(t *testing.T) {
+	parent := TaskTraceTeamBinding{ShareID: "parent", NodeTasks: map[string]int64{"child": 14}}
+	child := TaskTraceTeamBinding{ShareID: "child", NodeTasks: map[string]int64{"root": 14}, LastSync: time.Now()}
+	state := taskTraceTeamState{Bindings: []TaskTraceTeamBinding{child, parent}}
+	require.True(t, taskTraceOtherReadableBinding(&state, &parent, 14, "member"))
+	state.Bindings[0].DeniedRead = map[string]bool{"root": true}
+	require.False(t, taskTraceOtherReadableBinding(&state, &parent, 14, "member"))
+	state.Bindings[0].Owner = "member"
+	require.True(t, taskTraceOtherReadableBinding(&state, &parent, 14, "member"))
+	require.False(t, taskTraceOtherReadableBinding(&state, &parent, 55, "member"))
+}
+
+func TestTaskTraceTeamLostSnapshotWithPendingEdit(t *testing.T) {
+	manifest := TaskTraceTeamManifest{Owner: "alice", Members: []string{"alice", "bob"}}
+	raw := TaskTraceTeamSnapshot{Actor: "bob", Tasks: []TaskTraceTeamTask{{NodeID: "node", Title: "queued"}}}
+	binding := TaskTraceTeamBinding{Base: map[string]TaskTraceTeamBase{"node": {Title: "base"}}}
+	pending := map[string]bool{}
+	require.False(t, taskTraceProtectPendingEdits(raw, raw, nil, &manifest, &binding, pending), "new import has nothing to publish")
+	binding.LastSync = time.Now()
+	require.True(t, taskTraceProtectPendingEdits(raw, raw, nil, &manifest, &binding, pending))
+	require.True(t, pending["node"])
+}
+
+func TestTaskTraceTeamRestrictedItemSharedImage(t *testing.T) {
+	manifest := TaskTraceTeamManifest{Owner: "owner", Members: []string{"owner", "reader"}, Permissions: map[string][]TaskTraceTeamMemberPermission{
+		"root/outstanding/private": {{Username: "reader"}},
+	}}
+	task := TaskTraceTeamTask{NodeID: "root",
+		Outstanding: `<ul><li data-id="private"><img src="tasktrace-team-attachment:one"/><img src="tasktrace-team-attachment:two"/></li></ul>`,
+		Description: `<img src="tasktrace-team-attachment:two"/>`,
+		Attachments: []TaskTraceTeamAttachment{{ID: "one"}, {ID: "two"}, {ID: "other"}},
+	}
+	original := TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{task}}
+	views := []TaskTraceTeamSnapshot{original}
+	hidden := taskTraceTeamFilterPrivateItems(views, &manifest, "reader")
+	require.True(t, hidden["root"]["one"])
+	require.False(t, hidden["root"]["two"])
+	require.Len(t, original.Tasks[0].Attachments, 3)
+	require.Equal(t, task.Attachments[1:], views[0].Tasks[0].Attachments)
+}

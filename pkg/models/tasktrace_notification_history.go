@@ -216,6 +216,9 @@ func TaskTraceNotificationHistory(s *xorm.Session, a web.Auth) ([]TaskTraceNotif
 		if entry.Team != nil {
 			if binding := taskTraceTeamFindBinding(&team, entry.Team.ShareID); binding != nil {
 				taskTraceTeamResolveNotificationTarget(s, binding, entry.Team)
+				if !taskTraceTeamNoticeVisible(binding, entry.Team) {
+					continue
+				}
 			}
 			entry.Team.Read = true
 		}

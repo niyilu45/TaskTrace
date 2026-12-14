@@ -179,6 +179,8 @@ func TestNotificationScopeClassification(t *testing.T) {
 		"api_token.expiring.day",
 		"api_token.expiring.week",
 		"team.member.added",
+		TaskTraceExportNotificationName,
+		TaskTraceExportFailedNotificationName,
 	}
 
 	registered := notifications.RegisteredNames()

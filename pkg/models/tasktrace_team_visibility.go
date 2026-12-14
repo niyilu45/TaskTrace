@@ -1,0 +1,295 @@
+// Vikunja is a to-do list application to facilitate your life.
+// Copyright 2018-present Vikunja and contributors. All rights reserved.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package models
+
+import (
+	"slices"
+	"strings"
+
+	"code.vikunja.io/api/pkg/web"
+	"xorm.io/xorm"
+)
+
+// Positive IDs are explicitly removed local views. Permission loss is temporary:
+// it must neither trigger compaction nor be undone by restoring a removed view.
+const taskTraceAccessHidden int64 = -1
+
+func taskTraceTeamUnreadable(manifest *TaskTraceTeamManifest, actor string, snapshots []TaskTraceTeamSnapshot) map[string]bool {
+	hidden := map[string]bool{}
+	for _, snapshot := range snapshots {
+		for _, task := range snapshot.Tasks {
+			if !taskTraceTeamCan(manifest, task.NodeID, "", actor, false) {
+				hidden[task.NodeID] = true
+			}
+		}
+	}
+	return hidden
+}
+
+func taskTraceTeamApplyVisibility(s *xorm.Session, a web.Auth, state *taskTraceTeamState, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor string, hidden map[string]bool) error {
+	binding.DeniedRead = map[string]bool{}
+	for key := range manifest.Permissions {
+		node, item, found := strings.Cut(key, taskTraceTeamOutstandingPermissionSeparator)
+		if found && !taskTraceTeamCan(manifest, node, item, actor, false) {
+			binding.DeniedRead[key] = true
+		}
+	}
+	var hide, restore []int64
+	for node, id := range binding.NodeTasks {
+		if !taskTraceTeamCan(manifest, node, "", actor, false) {
+			hidden[node] = true
+		}
+		if hidden[node] {
+			binding.DeniedRead[node] = true
+		}
+		if hidden[node] && !taskTraceOtherReadableBinding(state, binding, id, actor) {
+			hide = append(hide, id)
+		} else {
+			restore = append(restore, id)
+		}
+	}
+	changed := false
+	set := func(ids []int64, from, to int64) error {
+		if len(ids) == 0 {
+			return nil
+		}
+		count, err := s.In("id", ids).Where("task_trace_hidden_by = ?", from).NoAutoTime().
+			Cols("task_trace_hidden_by").Update(&Task{TaskTraceHiddenBy: to})
+		changed = changed || count != 0
+		return err
+	}
+	if err := set(hide, 0, taskTraceAccessHidden); err != nil {
+		return err
+	}
+	if err := set(restore, taskTraceAccessHidden, 0); err != nil || !changed {
+		return err
+	}
+	return taskTraceLocalViewChanged(s, a, binding.RootTaskID)
+}
+
+// An independently shared child can also belong to a shared parent. Neither
+// the order in team-sync.json nor a temporarily offline link decides access.
+func taskTraceOtherReadableBinding(state *taskTraceTeamState, binding *TaskTraceTeamBinding, id int64, actor string) bool {
+	for i := range state.Bindings {
+		other := &state.Bindings[i]
+		if binding.ShareID == other.ShareID {
+			continue
+		}
+		node := taskTraceTeamNodeForTask(other, id)
+		if node != "" && (taskTraceTeamMembersEqual(other.Owner, actor) || (!other.LastSync.IsZero() && !other.DeniedRead[node])) {
+			return true
+		}
+	}
+	return false
+}
+
+// Do not apply a filtered snapshot over a local save that was allowed when
+// written. Keep the last published row and its original three-way merge base
+// until access returns. Other tasks in the same share can still synchronize.
+func taskTraceProtectPendingEdits(raw, filtered TaskTraceTeamSnapshot, previous *TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, binding *TaskTraceTeamBinding, pending map[string]bool) bool {
+	if taskTraceTeamMembersEqual(manifest.Owner, raw.Actor) || (previous == nil && binding.LastSync.IsZero() && binding.LastSnapshotHash == "") {
+		return false
+	}
+	restrictedItems := map[string]bool{}
+	for key := range manifest.Permissions {
+		if node, id, ok := strings.Cut(key, taskTraceTeamOutstandingPermissionSeparator); ok && !taskTraceTeamCan(manifest, node, id, raw.Actor, true) {
+			restrictedItems[node] = true
+		}
+	}
+	old := map[string]TaskTraceTeamTask{}
+	if previous != nil {
+		old = taskTraceTeamTaskMap(*previous)
+	}
+	next := taskTraceTeamTaskMap(filtered)
+	blocked := false
+	for _, task := range raw.Tasks {
+		node := task.NodeID
+		if pending[node] || (!restrictedItems[node] && taskTraceTeamCan(manifest, node, "", raw.Actor, true)) {
+			continue
+		}
+		was, known := old[node]
+		allowed, visible := next[node]
+		if !visible {
+			allowed = was
+		}
+		if !known {
+			// A newly added child can lose its inherited write grant before
+			// it ever receives a permission entry in the manifest.
+			_, previouslyBound := binding.Base[node]
+			if !previouslyBound && (task.ParentNode == "" || len(manifest.Permissions[node]) > 0 || taskTraceTeamCan(manifest, task.ParentNode, "", raw.Actor, true)) {
+				continue
+			}
+		} else if taskTraceSamePublishedTask(task, allowed) {
+			continue
+		}
+		pending[node] = true
+		blocked = true
+	}
+	return blocked
+}
+
+func taskTraceActivityItem(body string) string {
+	if !strings.Contains(body, taskTraceOutstandingActivityType) {
+		return ""
+	}
+	_, _, id := taskTraceReviewActivity(body)
+	return id
+}
+
+func taskTraceRestrictedActivity(body, node, actor string, manifest *TaskTraceTeamManifest) bool {
+	id := taskTraceActivityItem(body)
+	return id != "" && !taskTraceTeamCan(manifest, node, id, actor, false)
+}
+
+// Apply the recipient's visibility only to their local view. Filtering the
+// shared baseline would let a restricted reader delete other people's items.
+type taskTraceRestrictedFiles map[string]map[string]bool
+
+func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, actor string) taskTraceRestrictedFiles {
+	hidden, visible := taskTraceRestrictedFiles{}, taskTraceRestrictedFiles{}
+	if taskTraceTeamMembersEqual(manifest.Owner, actor) {
+		return hidden
+	}
+	restricted := map[string]bool{}
+	for key := range manifest.Permissions {
+		node, id, found := strings.Cut(key, taskTraceTeamOutstandingPermissionSeparator)
+		if found && !taskTraceTeamCan(manifest, node, id, actor, false) {
+			restricted[node] = true
+		}
+	}
+	if len(restricted) == 0 {
+		return hidden
+	}
+	for index := range snapshots {
+		snapshot := &snapshots[index]
+		snapshot.Tasks = slices.Clone(snapshot.Tasks)
+		for i := range snapshot.Tasks {
+			task := &snapshot.Tasks[i]
+			node := task.NodeID
+			if !restricted[node] {
+				continue
+			}
+			record := func(body string, blocked bool) {
+				files := visible
+				if blocked {
+					files = hidden
+				}
+				files.record(node, taskTraceTeamCanonicalAttachmentPaths(body, task.Attachments))
+			}
+			record(task.Description, false)
+			items, _ := taskTraceTeamOutstandingItems(task.Outstanding)
+			for id, body := range items {
+				record(body, !taskTraceTeamCan(manifest, node, id, actor, false))
+			}
+			task.Comments = slices.DeleteFunc(slices.Clone(task.Comments), func(comment TaskTraceTeamComment) bool {
+				blocked := taskTraceRestrictedActivity(comment.Body, node, actor, manifest)
+				record(comment.Body, blocked)
+				return blocked
+			})
+		}
+	}
+	for node := range restricted {
+		items, _ := taskTraceTeamOutstandingItems(manifest.Base[node].Outstanding)
+		for id, body := range items {
+			if !taskTraceTeamCan(manifest, node, id, actor, false) {
+				hidden.record(node, body)
+			}
+		}
+		for id := range visible[node] {
+			delete(hidden[node], id)
+		}
+	}
+	for _, snapshot := range snapshots {
+		for i := range snapshot.Tasks {
+			task := &snapshot.Tasks[i]
+			if len(hidden[task.NodeID]) > 0 {
+				task.Attachments = slices.DeleteFunc(slices.Clone(task.Attachments), func(file TaskTraceTeamAttachment) bool {
+					return hidden[task.NodeID][file.ID]
+				})
+			}
+		}
+	}
+	return hidden
+}
+
+func (files taskTraceRestrictedFiles) record(node, body string) {
+	for _, match := range taskTraceTeamAttachmentReference.FindAllString(body, -1) {
+		if id, ok := strings.CutPrefix(match, "tasktrace-team-attachment:"); ok {
+			if files[node] == nil {
+				files[node] = map[string]bool{}
+			}
+			files[node][id] = true
+		}
+	}
+}
+
+// Keep an existing local attachment and its ID intact across revocations.
+// This also covers duplicate uploads of the same image under different IDs.
+func (files taskTraceRestrictedFiles) apply(s *xorm.Session, binding *TaskTraceTeamBinding, local TaskTraceTeamSnapshot, excluded map[string]bool) error {
+	var hide, restore []int64
+	for _, task := range local.Tasks {
+		node := task.NodeID
+		if excluded[node] {
+			continue
+		}
+		for _, file := range task.Attachments {
+			if file.SourceTaskID == binding.NodeTasks[node] && files[node][file.ID] {
+				hide = append(hide, file.SourceAttachmentID)
+			}
+		}
+	}
+	for key, id := range binding.LocalAttachments {
+		node, hash, ok := strings.Cut(key, ":")
+		if !ok || excluded[node] {
+			continue
+		}
+		if files[node][hash] {
+			hide = append(hide, id)
+		} else {
+			restore = append(restore, id)
+		}
+	}
+	set := func(ids []int64, restricted bool) error {
+		if len(ids) == 0 {
+			return nil
+		}
+		_, err := s.In("id", ids).Where("task_trace_restricted = ?", !restricted).
+			Cols("task_trace_restricted").Update(&TaskAttachment{TaskTraceRestricted: restricted})
+		return err
+	}
+	if err := set(hide, true); err != nil {
+		return err
+	}
+	return set(restore, false)
+}
+
+// Check archived notices against the last applied permissions even offline.
+// Older notices have no item ID. Hide unresolved links on restricted lists
+// until a later sync can associate the comment with a readable item.
+func taskTraceTeamNoticeVisible(binding *TaskTraceTeamBinding, notice *TaskTraceTeamNotification) bool {
+	if binding.DeniedRead[notice.NodeID] || binding.DeniedRead[taskTraceTeamPermissionKey(notice.NodeID, notice.OutstandingID)] {
+		return false
+	}
+	if notice.OutstandingID == "" && notice.SharedCommentID != "" && notice.CommentID == 0 {
+		for key := range binding.DeniedRead {
+			if strings.HasPrefix(key, notice.NodeID+taskTraceTeamOutstandingPermissionSeparator) {
+				return false
+			}
+		}
+	}
+	return true
+}

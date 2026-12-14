@@ -41,9 +41,10 @@ import (
 
 // TaskAttachment is the definition of a task attachment
 type TaskAttachment struct {
-	ID     int64 `xorm:"bigint autoincr not null unique pk" json:"id" param:"attachment" readOnly:"true" doc:"The unique, numeric id of this attachment."`
-	TaskID int64 `xorm:"bigint not null" json:"task_id" param:"task" readOnly:"true" doc:"The id of the task this attachment belongs to. Taken from the URL, not the body."`
-	FileID int64 `xorm:"bigint not null" json:"-"`
+	TaskTraceRestricted bool  `xorm:"not null default false" json:"-"`
+	ID                  int64 `xorm:"bigint autoincr not null unique pk" json:"id" param:"attachment" readOnly:"true" doc:"The unique, numeric id of this attachment."`
+	TaskID              int64 `xorm:"bigint not null" json:"task_id" param:"task" readOnly:"true" doc:"The id of the task this attachment belongs to. Taken from the URL, not the body."`
+	FileID              int64 `xorm:"bigint not null" json:"-"`
 
 	CreatedByID int64      `xorm:"bigint not null" json:"-"`
 	CreatedBy   *user.User `xorm:"-" json:"created_by" readOnly:"true" doc:"The user who uploaded this attachment."`
@@ -202,7 +203,7 @@ func (ta *TaskAttachment) loadFileAndPreview(previewSize PreviewSize) (preview [
 
 // ReadOne returns a task attachment
 func (ta *TaskAttachment) ReadOne(s *xorm.Session, _ web.Auth) (err error) {
-	query := s.Where("id = ?", ta.ID).NoAutoCondition()
+	query := s.Where("id = ? AND task_trace_restricted = ?", ta.ID, false).NoAutoCondition()
 
 	// When TaskID is provided (e.g. from URL parameters), verify the attachment
 	// belongs to that task to prevent IDOR attacks.
@@ -267,7 +268,7 @@ func (ta *TaskAttachment) ReadAll(s *xorm.Session, a web.Auth, _ string, page in
 	limit, start := getLimitFromPageIndex(page, perPage)
 
 	query := s.
-		Where("task_id = ?", ta.TaskID)
+		Where("task_id = ? AND task_trace_restricted = ?", ta.TaskID, false)
 	if limit > 0 {
 		query = query.Limit(limit, start)
 	}
@@ -311,7 +312,7 @@ func (ta *TaskAttachment) ReadAll(s *xorm.Session, a web.Auth, _ string, page in
 	}
 
 	numberOfTotalItems, err = s.
-		Where("task_id = ?", ta.TaskID).
+		Where("task_id = ? AND task_trace_restricted = ?", ta.TaskID, false).
 		Count(&TaskAttachment{})
 	return attachments, len(attachments), numberOfTotalItems, err
 }
@@ -481,6 +482,7 @@ func getTaskAttachmentsByTaskIDs(s *xorm.Session, taskIDs []int64) (attachments 
 	attachments = []*TaskAttachment{}
 	err = s.
 		In("task_id", taskIDs).
+		Where("task_trace_restricted = ?", false).
 		Find(&attachments)
 	if err != nil {
 		return

@@ -247,12 +247,14 @@ log:
         check(binding["link"] == owner.link and binding["share_id"] == owner.share, "wrong link")
         self.task_id = binding["root_task_id"]
 
-    def sync(self, *, offline=False, conflicts=0):
+    def sync(self, *, offline=False, pending=False, conflicts=0):
         result = self.request("POST", SYNC)
         check(result["username"] == self.name, f"{self.name}: wrong identity")
         binding, = result["bindings"]
         error = binding.get("last_error", "")
-        if offline:
+        if pending:
+            check("未同步的修改已保留在本机" in error, f"{self.name}: missing pending notice: {error!r}")
+        elif offline:
             check(
                 ".tasktrace-write.lock" in error,
                 f"{self.name}: unexpected outage result {error!r}",
@@ -280,6 +282,7 @@ log:
         path, = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", html)
         check(path.startswith(f"/tasks/{self.task_id}/"), f"{self.name}: wrong task in image URL")
         check(self.request("GET", path) == expected, f"{self.name}: wrong image content")
+        return path
 
 
 def seed_owner(owner, members):
@@ -481,12 +484,12 @@ def test_disconnect(server):
                 check(sum(report in c for c in history) == 1, f"{peer.name}: lost or duplicated {report}")
 
 
-def change_access(owner, member, target, writable):
+def change_access(owner, member, target, writable, *, readable=True):
     path = owner.folder / "manifest.json"
     manifest = read_json(path)
     permissions = manifest["permissions"][target]
     row, = [entry for entry in permissions if entry["username"] == member.name]
-    row.update(write=writable, assignee=False)
+    row.update(read=readable, write=writable, assignee=False)
     write_json(path, manifest)
 
 
@@ -515,6 +518,160 @@ def test_item_access(server):
                 "item-x" in html and "explicit-grant" in html and "forbidden" not in html,
                 f"{peer.name}: bad item permissions",
             )
+
+
+def test_pending_access(server):
+    """Downgrading a member must neither publish nor erase their local edits."""
+    with clients(server, "bob") as (owner, member):
+        member.post(checklist(item("new", "pending issue", "pending memo")))
+        member.post(progress(member.name, "pending report"))
+        member.request("PATCH", f"/tasks/{member.task_id}", {"title": "pending title"})
+
+        def verify_edits(peer):
+            task = peer.request("GET", f"/tasks/{peer.task_id}")
+            check(task["title"] == "pending title", f"{peer.name}: lost unsent title")
+            html = peer.current_list()["comment"]
+            for text in ("pending issue", "pending memo"):
+                check(html.count(text) == 1, f"{peer.name}: expected one {text}")
+            history = peer.history()
+            for text in ('data-item-id="new"', "pending report"):
+                check(sum(text in c for c in history) == 1, f"{peer.name}: expected one {text}")
+
+        snapshot = owner.folder / "actors" / member.name / (member.state["device_id"] + ".json")
+        # Preserved rows may follow the other nodes when the snapshot is rebuilt.
+        def shared_tasks():
+            return sorted(read_json(snapshot)["tasks"], key=lambda row: row["node_id"])
+
+        published = shared_tasks()
+
+        def verify_withheld():
+            member.sync(pending=True)
+            verify_edits(member)
+            check(shared_tasks() == published, "read-only edits reached teamData")
+
+        change_access(owner, member, "root", False)
+        verify_withheld()
+        member.stop()
+        member.start()
+        verify_withheld()
+        owner.sync()
+        original = owner.request("GET", f"/tasks/{owner.task_id}")
+        check(original["title"] == "Shared" and not owner.history(), "read-only edits published")
+
+        change_access(owner, member, "root", True)
+        exchange(member, owner)
+        verify_edits(owner)
+        verify_edits(member)
+
+
+def test_revoked_access(server):
+    """Exercise first import and subsequent revoke/restore on an existing device."""
+    with clients(server, "bob") as (owner, member):
+        picture = pixel((20, 20, 120))
+        photo = owner.upload(picture)
+        owner.post(checklist(item("x", "restricted issue", photo), item("y", "public issue")))
+        child = owner.state["bindings"][0]["node_tasks"]["child"]
+        report = progress(owner.name, "child report")
+        owner.request("POST", f"/tasks/{child}/comments", {"comment": report})
+        owner.sync()
+        child_id = member.state["bindings"][0]["node_tasks"]["child"]
+
+        def grant(allowed):
+            for target in ("root/outstanding/x", "child"):
+                change_access(owner, member, target, allowed, readable=allowed)
+
+        def verify_hidden(peer):
+            result = peer.sync()
+            binding, = result["bindings"]
+            check(binding["task_ids"] == [peer.task_id], "hidden task exposed in team status")
+            targets = {(t["node_id"], t.get("outstanding_id")) for t in binding["permission_targets"]}
+            check(targets == {("root", None), ("root", "y")}, "incorrect permission targets")
+            for notice in result["notifications"]:
+                check(notice.get("node_id") != "child", "child notice leaked")
+            check("public issue" in peer.current_list()["comment"], "visible item disappeared")
+            history = peer.history()
+            check(sum('data-item-id="y"' in c for c in history) == 1, "missing visible activity")
+            for text in ("restricted issue", 'data-item-id="x"'):
+                check(not any(text in c for c in history), f"hidden item leaked: {text}")
+            task = peer.request("GET", f"/tasks/{peer.task_id}")
+            check(not task.get("attachments"), "hidden image still listed")
+
+        def verify_visible(peer):
+            node = peer.state["bindings"][0]["node_tasks"]["child"]
+            check(peer.request("GET", f"/tasks/{node}")["title"] == "Child", "wrong child")
+            reports = peer.request("GET", f"/tasks/{node}/comments")["items"]
+            check(sum("child report" in c["comment"] for c in reports) == 1, "wrong child history")
+            history = peer.history()
+            count = sum('data-item-id="x"' in c for c in history)
+            check(count == 1, f"{peer.name}: wrong restored activity count: {count}")
+            html = peer.current_list()["comment"]
+            for text in ("restricted issue", "public issue"):
+                check(html.count(text) == 1, f"{peer.name}: expected one {text}")
+            task = peer.request("GET", f"/tasks/{peer.task_id}")
+            check(len(task.get("attachments") or []) == 1, "wrong attachment count")
+            return peer.check_image(html, picture)
+
+        grant(False)
+        verify_hidden(member)
+        member.request("GET", f"/tasks/{child_id}", status=404)
+        # A second device for the same recipient must not materialize the child at all.
+        fresh = Peer(server, member.root / "another-device", member.name)
+        try:
+            fresh.start()
+            fresh.project = fresh.request("POST", "/projects", {"title": "Fresh"})["id"]
+            fresh.import_from(owner)
+            verify_hidden(fresh)
+            nodes = fresh.state["bindings"][0]["node_tasks"]
+            check(set(nodes) == {"root"}, "hidden child imported")
+        finally:
+            fresh.stop()
+
+        grant(True)
+        member.sync()
+        path = verify_visible(member)
+        grant(False)
+        verify_hidden(member)
+        member.request("GET", f"/tasks/{child_id}", status=404)
+        member.request("GET", path, status=404)
+        member.stop()
+        member.start()
+        member.request("GET", f"/tasks/{child_id}", status=404)
+        member.request("GET", path, status=404)
+        verify_hidden(member)
+        owner.sync()
+        verify_visible(owner)
+
+        grant(True)
+        exchange(member, owner)
+        check(verify_visible(member) == path, "restoring access replaced the original image")
+        check(member.state["bindings"][0]["node_tasks"]["child"] == child_id, "child ID changed")
+        verify_visible(owner)
+
+
+def test_notice_access(server):
+    """An archive is not an alternate route to a revoked task."""
+    with clients(server, "bob") as (owner, member):
+        child = owner.state["bindings"][0]["node_tasks"]["child"]
+        owner.request("POST", f"/tasks/{child}/comments", {"comment": progress(owner.name, "child report")})
+        owner.sync()
+        child_notice, = member.sync()["notifications"]
+        member.request("POST", "/tasktrace/team/notifications/delete", {"ids": [child_notice["id"]]})
+        history = "/tasktrace/notifications/history"
+        check(len(member.request("GET", history)) == 1, "missing archived notice")
+        owner.post(checklist(item("x", "private issue")))
+        owner.sync()
+        notice, = member.sync()["notifications"]
+        check(notice.get("comment_id"), "item notice lost its target")
+        for allowed in (False, True):
+            for key in ("child", "root/outstanding/x"):
+                change_access(owner, member, key, allowed, readable=allowed)
+            result = member.sync()
+            archived = member.request("GET", history)
+            check(len(archived) == int(allowed), "archived task visibility mismatch")
+            check(len(result["notifications"]) == int(allowed), "item notice visibility mismatch")
+            if allowed:
+                check(result["notifications"][0]["id"] == notice["id"], "notice replaced")
+                check(archived[0]["team"]["id"] == child_notice["id"], "archive replaced")
 
 
 def test_conflicts(server):
@@ -585,6 +742,9 @@ def main():
         test_images_and_restart,
         test_disconnect,
         test_item_access,
+        test_pending_access,
+        test_revoked_access,
+        test_notice_access,
         test_conflicts,
     )
     for test in tests:
