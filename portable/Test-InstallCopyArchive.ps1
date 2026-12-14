@@ -22,7 +22,12 @@ function Write-InstallLine([string]$Text, [ConsoleColor]$Color = [ConsoleColor]:
     if ($script:releaseOnRetry -and $Text.Contains('正在重试')) { $script:releaseOnRetry.Dispose(); $script:releaseOnRetry = $null }
 }
 function Write-InstallLog([string]$Text) { $messages.Add($Text) }
-function Show-InstallResult([string]$Title, [string]$Message, [bool]$IsError = $false) { $script:shownTitle = $Title; $script:shownMessage = $Message }
+function New-TaskTraceStartMenuShortcut([string]$Directory) { $script:shortcutTarget = $Directory }
+function Complete-Installation([string]$Directory, [string]$Title, [string]$Message) {
+    $script:completedTarget = $Directory
+    $script:shownTitle = $Title
+    $script:shownMessage = $Message
+}
 # Final availability is covered by Test-InstallRunningConfirmation. These tests
 # only replace isolated text fixtures and never inspect/stop the real program.
 function Assert-InstallationAvailable([string]$Directory, [switch]$PromptToStop) { }
@@ -91,12 +96,24 @@ try {
     # failure and transactional program deployment, without rebuilding the app.
     $text = [IO.File]::ReadAllText($installerPath)
     $start = $text.IndexOf("    "+'$stage'+" = '生成安全复制包'")
-    $end = $text.IndexOf('    exit 0', $start)
-    Assert ($start -gt 0 -and $end -gt $start) 'Could not locate final install flow'
+    # Completion moved after the outer finally. Select whole statements and
+    # skip the real cleanup, shortcut creation, process launch and exit.
+    $success = $ast.Find({ param($n)
+        $n -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $n.Left.Extent.Text -eq '$installationSucceeded' -and $n.Right.Extent.Text -eq '$true'
+    }, $true)
+    $completion = $ast.Find({ param($n)
+        $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Complete-Installation'
+    }, $true)
+    $end = $success.Extent.EndOffset
+    Assert ($start -gt 0 -and $end -gt $start -and $null -ne $completion) 'Could not locate final install flow'
     $tail = $text.Substring($start,$end-$start).Replace('(Join-Path $PSScriptRoot ', '(Join-Path $fixtureDist ')
     $original = (Get-Item Function:New-InstallCopyArchive).ScriptBlock
     Set-Item Function:New-InstallCopyArchive { param($SourceDirectory,$DestinationPath,$Names) throw [IO.IOException]::new('fixture: copy archive directory unavailable') }
     try { . ([scriptblock]::Create($tail)) } finally { Set-Item Function:New-InstallCopyArchive $original }
+    Assert ($installationSucceeded -and $shortcutTarget -eq $outputDirectory) 'Installation did not finish at the selected directory'
+    . ([scriptblock]::Create($completion.Extent.Text))
+    Assert ($completedTarget -eq $outputDirectory) 'Completion targeted the wrong directory'
     Assert ($copyArchive -eq '' -and $shownTitle.Contains('复制包未生成')) 'Archive failure was presented as archive success'
     Assert ($shownMessage.Contains('fixture:') -and $shownMessage.Contains('请勿使用旧复制包')) 'Failure details / old-package warning missing'
     foreach ($name in $programFileNames) { Assert ((Read-Hash (Join-Path $outputDirectory $name)) -eq (Read-Hash (Join-Path $buildOutputDirectory $name))) ('Program not installed: ' + $name) }

@@ -108,7 +108,7 @@ internal sealed partial class FloatingWindow {
             using(var memo=new FloatingQuickMemoEditor(new FloatingQuickMemoStore(data),Font,Icon,TopMost,editor)) {
                 quickMemo=memo;
                 editor.ImageDoubleClicked+=async delegate(object sender,ProgressEditorImageEventArgs image){try{await ShowProgressEditorImage(image,memo,"快捷备忘图片");}catch(Exception error){memo.Feedback.Text="图片预览失败："+error.Message;}};
-                using(RegisterUnsavedUpdateEditor("快捷备忘",()=>memo.IsDirty,()=>memo.SaveAsync(),memo.DiscardForUpdate))
+                using(RegisterUnsavedUpdateEditor("快捷备忘",()=>memo.IsDirty,()=>memo.SaveAsync(),memo.DiscardForUpdate,autoSaveOnExit:true))
                     await ShowEditorWindowAsync(memo,this);
             }
         }catch(Exception error){MessageBox.Show("快捷备忘未能打开，原有文件已保留。\r\n\r\n"+error.Message,"TaskTrace · 快捷备忘",MessageBoxButtons.OK,MessageBoxIcon.Warning);}

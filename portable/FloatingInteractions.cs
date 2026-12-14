@@ -727,7 +727,7 @@ internal sealed partial class FloatingWindow {
                         MessageBox.Show(dialog,feedback.Text,"遗留事项未保存",MessageBoxButtons.OK,MessageBoxIcon.Warning);
                     }));
                 };
-                using(var updateRegistration=RegisterUnsavedUpdateEditor("遗留事项编辑窗口",dirty,async delegate{return !writing && await write(false);},discardOutstandingChanges))
+                using(var updateRegistration=RegisterUnsavedUpdateEditor("遗留事项编辑窗口",dirty,async delegate{return !writing && await write(false);},discardOutstandingChanges,()=>loading || writing || closeSavePending))
                 try{editorEntry.Attach(dialog);await ShowEditorWindowAsync(dialog,owner);if(verificationError!=null)throw verificationError;}finally{autoTimer.Stop();autoTimer.Dispose();disposePreviews();}
             }
             editorEntry.Dispose();

@@ -54,7 +54,7 @@ internal sealed partial class FloatingWindow {
             choices=new Queue<DialogResult>(decisions);timer.Tick+=Tick;timer.Start();
         }
         void Tick(object sender,EventArgs args) {
-            var dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>form.Text=="TaskTrace · 更新前检查" && form.Visible && !form.IsDisposed && !handled.Contains(form));
+            var dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>(form.Text=="TaskTrace · 更新前检查" || form.Text=="TaskTrace · 退出前检查") && form.Visible && !form.IsDisposed && !handled.Contains(form));
             if(dialog==null)return;handled.Add(dialog);
             try {
                 dialog.Opacity=0;dialog.Location=new Point(-20000,-20000);
@@ -69,6 +69,59 @@ internal sealed partial class FloatingWindow {
             UpdateAssert(Count==expected && choices.Count==0,"Unsaved-content decision count was "+Count+", expected "+expected);
         }
         public void Dispose(){timer.Stop();timer.Dispose();}
+    }
+
+    void TestTrayExitDecision(DialogResult choice) {
+        using(var child=new FloatingWindow(data))
+        using(var menu=new ContextMenuStrip())
+        using(var decisions=new UpdateDecisionDriver(choice)) {
+            bool first=true,second=true;
+            int saved=0,discarded=0;
+            child.InitializeTrayExit(menu);
+            child.Show();
+            using(child.RegisterUnsavedUpdateEditor("Task draft",()=>first,delegate{saved++;first=false;return Task.FromResult(true);},delegate{discarded++;first=false;}))
+            using(child.RegisterUnsavedUpdateEditor("Outstanding draft",()=>second,delegate{saved++;second=false;return Task.FromResult(true);},delegate{discarded++;second=false;})) {
+                menu.Items[0].PerformClick();
+                if(choice==DialogResult.Cancel)
+                    UpdateAssert(!child.IsDisposed && !child.allowExit && first && second,"Tray exit bypassed the independent editors and lost unsaved drafts");
+                else
+                    UpdateAssert(child.IsDisposed && !first && !second,"Tray exit left drafts or windows pending");
+                decisions.Check(1);
+                UpdateAssert(decisions.Labels[0].Contains("Task draft") && decisions.Labels[0].Contains("Outstanding draft"),"One of the unsaved editors was missing");
+                UpdateAssert(saved==(choice==DialogResult.Yes?2:0) && discarded==(choice==DialogResult.Ignore?2:0),"Wrong action for tray exit");
+            }
+        }
+        Console.WriteLine("PASS tray exit protects two independent unsaved editors / "+choice+".");
+    }
+
+    async Task TestTrayExitInterleaving() {
+        using(var child=new FloatingWindow(data))
+        using(var menu=new ContextMenuStrip())
+        using(var decisions=new UpdateDecisionDriver(DialogResult.Ignore,DialogResult.Yes)) {
+            child.InitializeTrayExit(menu);
+            child.Show();
+            bool veto=true,dirty=true;
+            int staleSaves=0,saves=0,drops=0;
+            var release=new TaskCompletionSource<bool>();
+            child.FormClosing+=delegate(object sender,FormClosingEventArgs args){args.Cancel=veto;};
+            using(child.RegisterUnsavedUpdateEditor("Auto memo",()=>true,()=>Task.FromResult(false),()=>drops++,autoSaveOnExit:true))
+            using(var stale=child.RegisterUnsavedUpdateEditor("Closed draft",()=>true,delegate{staleSaves++;return Task.FromResult(true);},()=>drops++))
+            using(child.RegisterUnsavedUpdateEditor("Waiting save",()=>dirty,async delegate{saves++;await release.Task;dirty=false;return true;},()=>drops++)) {
+                menu.Items[0].PerformClick();
+                UpdateAssert(!child.IsDisposed && !child.allowExit && drops==0,"Vetoed close discarded drafts");
+                veto=false;
+                menu.Items[0].PerformClick();
+                menu.Items[0].PerformClick();
+                UpdateAssert(!child.IsDisposed && saves==1,"Second exit bypassed or repeated the ongoing save");
+                stale.Dispose();
+                release.SetResult(true);
+                await UpdateTick(delegate{});
+                decisions.Check(2);
+                UpdateAssert(child.IsDisposed && staleSaves==0 && drops==0,"Exit wrote a closed editor or ran a stale discard callback");
+                UpdateAssert(decisions.Labels.All(text=>!text.Contains("Auto memo")),"Auto-saved memo triggered a manual decision");
+            }
+        }
+        Console.WriteLine("PASS vetoed exit preserves drafts, repeated exit waits and closed editors are skipped.");
     }
 
     async Task TestUpdateSuccess() {
@@ -252,6 +305,10 @@ internal sealed partial class FloatingWindow {
     }
 
     internal static async Task TestUpdateWindows(FloatingWindow window) {
+        window.TestTrayExitDecision(DialogResult.Cancel);
+        window.TestTrayExitDecision(DialogResult.Yes);
+        window.TestTrayExitDecision(DialogResult.Ignore);
+        await window.TestTrayExitInterleaving();
         await window.TestUpdateSuccess();
         await window.TestUpdateCancellation("button");await window.TestUpdateCancellation("close");await window.TestUpdateCancellation("shutdown");
         await window.TestUpdateFailure();

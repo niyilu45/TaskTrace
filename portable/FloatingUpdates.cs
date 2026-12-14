@@ -35,14 +35,21 @@ internal sealed partial class FloatingWindow {
         internal Func<bool> IsDirty;
         internal Func<Task<bool>> Save;
         internal Action Discard;
+        internal Func<bool> Busy;
+        internal bool AutoSaveOnExit;
     }
     sealed class UnsavedUpdateRegistration : IDisposable {
         FloatingWindow owner;UnsavedUpdateEditor editor;
         internal UnsavedUpdateRegistration(FloatingWindow owner,UnsavedUpdateEditor editor){this.owner=owner;this.editor=editor;}
         public void Dispose(){if(owner!=null){owner.unsavedUpdateEditors.Remove(editor);owner=null;editor=null;}}
     }
-    IDisposable RegisterUnsavedUpdateEditor(string label,Func<bool> dirty,Func<Task<bool>> save,Action discard) {
-        var editor=new UnsavedUpdateEditor{Label=label,IsDirty=dirty,Save=save,Discard=discard};unsavedUpdateEditors.Add(editor);return new UnsavedUpdateRegistration(this,editor);
+    IDisposable RegisterUnsavedUpdateEditor(string label,Func<bool> dirty,Func<Task<bool>> save,Action discard,
+        Func<bool> busy=null,bool autoSaveOnExit=false) {
+        var editor=new UnsavedUpdateEditor {
+            Label=label,IsDirty=dirty,Save=save,Discard=discard,Busy=busy,AutoSaveOnExit=autoSaveOnExit
+        };
+        unsavedUpdateEditors.Add(editor);
+        return new UnsavedUpdateRegistration(this,editor);
     }
 
     static HttpClient CreateUpdateHttpClient() {
@@ -230,32 +237,45 @@ internal sealed partial class FloatingWindow {
         }
     }
 
-    async Task<List<Action>> PrepareUnsavedContentForUpdate() {
+    async Task<List<Action>> PrepareUnsavedContentForUpdate(bool exiting=false) {
+        string action=exiting?"退出":"更新";
         while(!closing && !IsDisposed) {
             var dirty=new List<UnsavedUpdateEditor>();
-            foreach(var editor in unsavedUpdateEditors.ToArray())try{if(editor.IsDirty())dirty.Add(editor);}catch{dirty.Add(editor);}
+            foreach(var editor in unsavedUpdateEditors.ToArray()) {
+                // Quick memo has its own synchronous save and can veto FormClosing.
+                if(exiting && editor.AutoSaveOnExit)continue;
+                if(exiting && editor.Busy!=null && editor.Busy()) {
+                    MessageBox.Show("“"+editor.Label+"”正在处理内容，请稍后再退出。","TaskTrace",MessageBoxButtons.OK,MessageBoxIcon.Information);
+                    return null;
+                }
+                try{if(editor.IsDirty())dirty.Add(editor);}catch{dirty.Add(editor);}
+            }
             if(dirty.Count==0)return new List<Action>();
-            DialogResult choice=ShowUnsavedUpdateDialog(dirty.Select(editor=>editor.Label).Distinct().ToList());
-            if(choice==DialogResult.Cancel)return null;
+            DialogResult choice=ShowUnsavedUpdateDialog(dirty.Select(editor=>editor.Label).Distinct().ToList(),exiting);
             if(choice==DialogResult.Ignore)return dirty.Where(editor=>editor.Discard!=null).Select(editor=>editor.Discard).ToList();
+            if(choice!=DialogResult.Yes)return null;
             for(int index=dirty.Count-1;index>=0;index--) {
-                bool saved=false;try{saved=await dirty[index].Save();}catch{}
+                // A different modeless editor may have closed while a save awaited.
+                var editor=dirty[index];
+                if(!unsavedUpdateEditors.Contains(editor))continue;
+                bool saved=false;try{saved=await editor.Save();}catch{}
                 if(closing || IsDisposed)return null;
-                if(!saved){MessageBox.Show("“"+dirty[index].Label+"”未能保存。更新已取消，编辑窗口和草稿均已保留，请检查内容后重试。","TaskTrace · 未保存内容",MessageBoxButtons.OK,MessageBoxIcon.Warning);return null;}
+                if(!saved){MessageBox.Show("“"+editor.Label+"”未能保存。"+action+"已取消，编辑窗口和草稿均已保留，请检查内容后重试。","TaskTrace · 未保存内容",MessageBoxButtons.OK,MessageBoxIcon.Warning);return null;}
             }
             // Another editor may have changed while asynchronous saves were in flight.
         }
         return null;
     }
 
-    DialogResult ShowUnsavedUpdateDialog(List<string> labels) {
-        using(var dialog=DpiDialog(new Form{Text="TaskTrace · 更新前检查",Size=new System.Drawing.Size(590,310),MinimumSize=new System.Drawing.Size(500,280),Font=Font,Icon=Icon,TopMost=TopMost,StartPosition=FormStartPosition.CenterParent,ShowInTaskbar=true})) {
+    DialogResult ShowUnsavedUpdateDialog(List<string> labels,bool exiting) {
+        string action=exiting?"退出":"更新";
+        using(var dialog=DpiDialog(new Form{Text="TaskTrace · "+action+"前检查",Size=new System.Drawing.Size(590,310),MinimumSize=new System.Drawing.Size(500,280),Font=Font,Icon=Icon,TopMost=TopMost,StartPosition=FormStartPosition.CenterParent,ShowInTaskbar=true})) {
             var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(16),ColumnCount=1,RowCount=3};
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute,66));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.Absolute,48));
-            var heading=new Label{Dock=DockStyle.Fill,Text="检测到尚未保存的内容。请选择如何继续更新：",Font=new System.Drawing.Font(Font,System.Drawing.FontStyle.Bold),TextAlign=System.Drawing.ContentAlignment.MiddleLeft};
+            var heading=new Label{Dock=DockStyle.Fill,Text="检测到尚未保存的内容。请选择如何继续"+action+"：",Font=new System.Drawing.Font(Font,System.Drawing.FontStyle.Bold),TextAlign=System.Drawing.ContentAlignment.MiddleLeft};
             var details=new TextBox{Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,BackColor=System.Drawing.SystemColors.Window,Text=String.Join("\r\n",labels.Select(label=>"• "+label)),AccessibleName="尚未保存的内容"};
             var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.RightToLeft,WrapContents=false};
-            var save=new Button{Text="保存后更新",AutoSize=true,DialogResult=DialogResult.Yes};var cancel=new Button{Text="取消更新",AutoSize=true,DialogResult=DialogResult.Cancel};var force=new Button{Text="强制更新",AutoSize=true,DialogResult=DialogResult.Ignore};
+            var save=new Button{Text="保存后"+action,AutoSize=true,DialogResult=DialogResult.Yes};var cancel=new Button{Text="取消"+action,AutoSize=true,DialogResult=DialogResult.Cancel};var force=new Button{Text=exiting?"不保存并退出":"强制更新",AutoSize=true,DialogResult=DialogResult.Ignore};
             actions.Controls.Add(save);actions.Controls.Add(cancel);actions.Controls.Add(force);layout.Controls.Add(heading);layout.Controls.Add(details);layout.Controls.Add(actions);dialog.Controls.Add(layout);dialog.AcceptButton=save;dialog.CancelButton=cancel;
             return dialog.ShowDialog(Form.ActiveForm??this);
         }

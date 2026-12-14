@@ -253,7 +253,7 @@ internal sealed partial class FloatingWindow : Form {
         });
         InitializeTeamSyncMenu(menu);
         InitializeUpdates(menu);
-        menu.Items.Add("退出 TaskTrace", null, delegate { allowExit = true; Close(); }); tray.ContextMenuStrip = menu;
+        InitializeTrayExit(menu); tray.ContextMenuStrip = menu;
         InitializeSimpleModeRecovery(menu);
         InitializeCaptionSettings();
         InitializeAutoRefresh();
@@ -269,6 +269,26 @@ internal sealed partial class FloatingWindow : Form {
             }
             closing = true; timer.Stop(); quickAlarms.Dispose(); DisposeReminders(); SaveSimpleMode(); SaveBounds(); tray.Visible = false;
         };
+    }
+    bool trayExitPending;
+    void InitializeTrayExit(ContextMenuStrip menu) {
+        menu.Items.Add("退出 TaskTrace",null,async delegate {
+            if(trayExitPending || closing || IsDisposed)return;
+            trayExitPending=true;
+            try {
+                // Progress and outstanding editors have independent taskbar windows.
+                // Closing the main message loop never calls their FormClosing guards.
+                var discard=await PrepareUnsavedContentForUpdate(true);
+                if(discard==null || closing || IsDisposed)return;
+                FormClosedEventHandler confirmed=delegate {
+                    foreach(var drop in discard)try{drop();}catch(Exception e){FloatingRuntimeErrors.Report(e,"清理草稿");}
+                };
+                // A failed quick-memo save can still cancel this close.
+                FormClosed+=confirmed;
+                try {allowExit=true;Close();}
+                finally {FormClosed-=confirmed;if(!IsDisposed && !closing)allowExit=false;}
+            } finally {trayExitPending=false;}
+        });
     }
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
     protected override void WndProc(ref Message message) {
@@ -1231,7 +1251,8 @@ internal sealed partial class FloatingWindow : Form {
                     if(descriptionSaved && await saveAllDrafts()){closeAfterSave=true;dialog.Close();}
                     else {feedback.Text="窗口已保留，请检查后重试。"+feedback.Text;autoTimer.Start();}
                 };
-                using(var updateRegistration=RegisterUnsavedUpdateEditor("任务名、任务描述或每日进展编辑窗口",delegate{if(loadingDay || switchingDay || savingDrafts)return true;stash();return taskName.Dirty || drafts.Count>0 || descriptionDirty();},async delegate{if(loadingDay || switchingDay || savingDrafts || preparingProgressSave || submitting || descriptionSaving || taskName.Saving)return false;stash();bool nameSaved=!taskName.Dirty || await taskName.Save();bool descriptionSaved=nameSaved && (!descriptionDirty() || await writeDescription());return descriptionSaved && await saveAllDrafts();},discardTaskEditorChanges))
+                using(var updateRegistration=RegisterUnsavedUpdateEditor("任务名、任务描述或每日进展编辑窗口",delegate{if(loadingDay || switchingDay || savingDrafts)return true;stash();return taskName.Dirty || drafts.Count>0 || descriptionDirty();},async delegate{if(loadingDay || switchingDay || savingDrafts || preparingProgressSave || submitting || descriptionSaving || taskName.Saving)return false;stash();bool nameSaved=!taskName.Dirty || await taskName.Save();bool descriptionSaved=nameSaved && (!descriptionDirty() || await writeDescription());return descriptionSaved && await saveAllDrafts();},discardTaskEditorChanges,
+                    ()=>loadingDay || switchingDay || savingDrafts || preparingProgressSave || submitting || descriptionSaving || taskName.Saving))
                 try{editorEntry.Attach(dialog);await ShowEditorWindowAsync(dialog,this);if(verificationError!=null)throw verificationError;}finally{autoTimer.Stop();autoTimer.Dispose();}
                 if(taskDeleted){await LoadTasks();status.Text="任务已删除，可按 Ctrl+Z 撤销。";}
             }
