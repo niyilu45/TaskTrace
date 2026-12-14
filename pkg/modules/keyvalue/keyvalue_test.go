@@ -19,6 +19,7 @@ package keyvalue
 import (
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"code.vikunja.io/api/pkg/modules/keyvalue/memory"
@@ -172,18 +173,23 @@ func TestPutWithTTL(t *testing.T) {
 		store = memory.NewStorage()
 		require.NoError(t, PutWithTTL("foo", "bar", time.Nanosecond))
 
-		_, exists, err := Get("foo")
-		require.NoError(t, err)
-		assert.False(t, exists)
+		// The Windows monotonic clock may not tick between Put and Get.
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			_, exists, err := Get("foo")
+			assert.NoError(c, err)
+			assert.False(c, exists)
+		}, time.Second, time.Millisecond)
 	})
 	t.Run("expired keys are not listed", func(t *testing.T) {
 		store = memory.NewStorage()
 		require.NoError(t, PutWithTTL("prefix_expired", "bar", time.Nanosecond))
 		require.NoError(t, PutWithTTL("prefix_valid", "bar", time.Minute))
 
-		keys, err := ListKeys("prefix_")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"prefix_valid"}, keys)
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			keys, err := ListKeys("prefix_")
+			assert.NoError(c, err)
+			assert.Equal(c, []string{"prefix_valid"}, keys)
+		}, time.Second, time.Millisecond)
 	})
 	t.Run("put clears an existing ttl", func(t *testing.T) {
 		store = memory.NewStorage()
@@ -196,13 +202,16 @@ func TestPutWithTTL(t *testing.T) {
 		assert.Equal(t, "baz", val)
 	})
 	t.Run("incrementing after ttl expiry starts fresh", func(t *testing.T) {
-		store = memory.NewStorage()
-		require.NoError(t, PutWithTTL("c", int64(5), time.Nanosecond))
-		require.NoError(t, IncrBy("c", 1))
+		synctest.Test(t, func(t *testing.T) {
+			store = memory.NewStorage()
+			require.NoError(t, PutWithTTL("c", int64(5), time.Second))
+			time.Sleep(2 * time.Second)
+			require.NoError(t, IncrBy("c", 1))
 
-		val, exists, err := Get("c")
-		require.NoError(t, err)
-		assert.True(t, exists)
-		assert.Equal(t, int64(1), val)
+			val, exists, err := Get("c")
+			require.NoError(t, err)
+			assert.True(t, exists)
+			assert.Equal(t, int64(1), val)
+		})
 	})
 }

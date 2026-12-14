@@ -10,6 +10,7 @@
 - id: 2
   title: 'task #2 done'
   done: true
+  status: done
   created_by_id: 1
   project_id: 1
   index: 2
@@ -316,6 +317,7 @@
 - id: 38
   title: 'task #37 done with due date'
   done: true
+  status: done
   created_by_id: 1
   project_id: 22
   index: 2

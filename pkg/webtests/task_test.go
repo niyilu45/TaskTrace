@@ -17,8 +17,10 @@
 package webtests
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/models"
@@ -142,10 +144,14 @@ func TestTask(t *testing.T) {
 			t.Run("Reminders", func(t *testing.T) {
 				rec, err := testHandler.testUpdateWithUser(nil, map[string]string{"projecttask": "1"}, `{"reminders": [{"reminder": "2020-02-10T10:00:00Z"},{"reminder": "2020-02-11T10:00:00Z"}]}`)
 				require.NoError(t, err)
-				assert.Contains(t, rec.Body.String(), `"reminders":[`)
-				assert.Contains(t, rec.Body.String(), `{"reminder":"2020-02-10T10:00:00Z"`)
-				assert.Contains(t, rec.Body.String(), `{"reminder":"2020-02-11T10:00:00Z"`)
-				assert.NotContains(t, rec.Body.String(), `"reminders":null`)
+				var task models.Task
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &task))
+				var reminders []string
+				for _, reminder := range task.Reminders {
+					require.NotNil(t, reminder)
+					reminders = append(reminders, reminder.Reminder.Format(time.RFC3339))
+				}
+				assert.ElementsMatch(t, []string{"2020-02-10T10:00:00Z", "2020-02-11T10:00:00Z"}, reminders)
 			})
 			t.Run("Reminders unset to empty array", func(t *testing.T) {
 				rec, err := testHandler.testUpdateWithUser(nil, map[string]string{"projecttask": "27"}, `{"reminders": []}`)

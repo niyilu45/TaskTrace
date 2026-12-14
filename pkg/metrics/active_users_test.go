@@ -48,7 +48,7 @@ func TestActiveUsers(t *testing.T) {
 	require.NoError(t, keyvalue.PutWithTTL(activeUsersKeyPrefix+"3", time.Now(), time.Nanosecond))
 	require.NoError(t, SetLinkShareActive(&testAuth{id: 1}))
 
-	assert.Equal(t, 2, countActive(activeUsersKeyPrefix))
+	require.Eventually(t, func() bool { return countActive(activeUsersKeyPrefix) == 2 }, time.Second, time.Millisecond)
 	assert.Equal(t, 1, countActive(activeLinkSharesKeyPrefix))
 
 	keys, err := keyvalue.ListKeys(activeUsersKeyPrefix)
@@ -79,5 +79,5 @@ func TestActiveUsersConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	assert.Equal(t, 50, countActive(activeUsersKeyPrefix))
+	require.Eventually(t, func() bool { return countActive(activeUsersKeyPrefix) == 50 }, time.Second, time.Millisecond)
 }

@@ -1898,6 +1898,19 @@ func TestTaskCollection_ReadAll(t *testing.T) {
 					assert.NotEqual(t, int64(51), task.ID, "the soft-deleted task 51 must never appear in any result")
 				}
 			}
+			// The fixtures predate the status column. Assert the explicit
+			// state for each returned task as well as its related tasks.
+			for _, expected := range tt.want {
+				expected.Status = TaskStatusTodo
+				if expected.Done {
+					expected.Status = TaskStatusDone
+				}
+				for _, related := range expected.RelatedTasks {
+					for _, task := range related {
+						task.Status = TaskStatusTodo
+					}
+				}
+			}
 			if diff, equal := messagediff.PrettyDiff(tt.want, got); !equal {
 				var is bool
 				var gotTasks []*Task

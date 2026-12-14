@@ -36,6 +36,12 @@ func TestMain(m *testing.M) {
 }
 
 func Test_resolveDatabasePath(t *testing.T) {
+	base := t.TempDir()
+	execDir := filepath.Join(base, "opt", "vikunja")
+	root := filepath.Join(base, "var", "lib", "vikunja")
+	userDir := filepath.Join(base, "home", "user", ".local", "share", "vikunja")
+	absoluteDB := filepath.Join(base, "data", "mydb.db")
+
 	mockUserDataDir := func(path string) func() (string, error) {
 		return func() (string, error) {
 			return path, nil
@@ -57,117 +63,117 @@ func Test_resolveDatabasePath(t *testing.T) {
 			name: "memory database",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "memory",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
+			userDataDir: mockUserDataDir(userDir),
 			expected:    "memory",
 		},
 
 		{
 			name: "absolute path should be used as-is",
 			cfg: DatabasePathConfig{
-				ConfiguredPath: "/var/lib/vikunja/vikunja.db",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				ConfiguredPath: filepath.Join(root, "vikunja.db"),
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/var/lib/vikunja/vikunja.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    filepath.Join(root, "vikunja.db"),
 		},
 		{
 			name: "absolute path with different rootpath still used as-is",
 			cfg: DatabasePathConfig{
-				ConfiguredPath: "/data/mydb.db",
-				RootPath:       "/custom/path",
-				ExecutablePath: "/opt/vikunja",
+				ConfiguredPath: absoluteDB,
+				RootPath:       filepath.Join(base, "custom", "path"),
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/data/mydb.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    absoluteDB,
 		},
 
 		{
 			name: "relative path with explicit rootpath",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "vikunja.db",
-				RootPath:       "/var/lib/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       root,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/var/lib/vikunja/vikunja.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    filepath.Join(root, "vikunja.db"),
 		},
 		{
 			name: "relative subdirectory path with explicit rootpath",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "data/vikunja.db",
-				RootPath:       "/var/lib/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       root,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/var/lib/vikunja/data/vikunja.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    filepath.Join(root, "data", "vikunja.db"),
 		},
 
 		{
 			name: "relative path with default rootpath uses user data dir",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "vikunja.db",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/home/user/.local/share/vikunja/vikunja.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    filepath.Join(userDir, "vikunja.db"),
 		},
 
 		{
 			name: "os.Executable failure falls back to user data dir",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "vikunja.db",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/home/user/.local/share/vikunja/vikunja.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    filepath.Join(userDir, "vikunja.db"),
 		},
 
 		{
 			name: "falls back to rootpath when userDataDir fails",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "vikunja.db",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
 			userDataDir: mockUserDataDirError,
-			expected:    "/opt/vikunja/vikunja.db",
+			expected:    filepath.Join(execDir, "vikunja.db"),
 		},
 
 		{
 			name: "empty configured path with explicit rootpath",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "",
-				RootPath:       "/var/lib/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       root,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/var/lib/vikunja",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    root,
 		},
 		{
 			name: "empty configured path with default rootpath",
 			cfg: DatabasePathConfig{
 				ConfiguredPath: "",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/home/user/.local/share/vikunja",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    userDir,
 		},
 		{
 			name: "path with dots normalized",
 			cfg: DatabasePathConfig{
-				ConfiguredPath: "/var/lib/vikunja/../vikunja/./db.db",
-				RootPath:       "/opt/vikunja",
-				ExecutablePath: "/opt/vikunja",
+				ConfiguredPath: root + filepath.FromSlash("/../vikunja/./db.db"),
+				RootPath:       execDir,
+				ExecutablePath: execDir,
 			},
-			userDataDir: mockUserDataDir("/home/user/.local/share/vikunja"),
-			expected:    "/var/lib/vikunja/db.db",
+			userDataDir: mockUserDataDir(userDir),
+			expected:    filepath.Join(root, "db.db"),
 		},
 	}
 
@@ -187,17 +193,21 @@ func Test_resolveDatabasePath(t *testing.T) {
 }
 
 func Test_resolveDatabasePath_Integration(t *testing.T) {
+	base := t.TempDir()
+	mockExecDir := filepath.Join(base, "opt", "vikunja")
+	customDir := filepath.Join(base, "custom", "path")
+
 	t.Run("with explicitly configured rootpath", func(t *testing.T) {
 		cfg := DatabasePathConfig{
 			ConfiguredPath: "vikunja.db",
-			RootPath:       "/custom/path",
-			ExecutablePath: "/opt/vikunja",
+			RootPath:       customDir,
+			ExecutablePath: mockExecDir,
 		}
 
 		result, err := resolveDatabasePath(cfg, resolveUserDataDir)
 		require.NoError(t, err)
 
-		expected := filepath.Join("/custom/path", "vikunja.db")
+		expected := filepath.Join(customDir, "vikunja.db")
 		assert.Equal(t, expected, result)
 	})
 
@@ -236,14 +246,14 @@ func Test_resolveDatabasePath_Integration(t *testing.T) {
 	t.Run("with subdirectory path", func(t *testing.T) {
 		cfg := DatabasePathConfig{
 			ConfiguredPath: "data/vikunja.db",
-			RootPath:       "/custom/path",
-			ExecutablePath: "/opt/vikunja",
+			RootPath:       customDir,
+			ExecutablePath: mockExecDir,
 		}
 
 		result, err := resolveDatabasePath(cfg, resolveUserDataDir)
 		require.NoError(t, err)
 
-		expected := filepath.Join("/custom/path", "data", "vikunja.db")
+		expected := filepath.Join(customDir, "data", "vikunja.db")
 		assert.Equal(t, expected, result)
 	})
 }

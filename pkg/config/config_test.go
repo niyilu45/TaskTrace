@@ -113,7 +113,9 @@ func TestResolvePath(t *testing.T) {
 	// Save and restore rootpath
 	original := ServiceRootpath.GetString()
 	defer ServiceRootpath.Set(original)
-	ServiceRootpath.Set("/var/lib/vikunja")
+	root := t.TempDir()
+	ServiceRootpath.Set(root)
+	absolute := filepath.Join(t.TempDir(), "config.yml")
 
 	tests := []struct {
 		name     string
@@ -122,23 +124,23 @@ func TestResolvePath(t *testing.T) {
 	}{
 		{
 			name:     "absolute path returned as-is",
-			input:    "/etc/vikunja/config.yml",
-			expected: "/etc/vikunja/config.yml",
+			input:    absolute,
+			expected: absolute,
 		},
 		{
 			name:     "relative path joined with rootpath",
 			input:    "files",
-			expected: "/var/lib/vikunja/files",
+			expected: filepath.Join(root, "files"),
 		},
 		{
 			name:     "relative subdir path joined with rootpath",
 			input:    "data/vikunja.db",
-			expected: "/var/lib/vikunja/data/vikunja.db",
+			expected: filepath.Join(root, "data", "vikunja.db"),
 		},
 		{
 			name:     "empty string returns rootpath",
 			input:    "",
-			expected: "/var/lib/vikunja",
+			expected: root,
 		},
 	}
 
