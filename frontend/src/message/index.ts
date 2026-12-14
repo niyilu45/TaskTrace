@@ -6,6 +6,7 @@ export function getErrorText(r): string {
 	const status = r?.reason?.response?.status ?? r?.response?.status ?? data?.status
 	const detailsText = [data?.detail, data?.message, ...(Array.isArray(data?.errors) ? data.errors.map((item: {message?: string} | null) => item?.message) : [])].filter(Boolean).join(' ')
 	const needsAdministrator = /windows administrator authorization required|需要.*管理员授权/i.test(detailsText)
+	if (detailsText && ((status === 403 && data?.code === 4036) || (status === 503 && data?.code === 5033))) return detailsText
 	if (status === 403 && !needsAdministrator) {
 		return '操作失败：当前账户没有相应的读写权限。请联系任务所属人检查任务或遗留事项的权限；权限更新后可直接重试。'
 	}

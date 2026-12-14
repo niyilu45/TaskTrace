@@ -1,5 +1,6 @@
 import {onScopeDispose, watch} from 'vue'
 import {useWebSocket} from './useWebSocket'
+import {invalidateTaskHistory} from '@/helpers/sharedOutstanding'
 
 import {TASKTRACE_LOCAL_TASK_CHANGES, type TasktraceTaskChange} from '@/helpers/tasktraceTaskEvents'
 export type {TasktraceTaskChange} from '@/helpers/tasktraceTaskEvents'
@@ -17,7 +18,6 @@ export function useTasktraceTaskChanges(
 	let running = false
 	let disposed = false
 	let timer: ReturnType<typeof setTimeout> | undefined
-	let wasAuthenticated = authenticated.value
 	function schedule(delay = 350) {
 		if (disposed || !pending || running || timer || blocked() || document.hidden) return
 		timer = setTimeout(() => { timer = undefined; void flush() }, delay)
@@ -43,6 +43,9 @@ export function useTasktraceTaskChanges(
 	}
 	function enqueue(change?: TasktraceTaskChange) {
 		if (!change || !matches(change)) return
+		// Never let the post-commit read join an older in-flight history request.
+		invalidateTaskHistory(change.task_id)
+		if (change.related_task_id) invalidateTaskHistory(change.related_task_id)
 		changes.set(`${change.task_id}:${change.related_task_id || 0}`, change)
 		pending = true
 		schedule()
@@ -55,8 +58,12 @@ export function useTasktraceTaskChanges(
 	window.addEventListener(TASKTRACE_LOCAL_TASK_CHANGES, localChanges)
 	watch(blocked, () => schedule())
 	watch(authenticated, value => {
-		if (value && wasAuthenticated) { pending = true; fullRefresh = true; schedule() }
-		if (value) wasAuthenticated = true
+		// This view may have mounted while the socket was already offline.
+		if (!value) return
+		invalidateTaskHistory()
+		pending = true
+		fullRefresh = true
+		schedule()
 	})
 	const visible = () => schedule()
 	document.addEventListener('visibilitychange', visible)

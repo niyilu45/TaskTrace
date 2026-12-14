@@ -27,6 +27,20 @@ func (ErrTaskTraceTeamFileBusy) HTTPError() web.HTTPError {
 	return web.HTTPError{HTTPCode: http.StatusServiceUnavailable, Code: 5032, Message: "协作数据文件正被其他程序占用，请稍后重试。"}
 }
 
+// Failure to read a shared manifest is not a decision to revoke permission.
+// The caller can retry the same edit after repairing the network connection.
+type ErrTaskTraceTeamUnavailable struct{ cause error }
+
+func (e ErrTaskTraceTeamUnavailable) Error() string {
+	return "cannot read collaboration permissions: " + e.cause.Error()
+}
+func (e ErrTaskTraceTeamUnavailable) Unwrap() error { return e.cause }
+
+//nolint:gosmopolitan // The local clients display this message directly.
+func (ErrTaskTraceTeamUnavailable) HTTPError() web.HTTPError {
+	return web.HTTPError{HTTPCode: http.StatusServiceUnavailable, Code: 5033, Message: "无法读取 teamData 的协作权限，请检查局域网连接、共享目录及文件访问权限，恢复后再保存。"}
+}
+
 func taskTraceTeamReadFile(path string) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		data, err := os.ReadFile(path)
@@ -42,5 +56,24 @@ func taskTraceTeamReadFile(path string) ([]byte, error) {
 			return nil, ErrTaskTraceTeamFileBusy{cause: err}
 		}
 		time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
+	}
+}
+
+// A Windows reader can allow concurrent reads but deny replacement of the
+// destination until it closes. Retry the same fully written file, never
+// delete the previous copy or expose a partially written replacement.
+// Keep the wait short because a sync may hold the SQLite writer.
+func taskTraceTeamReplaceFile(temp, destination string) error {
+	delays := [...]time.Duration{20, 40, 80, 160}
+	for attempt := 0; ; attempt++ {
+		err := os.Rename(temp, destination)
+		if err == nil || runtime.GOOS != "windows" || attempt == len(delays) {
+			return err
+		}
+		// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+		if !errors.Is(err, syscall.Errno(5)) && !errors.Is(err, syscall.Errno(32)) && !errors.Is(err, syscall.Errno(33)) {
+			return err
+		}
+		time.Sleep(delays[attempt] * time.Millisecond)
 	}
 }

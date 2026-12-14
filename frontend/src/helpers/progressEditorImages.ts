@@ -2,7 +2,7 @@ import {taskAttachmentsUpload} from '@/client/generated'
 import type {IAttachment} from '@/modelTypes/IAttachment'
 import {dataUrlAsFile, fileAsDataUrl} from '@/helpers/tasktraceDraftCache'
 import {deduplicateHtmlImages} from '@/helpers/tasktraceImages'
-import {taskSaveStatus, withTaskSaveDeadline} from './taskSave'
+import {taskSaveProblem, withTaskSaveDeadline} from './taskSave'
 
 export const PROGRESS_IMAGE_PREFIX = 'tasktrace-progress-'
 
@@ -51,10 +51,10 @@ async function uploadProgressFile(taskId: number, file: File) {
 			const error = new Error(`附件上传未完成。${reason}`)
 			throw databaseBusy.test(reason) ? Object.assign(error, {status: 503}) : error
 		} catch (cause) {
-			const details = cause as {detail?: string, message?: string} | null
+			const {status, code, detail} = taskSaveProblem(cause)
 			// A database rejection confirms that the attachment was not saved.
 			// Ambiguous network failures are left for the user to review.
-			if (attempt > 0 || taskSaveStatus(cause) !== 503 || !databaseBusy.test(details?.detail || details?.message || '')) throw cause
+			if (attempt > 0 || status !== 503 || code === 5033 || !databaseBusy.test(detail)) throw cause
 			await new Promise(resolve => setTimeout(resolve, 120))
 		}
 	}

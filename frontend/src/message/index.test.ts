@@ -93,6 +93,12 @@ describe('getErrorText', () => {
 })
 
 describe('permission failure messages', () => {
+	it('preserves the specific outstanding-item permission denial instead of a general task restriction', () => {
+		const problem = {status: 403, code: 4036, detail: '这条遗留事项为只读，无法修改。'}
+		expect(getErrorText(problem)).toBe(problem.detail)
+		expect(getErrorText({response: {status: 403, data: problem}})).toBe(problem.detail)
+	})
+
 	it('explains a shared-task write denial', () => {
 		expect(getErrorText({status: 403, detail: 'forbidden'})).toContain('读写权限')
 		expect(getErrorText({response: {status: 403, data: {detail: 'forbidden'}}})).toContain('任务所属人')

@@ -185,6 +185,62 @@ func taskTraceTeamCan(manifest *TaskTraceTeamManifest, nodeID, outstandingID, us
 // wait on taskTraceTeamMu: collaboration sync may be blocked on a slow network
 // share, and ordinary task saves still need a bounded permission decision.
 func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.Session) (bool, error) {
+	return taskTraceTeamCheckLocalWrite(a, taskID, nil, sessions...)
+}
+
+// Capture the item rules from the very same manifest as the task decision.
+// Do not cache these between requests: a member may be granted or lose access
+// while an editor remains open.
+type taskTraceTeamWriteAccess struct {
+	shared        bool
+	owner         bool
+	readOnly      map[string]bool
+	writableItems map[string]bool
+}
+
+// Read only the authorization fields. Completion files, accepted fields and
+// potentially large histories in Base are not needed to check a local write.
+func taskTraceTeamReadWriteAccess(binding *TaskTraceTeamBinding, actor string, manifest *TaskTraceTeamManifest) (bool, error) {
+	var rules struct {
+		ShareID     string                                     `json:"share_id"`
+		RootNode    string                                     `json:"root_node"`
+		Owner       string                                     `json:"owner"`
+		Members     []string                                   `json:"members"`
+		Permissions map[string][]TaskTraceTeamMemberPermission `json:"permissions"`
+		TokenHash   string                                     `json:"token_hash"`
+	}
+	path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
+	if err := taskTraceTeamReadJSON(path, &rules); err != nil {
+		var busy ErrTaskTraceTeamFileBusy
+		if errors.As(err, &busy) {
+			return false, fmt.Errorf("read collaboration permissions: %w", err)
+		}
+		return false, ErrTaskTraceTeamUnavailable{cause: err}
+	}
+	if rules.ShareID != binding.ShareID ||
+		(binding.Secret != "" && rules.TokenHash != taskTraceTeamTokenHash(binding.Secret)) ||
+		!taskTraceTeamContainsMember(rules.Members, actor) {
+		return false, nil
+	}
+	manifest.RootNode, manifest.Owner = rules.RootNode, rules.Owner
+	manifest.Members, manifest.Permissions = rules.Members, rules.Permissions
+	return true, nil
+}
+
+// Prefer a task's own binding over its local placement. A newly added task
+// may only be discoverable through a mapped ancestor.
+func taskTraceTeamDirectBinding(bindings []TaskTraceTeamBinding, taskID int64) (*TaskTraceTeamBinding, string) {
+	for i := range bindings {
+		candidate := &bindings[i]
+		node := taskTraceTeamNodeForTask(candidate, taskID)
+		if node != "" || taskID == candidate.RootTaskID {
+			return candidate, node
+		}
+	}
+	return nil, ""
+}
+
+func taskTraceTeamCheckLocalWrite(a web.Auth, taskID int64, access *taskTraceTeamWriteAccess, sessions ...*xorm.Session) (bool, error) {
 	if !taskTraceTeamEnabled() {
 		return true, nil
 	}
@@ -208,6 +264,10 @@ func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.
 		defer s.Close()
 	}
 
+	return state.canWriteTaskPath(s, taskID, u.Username, access)
+}
+
+func (state *taskTraceTeamState) canWriteTaskPath(s *xorm.Session, taskID int64, username string, access *taskTraceTeamWriteAccess) (bool, error) {
 	var binding *TaskTraceTeamBinding
 	var manifest TaskTraceTeamManifest
 	visited := make(map[int64]bool, MaxTaskHierarchyDepth)
@@ -219,29 +279,27 @@ func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.
 
 		var nodeID string
 		if binding == nil {
-			// Prefer a task's own binding over its local placement. A newly
-			// added task may only be discoverable through a mapped ancestor.
-			for i := range state.Bindings {
-				candidate := &state.Bindings[i]
-				nodeID = taskTraceTeamNodeForTask(candidate, taskID)
-				if nodeID != "" || taskID == candidate.RootTaskID {
-					binding = candidate
-					break
-				}
-			}
+			binding, nodeID = taskTraceTeamDirectBinding(state.Bindings, taskID)
 			if binding != nil {
 				// The local binding continues to grant the owner's access
 				// while the network share is reconnecting.
-				if taskTraceTeamMembersEqual(binding.Owner, u.Username) {
+				owner := taskTraceTeamMembersEqual(binding.Owner, username)
+				if access != nil && level == 0 && nodeID != "" {
+					access.shared = true
+					access.owner = owner
+				}
+				if owner {
 					return true, nil
 				}
-				manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
-				if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
-					var busy ErrTaskTraceTeamFileBusy
-					if errors.As(err, &busy) {
-						return false, fmt.Errorf("read collaboration permissions: %w", err)
+				member, err := taskTraceTeamReadWriteAccess(binding, username, &manifest)
+				if err != nil || !member {
+					return false, err
+				}
+				if access != nil && level == 0 {
+					if nodeID == "" && taskID == binding.RootTaskID {
+						nodeID = manifest.RootNode
 					}
-					return false, nil
+					access.collectItemRules(&manifest, nodeID, username)
 				}
 			}
 		} else {
@@ -251,10 +309,10 @@ func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.
 			if nodeID == "" {
 				nodeID = manifest.RootNode
 			}
-			return taskTraceTeamCan(&manifest, nodeID, "", u.Username, true), nil
+			return taskTraceTeamCan(&manifest, nodeID, "", username, true), nil
 		}
 		if _, explicit := manifest.Permissions[nodeID]; nodeID != "" && explicit {
-			return taskTraceTeamCan(&manifest, nodeID, "", u.Username, true), nil
+			return taskTraceTeamCan(&manifest, nodeID, "", username, true), nil
 		}
 
 		var parents []taskTraceTeamPermissionParentRow
@@ -335,29 +393,28 @@ func taskTraceTeamUnsharedParentPaths(s *xorm.Session, taskID int64, bindings []
 	return len(pending) == 0, nil
 }
 
-// taskTraceTeamOwnsLocalTask reports whether the authenticated user owns the
-// collaboration binding containing taskID. The local binding remains
-// authoritative while teamData is temporarily unavailable.
-func taskTraceTeamOwnsLocalTask(a web.Auth, taskID int64) (bool, error) {
-	if !taskTraceTeamEnabled() {
-		return false, nil
-	}
-	u, err := user.GetFromAuth(a)
-	if err != nil {
-		return false, nil
-	}
-	state, err := taskTraceTeamLoadState()
-	if err != nil {
-		return false, err
-	}
-	for index := range state.Bindings {
-		binding := &state.Bindings[index]
-		if taskTraceTeamNodeForTask(binding, taskID) == "" {
+func (access *taskTraceTeamWriteAccess) collectItemRules(manifest *TaskTraceTeamManifest, node, actor string) {
+	prefix := node + taskTraceTeamOutstandingPermissionSeparator
+	itemOnly := taskTraceTeamCan(manifest, node, "", actor, false) && !taskTraceTeamCan(manifest, node, "", actor, true)
+	for key := range manifest.Permissions {
+		id, match := strings.CutPrefix(key, prefix)
+		if !match || id == "" {
 			continue
 		}
-		return taskTraceTeamMembersEqual(binding.Owner, u.Username), nil
+		if taskTraceTeamCan(manifest, node, id, actor, true) {
+			if itemOnly {
+				if access.writableItems == nil {
+					access.writableItems = make(map[string]bool)
+				}
+				access.writableItems[id] = true
+			}
+			continue
+		}
+		if access.readOnly == nil {
+			access.readOnly = make(map[string]bool)
+		}
+		access.readOnly[id] = true
 	}
-	return false, nil
 }
 
 func taskTraceTeamReconcileManifestPermissions(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, snapshot TaskTraceTeamSnapshot, actor string) (bool, error) {

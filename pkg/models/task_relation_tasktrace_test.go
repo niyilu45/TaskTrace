@@ -65,7 +65,7 @@ func TestTaskRelationImportedCollaborationSubtaskPermissions(t *testing.T) {
 			require.False(t, allowed, "revoked write access is effective without restarting")
 			require.NoError(t, os.Remove(manifestPath))
 			allowed, err = relation.CanCreate(s, actor)
-			require.NoError(t, err)
+			require.ErrorAs(t, err, &ErrTaskTraceTeamUnavailable{})
 			require.False(t, allowed, "an offline shared parent cannot silently fall back to local project ownership")
 		})
 	}

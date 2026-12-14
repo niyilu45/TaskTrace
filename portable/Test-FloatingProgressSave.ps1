@@ -38,6 +38,8 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
     internal bool LoseNextOutstandingReply;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
+    internal int OfflineAttempts;
+    internal bool ShareOffline;
     internal bool BusyNextProgress,BusyNextImage,ExpireNextImage,FailNextDownload;
     internal int DownloadAttempts,TaskReads;
     internal bool ExpireDownload,BusyDownload;
@@ -113,6 +115,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 if(HangNextWrite){HangNextWrite=false;try{await Task.Delay(Timeout.Infinite,cancellation);}catch(OperationCanceledException){CancelledWrites++;throw;}}
                 var payload=json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync());
                 string html=Convert.ToString(payload["comment"]);
+                if(ShareOffline) {
+                    OfflineAttempts++;
+                    return Reply(new {code=5033,detail="teamData offline"},HttpStatusCode.ServiceUnavailable);
+                }
                 bool daily=html.Contains("每日进展");
                 if(daily) {
                     DailyAttempts++;
@@ -1020,6 +1026,24 @@ internal sealed partial class FloatingWindow {
         }
         Console.WriteLine("PASS guarded first entry and shared append preserve unseen revisions until explicitly reviewed.");
     }
+    async Task TestDisconnectedShare(ProgressSaveHttp fake) {
+        fake.ShareOffline=true;
+        try {
+            var list=ReadShared(fake.Notes(69));
+            list.Items.Add(new PendingItem{Id="unsent",Html="保留草稿",Priority=4});
+            bool failed=false;
+            try {await WriteShared(69,list);}
+            catch(FloatingApiException error) {failed=error.Code==5033 && error.Message.Contains("teamData");}
+            SaveCheck(failed && fake.OfflineAttempts==1 && list.Items.Count==1 && fake.Notes(69).Count==0,
+                "Disconnected checklist was retried, lost the draft, or reported the wrong reason");
+            failed=false;
+            try {await SaveProgressComment(69,0,"<h3>每日进展</h3><p>offline</p>",true);}
+            catch(FloatingApiException error) {failed=error.Code==5033 && error.Message.Contains("teamData");}
+            SaveCheck(failed && fake.OfflineAttempts==2 && fake.Notes(69).Count==0,
+                "Disconnected progress was retried or reported the wrong reason");
+        } finally {fake.ShareOffline=false;}
+        Console.WriteLine("PASS offline share preserves drafts and avoids repeated permission requests.");
+    }
     async Task TestListVersionConflict(ProgressSaveHttp fake) {
         var native=new PendingItem{Id="native-1",Html="本机新增",Priority=7};
         var web=new PendingItem{Id="web-1",Html="网页新增",Priority=5};
@@ -1061,6 +1085,7 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestFirstProgressAttempt(fake);
                     if(!baseline)await host.TestEditorContentSafety(fake);
                     if(!baseline)await host.TestListVersionConflict(fake);
+                    if(!baseline)await host.TestDisconnectedShare(fake);
                     if(!baseline)await host.TestProtectedProgressUpdate(fake);
                     if(!baseline)await host.TestGuardedProgressCreation(fake);
                 }

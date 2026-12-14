@@ -68,13 +68,14 @@ internal sealed partial class FloatingWindow {
                         if(response.StatusCode==HttpStatusCode.Unauthorized && !renewalRetried) {
                             renewalRetried=true;await RefreshDesktopSession(requestToken);continue;
                         }
-                        if(response.StatusCode==HttpStatusCode.ServiceUnavailable && !busyRetried) {
-                            busyRetried=true;await Task.Delay(180,SaveCancellation);continue;
-                        }
                         string responseBody=await response.Content.ReadAsStringAsync();
                         if(!response.IsSuccessStatusCode) {
-                            string reason=ApiFailureMessage(response.StatusCode,path,responseBody,"附件上传失败，当前输入已保留，请重试。");
-                            throw new FloatingApiException((int)response.StatusCode,"POST",path,reason);
+                            int errorCode;
+                            string reason=ApiFailureMessage(response.StatusCode,path,responseBody,"附件上传失败，当前输入已保留，请重试。",out errorCode);
+                            if(response.StatusCode==HttpStatusCode.ServiceUnavailable && errorCode!=5033 && !busyRetried) {
+                                busyRetried=true;await Task.Delay(180,SaveCancellation);continue;
+                            }
+                            throw new FloatingApiException((int)response.StatusCode,"POST",path,reason,code:errorCode);
                         }
                         return UploadedEditorAttachmentId(responseBody);
                     }

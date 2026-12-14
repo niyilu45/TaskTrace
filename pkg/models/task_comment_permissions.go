@@ -17,6 +17,8 @@
 package models
 
 import (
+	"net/http"
+
 	"code.vikunja.io/api/pkg/web"
 	"xorm.io/xorm"
 )
@@ -27,32 +29,100 @@ func (tc *TaskComment) CanRead(s *xorm.Session, a web.Auth) (bool, int, error) {
 	return t.CanRead(s, a)
 }
 
-func (tc *TaskComment) canUserModifyTaskComment(s *xorm.Session, a web.Auth, allowTeamOwner bool) (bool, error) {
+type errTaskTraceOutstandingReadOnly struct{}
+
+func (errTaskTraceOutstandingReadOnly) Error() string {
+	return "cannot change a read-only shared outstanding item"
+}
+
+//nolint:gosmopolitan // The local clients display this message directly.
+func (e errTaskTraceOutstandingReadOnly) HTTPError() web.HTTPError {
+	return web.HTTPError{HTTPCode: http.StatusForbidden, Code: 4036, Message: "要修改的遗留事项是只读的，请联系任务所属人开放该条目的写权限。"}
+}
+
+// An editor sends the entire checklist, even when changing only one item.
+// Match the sync format, which excludes personal priority and normalizes
+// historical completion metadata, before deciding if a protected item changed.
+func (access *taskTraceTeamWriteAccess) checkList(before, after string) error {
+	if (len(access.readOnly) == 0 && len(access.writableItems) == 0) || before == after {
+		return nil
+	}
+	oldItems, oldOrder := taskTraceTeamOutstandingItems(before)
+	newItems, newOrder := taskTraceTeamOutstandingItems(after)
+	protected := access.readOnly
+	if len(access.writableItems) > 0 {
+		protected = make(map[string]bool)
+		index := 0
+		for _, id := range oldOrder {
+			if !access.writableItems[id] {
+				protected[id] = true
+			}
+			if _, kept := newItems[id]; kept {
+				if index >= len(newOrder) || newOrder[index] != id {
+					return errTaskTraceOutstandingReadOnly{}
+				}
+				index++
+			}
+		}
+		if index != len(newOrder) {
+			return errTaskTraceOutstandingReadOnly{}
+		}
+	}
+	for id := range protected {
+		old, existed := oldItems[id]
+		next, exists := newItems[id]
+		if existed != exists {
+			return errTaskTraceOutstandingReadOnly{}
+		}
+		field := "outstanding:" + id
+		if old != next && taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, old) != taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, next) {
+			return errTaskTraceOutstandingReadOnly{}
+		}
+	}
+	return nil
+}
+
+func (tc *TaskComment) canUserModifyTaskComment(s *xorm.Session, a web.Auth, deleting bool) (bool, error) {
+	var access taskTraceTeamWriteAccess
 	t := Task{ID: tc.TaskID}
-	canWriteTask, err := t.CanWrite(s, a)
-	if err != nil {
-		return false, err
-	}
-	if !canWriteTask {
-		return false, nil
-	}
-
-	savedComment := &TaskComment{
-		ID:     tc.ID,
-		TaskID: tc.TaskID,
-	}
-	err = getTaskCommentSimple(s, savedComment)
-	if err != nil {
+	canWrite, err := t.canWriteWithAccess(s, a, &access)
+	if err != nil || (!canWrite && (deleting || len(access.writableItems) == 0)) {
 		return false, err
 	}
 
-	if a.GetID() == savedComment.AuthorID {
-		return true, nil
+	saved := &TaskComment{ID: tc.ID, TaskID: tc.TaskID}
+	if err := getTaskCommentSimple(s, saved); err != nil {
+		return false, err
 	}
-	if allowTeamOwner {
-		return taskTraceTeamOwnsLocalTask(a, savedComment.TaskID)
+
+	// Another writer may edit only the current shared list. This exception
+	// does not allow deleting comments or replacing the list with prose.
+	if !canWrite || (a.GetID() != saved.AuthorID && !access.owner) {
+		if deleting || !access.shared || !taskTraceTeamIsOutstanding(tc.Comment) {
+			return false, nil
+		}
+		current, err := taskTraceReadOutstanding(s, tc.TaskID)
+		if err != nil || current.comment == nil || current.comment.ID != tc.ID || !taskTraceTeamIsOutstanding(current.original) {
+			return false, err
+		}
 	}
-	return false, nil
+	if !canWrite {
+		// Item grants apply only to existing entries of the canonical list.
+		// Never accept a new list, free-form comment, or additional markup.
+		list, err := taskTraceParseOutstanding([]*TaskComment{tc})
+		if err != nil || list.comment == nil || taskTraceValidateItemIDs(list.items) != nil ||
+			taskTraceTeamCanonicalHTML(tc.Comment, nil) != taskTraceTeamCanonicalHTML(list.render(), nil) {
+			return false, err
+		}
+	}
+	next := tc.Comment
+	if deleting {
+		next = ""
+	}
+	if err := access.checkList(saved.Comment, next); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CanDelete checks if a user can delete a comment
@@ -64,50 +134,25 @@ func (tc *TaskComment) CanDelete(s *xorm.Session, a web.Auth) (bool, error) {
 
 // CanUpdate checks if a user can update a comment
 func (tc *TaskComment) CanUpdate(s *xorm.Session, a web.Auth) (bool, error) {
-	can, err := tc.canUserModifyTaskComment(s, a, true)
-	if err == nil && !can {
-		can, err = tc.canUpdateSharedOutstandingList(s, a)
-	}
+	can, err := tc.canUserModifyTaskComment(s, a, false)
 	tc.recordOutstandingActivity = can && err == nil
 	return can, err
 }
 
-// The current outstanding list is shared task state, rather than its original
-// author's personal comment. Never extend this exception to ordinary comments,
-// historical list snapshots, deleting comments, or converting a list to prose.
-func (tc *TaskComment) canUpdateSharedOutstandingList(s *xorm.Session, a web.Auth) (bool, error) {
-	if !taskTraceTeamEnabled() || !taskTraceTeamIsOutstanding(tc.Comment) {
-		return false, nil
-	}
-	state, err := taskTraceTeamLoadState()
-	if err != nil {
-		return false, err
-	}
-	shared := false
-	for index := range state.Bindings {
-		if taskTraceTeamNodeForTask(&state.Bindings[index], tc.TaskID) != "" {
-			shared = true
-			break
-		}
-	}
-	if !shared {
-		return false, nil
-	}
-	allowed, err := (&Task{ID: tc.TaskID}).CanWrite(s, a)
-	if err != nil || !allowed {
-		return allowed, err
-	}
-	current, err := taskTraceReadOutstanding(s, tc.TaskID)
-	if err != nil {
-		return false, err
-	}
-	return current.comment != nil && current.comment.ID == tc.ID && taskTraceTeamIsOutstanding(current.original), nil
-}
-
 // CanCreate checks if a user can create a new comment
 func (tc *TaskComment) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
+	var access taskTraceTeamWriteAccess
 	t := Task{ID: tc.TaskID}
-	can, err := t.CanWrite(s, a)
+	can, err := t.canWriteWithAccess(s, a, &access)
+	if can && err == nil && len(access.readOnly) > 0 && taskTraceTeamIsOutstanding(tc.Comment) {
+		// A retry may already have committed the same list.
+		var current *taskTraceOutstandingList
+		current, err = taskTraceReadOutstanding(s, tc.TaskID)
+		if err == nil {
+			err = access.checkList(current.original, tc.Comment)
+		}
+		can = err == nil
+	}
 	tc.recordOutstandingActivity = can && err == nil
 	return can, err
 }

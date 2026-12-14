@@ -114,6 +114,10 @@ func (t *Task) CanWrite(s *xorm.Session, a web.Auth) (canWrite bool, err error) 
 
 // Helper function to check if a user can do stuff on a project task
 func (t *Task) canDoTask(s *xorm.Session, a web.Auth) (bool, error) {
+	return t.canWriteWithAccess(s, a, nil)
+}
+
+func (t *Task) canWriteWithAccess(s *xorm.Session, a web.Auth, access *taskTraceTeamWriteAccess) (bool, error) {
 	// Get the task
 	ot, err := GetTaskByIDSimple(s, t.ID)
 	if err != nil {
@@ -143,5 +147,5 @@ func (t *Task) canDoTask(s *xorm.Session, a web.Auth) (bool, error) {
 	if err != nil || !canWriteProject {
 		return canWriteProject, err
 	}
-	return taskTraceTeamCanWriteLocalTask(a, ot.ID, s)
+	return taskTraceTeamCheckLocalWrite(a, ot.ID, access, s)
 }

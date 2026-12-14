@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
@@ -136,4 +137,35 @@ func TestTaskTraceTeamMemberSaveManifestBriefLock(t *testing.T) {
 	require.True(t, allowed)
 	require.NoError(t, comment.Create(s, actor))
 	require.NoError(t, s.Commit())
+}
+
+func TestTaskTraceTeamAtomicPublishDuringWindowsRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "member.json")
+	require.NoError(t, taskTraceTeamWriteJSON(path, "before"))
+	read := func(want string) {
+		t.Helper()
+		var value string
+		require.NoError(t, taskTraceTeamReadJSON(path, &value))
+		require.Equal(t, want, value)
+		leftovers, err := filepath.Glob(path + ".tmp-*")
+		require.NoError(t, err)
+		require.Empty(t, leftovers)
+	}
+
+	// The previous version must survive if a reader never releases its file.
+	release := holdTeamFile(t, path)
+	start := time.Now()
+	err := taskTraceTeamWriteJSON(path, "blocked")
+	release()
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+	read("before")
+
+	release = holdTeamFile(t, path)
+	go func() {
+		time.Sleep(70 * time.Millisecond)
+		release()
+	}()
+	require.NoError(t, taskTraceTeamWriteJSON(path, "after"))
+	read("after")
 }

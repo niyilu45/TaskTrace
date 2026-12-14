@@ -22,6 +22,15 @@ import (
 	"xorm.io/xorm"
 )
 
+// These cases test references, checkpoints and storage failures. The hourly
+// job intentionally skips a file when its writer budget expires. In a busy
+// test run that can skip the simulated storage failure and, on cancellation,
+// discard the last connection keeping the shared in-memory fixtures alive.
+// Exercise the real production limit separately in TestTaskTraceImageCleanupWriterBudget.
+func taskTraceRunImageCleanupTest(now time.Time, removeBlob func(int64) error) error {
+	return taskTraceImageCleaner{writeBudget: 10 * time.Second}.run(now, removeBlob)
+}
+
 func taskTraceImageCleanupTest(t *testing.T) (*xorm.Session, *TaskAttachment, *files.File, time.Time) {
 	t.Helper()
 	db.LoadAndAssertFixtures(t)
@@ -33,6 +42,7 @@ func taskTraceImageCleanupTest(t *testing.T) (*xorm.Session, *TaskAttachment, *f
 	config.ServiceRootpath.Set(root)
 	t.Cleanup(func() { config.ServiceRootpath.Set(oldRoot) })
 	s := db.NewSession()
+	t.Cleanup(func() { _ = s.Close() })
 	now := time.Now().UTC()
 	content := []byte("isolated generated image bytes")
 	file, err := files.CreateWithMimeAndSession(s, bytes.NewReader(content), "tasktrace-progress-0123456789abcdef0123456789abcdef.png", uint64(len(content)), &user.User{ID: 1}, "image/png", true)
@@ -55,7 +65,7 @@ func taskTraceImageCleanupAssertRetained(t *testing.T, s *xorm.Session, attachme
 	t.Helper()
 	require.NoError(t, s.Commit())
 	require.NoError(t, s.Close())
-	require.NoError(t, taskTraceCleanupImages(now, files.DeleteBlob))
+	require.NoError(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 	read := db.NewReadSession()
 	defer read.Close()
 	exists, err := read.ID(attachment.ID).Exist(&TaskAttachment{})
@@ -70,7 +80,7 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		s, attachment, file, now := taskTraceImageCleanupTest(t)
 		require.NoError(t, s.Commit())
 		require.NoError(t, s.Close())
-		require.NoError(t, taskTraceCleanupImages(now, files.DeleteBlob))
+		require.NoError(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 		read := db.NewReadSession()
 		defer read.Close()
 		exists, err := read.ID(attachment.ID).Exist(&TaskAttachment{})
@@ -86,8 +96,13 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		s, attachment, file, now := taskTraceImageCleanupTest(t)
 		require.NoError(t, s.Commit())
 		require.NoError(t, s.Close())
-		require.Error(t, taskTraceCleanupImages(now, func(int64) error { return errors.New("sharing violation") }))
+		locked := errors.New("sharing violation")
+		require.ErrorIs(t, taskTraceRunImageCleanupTest(now, func(id int64) error {
+			require.Equal(t, file.ID, id)
+			return locked
+		}), locked)
 		read := db.NewReadSession()
+		defer read.Close()
 		exists, err := read.ID(attachment.ID).Exist(&TaskAttachment{})
 		require.NoError(t, err)
 		require.False(t, exists)
@@ -97,7 +112,7 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		require.NoError(t, read.Close())
 		_, err = files.FileStat(file)
 		require.NoError(t, err)
-		require.NoError(t, taskTraceCleanupImages(now, files.DeleteBlob))
+		require.NoError(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 		_, err = files.FileStat(file)
 		require.Error(t, err)
 	})
@@ -241,14 +256,19 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		s, _, file, now := taskTraceImageCleanupTest(t)
 		require.NoError(t, s.Commit())
 		require.NoError(t, s.Close())
-		require.Error(t, taskTraceCleanupImages(now, func(int64) error { return errors.New("locked") }))
+		locked := errors.New("locked")
+		require.ErrorIs(t, taskTraceRunImageCleanupTest(now, func(id int64) error {
+			require.Equal(t, file.ID, id)
+			return locked
+		}), locked)
 		update := db.NewSession()
+		defer update.Close()
 		_, err := update.ID(1).Cols("background_file_id").Update(&Project{BackgroundFileID: file.ID})
 		require.NoError(t, err)
 		require.NoError(t, update.Commit())
 		require.NoError(t, update.Close())
 		taskTraceImageCleanupCursor = 0
-		require.NoError(t, taskTraceCleanupImages(now, files.DeleteBlob))
+		require.NoError(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 		_, err = files.FileStat(file)
 		require.NoError(t, err)
 		read := db.NewReadSession()
@@ -263,7 +283,7 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, s.Commit())
 		require.NoError(t, s.Close())
-		require.NoError(t, taskTraceCleanupImages(now, files.DeleteBlob))
+		require.NoError(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 		_, err = files.FileStat(file)
 		require.NoError(t, err)
 	})
@@ -275,7 +295,7 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(`{"schema":1,"bindings":`), 0o600))
 		require.NoError(t, s.Commit())
 		require.NoError(t, s.Close())
-		require.Error(t, taskTraceCleanupImages(now, files.DeleteBlob))
+		require.Error(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 		read := db.NewReadSession()
 		defer read.Close()
 		exists, err := read.ID(attachment.ID).Exist(&TaskAttachment{})
@@ -295,7 +315,7 @@ func TestTaskTraceImageCleanup(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, s.Commit())
 		require.NoError(t, s.Close())
-		require.Error(t, taskTraceCleanupImages(now, files.DeleteBlob))
+		require.Error(t, taskTraceRunImageCleanupTest(now, files.DeleteBlob))
 		read := db.NewReadSession()
 		defer read.Close()
 		exists, err := read.Where(builder.Eq{"id": attachment.ID}).Exist(&TaskAttachment{})
@@ -324,7 +344,7 @@ func TestTaskTraceImageCleanupWriterBudget(t *testing.T) {
 	_, err := writer.Table("users").Where(builder.In("id", []int64{})).Update(map[string]any{"id": int64(0)})
 	require.NoError(t, err)
 	started := time.Now()
-	err = taskTraceCleanupImage(file.ID, now, map[int64]bool{}, files.DeleteBlob)
+	err = taskTraceImageCleaner{writeBudget: taskTraceImageCleanupWriteBudget}.cleanImage(file.ID, now, map[int64]bool{}, files.DeleteBlob)
 	require.Error(t, err)
 	require.Less(t, time.Since(started), 2*time.Second)
 	require.NoError(t, writer.Rollback())

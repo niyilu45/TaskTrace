@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode"
 
+	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/events"
 	"code.vikunja.io/api/pkg/modules/avatar"
 	"code.vikunja.io/api/pkg/user"
@@ -342,7 +343,7 @@ func taskTraceTeamWriteJSON(path string, value interface{}) error {
 	if err = file.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := taskTraceTeamReplaceFile(tmp, path); err != nil {
 		return err
 	}
 	removeTemp = false
@@ -1415,12 +1416,26 @@ func taskTraceTeamCommentEventSupersedes(candidate, current TaskTraceTeamComment
 	return candidateKey > currentKey
 }
 
+// Imported edits carry the sender's wall time, which may be ahead. A change
+// made after seeing a revision must supersede it even across a clock rollback.
+// SQLite persists whole seconds, so a nanosecond increment would not survive.
+func taskTraceNextCommentTime(previous, now time.Time) time.Time {
+	if !now.Truncate(time.Second).After(previous) {
+		return previous.Truncate(time.Second).Add(time.Second)
+	}
+	return now
+}
+
 // taskTraceTeamReconcileLocalCommentEvents turns comments which disappeared
 // since the previous snapshot into durable deletion events. Without these
 // tombstones another member's older snapshot would recreate a deleted comment
 // during the next merge. A restored comment receives a newer event timestamp so
 // Undo can intentionally supersede the tombstone.
 func taskTraceTeamReconcileLocalCommentEvents(current *TaskTraceTeamSnapshot, previous *TaskTraceTeamSnapshot, now time.Time) {
+	taskTraceTeamReconcileCommentEvents(current, previous, now, true)
+}
+
+func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapshot, now time.Time, localEdits bool) {
 	if current == nil || previous == nil {
 		return
 	}
@@ -1444,16 +1459,27 @@ func taskTraceTeamReconcileLocalCommentEvents(current *TaskTraceTeamSnapshot, pr
 					continue
 				}
 				if !task.Comments[index].Deleted && !task.Comments[index].Updated.After(old.Updated) {
-					task.Comments[index].Updated = now
+					task.Comments[index].Updated = taskTraceNextCommentTime(old.Updated, now)
 				}
 				continue
 			}
 			if stillPresent {
+				// Only compare against this device's own last published copy.
+				// Merging another device's attachment URLs is not a local edit.
+				row := &task.Comments[index]
+				if localEdits && !row.Deleted && !row.Updated.After(old.Updated) {
+					// Resolving a conflict may have published a newer event clock
+					// before the next merge can persist that clock locally.
+					row.Updated = old.Updated
+					if row.Body != old.Body && taskTraceTeamCanonicalAttachmentPaths(row.Body, task.Attachments) != taskTraceTeamCanonicalAttachmentPaths(old.Body, oldTask.Attachments) {
+						row.Updated = taskTraceNextCommentTime(old.Updated, now)
+					}
+				}
 				continue
 			}
 			old.Body = ""
 			old.Deleted = true
-			old.Updated = now
+			old.Updated = taskTraceNextCommentTime(old.Updated, now)
 			task.Comments = append(task.Comments, old)
 			currentByID[old.ID] = len(task.Comments) - 1
 		}
@@ -2380,9 +2406,12 @@ func taskTraceTeamAllAttachments(rows []struct {
 }
 
 func taskTraceTeamValidateBinding(binding *TaskTraceTeamBinding, actor string) error {
-	var manifest TaskTraceTeamManifest
+	return taskTraceTeamReadBindingManifest(binding, actor, &TaskTraceTeamManifest{})
+}
+
+func taskTraceTeamReadBindingManifest(binding *TaskTraceTeamBinding, actor string, manifest *TaskTraceTeamManifest) error {
 	path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
-	if err := taskTraceTeamReadManifest(path, &manifest); err != nil {
+	if err := taskTraceTeamReadManifest(path, manifest); err != nil {
 		return fmt.Errorf("open team repository: %w", err)
 	}
 	if manifest.ShareID != binding.ShareID || manifest.TokenHash != taskTraceTeamTokenHash(binding.Secret) {
@@ -2423,11 +2452,19 @@ func taskTraceTeamPruneMissingTaskMappings(s *xorm.Session, binding *TaskTraceTe
 
 //nolint:gocyclo // Existing field merge; reconnection only supplies its previously observed snapshot.
 func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeamState, binding *TaskTraceTeamBinding, actor string, previousOverride ...*TaskTraceTeamSnapshot) error {
-	if err := taskTraceTeamValidateBinding(binding, actor); err != nil {
+	var manifest TaskTraceTeamManifest
+	if err := taskTraceTeamReadBindingManifest(binding, actor, &manifest); err != nil {
 		return fmt.Errorf("validate team membership: %w", err)
 	}
 	if err := taskTraceTeamPublishLink(binding, actor); err != nil {
 		return err
+	}
+	// A background comment listener can commit between our first read and
+	// the checkpoint write. SQLite cannot upgrade that stale WAL snapshot,
+	// even with a busy timeout. Reserve only after acquiring the share lock
+	// and validating the repository, before reading any local rows.
+	if err := db.ReserveWrite(s); err != nil {
+		return fmt.Errorf("reserve local collaboration write: %w", err)
 	}
 	removed, err := taskTraceTeamRemovedLocalViews(s, binding)
 	if err != nil {
@@ -2467,11 +2504,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		local = *taskTraceKeepRemoteViewRows(pruned, &local, published)
 	}
 	taskTraceTeamRememberOutstandingPriorities(binding, local)
-	var manifest TaskTraceTeamManifest
 	manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
-	if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
-		return err
-	}
 	manifestBaseChanged := false
 	if len(manifest.Base) == 0 {
 		previousSnapshots, snapshotErr := taskTraceTeamReadSnapshots(binding)
@@ -2813,7 +2846,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		final = *taskTraceKeepRemoteViewRows(pruned, &final, &local)
 	}
 	latestCommentEvents := taskTraceTeamLatestCommentEventSnapshot(snapshots)
-	taskTraceTeamReconcileLocalCommentEvents(&final, &latestCommentEvents, time.Now().UTC())
+	taskTraceTeamReconcileCommentEvents(&final, &latestCommentEvents, time.Now().UTC(), false)
 	if err := taskTraceTeamWriteSnapshot(binding, final); err != nil {
 		return err
 	}
@@ -2972,12 +3005,18 @@ func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImpor
 	if err != nil {
 		return nil, err
 	}
-	can, err := (&Project{ID: request.ProjectID}).CanWrite(s, a)
-	if err != nil || !can {
+	checkTarget := func() error {
+		can, err := (&Project{ID: request.ProjectID}).CanWrite(s, a)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return nil, ErrGenericForbidden{}
+		if !can {
+			return ErrGenericForbidden{}
+		}
+		return nil
+	}
+	if err := checkTarget(); err != nil {
+		return nil, err
 	}
 	link, err := taskTraceTeamDecodeLink(request.Link)
 	if err != nil {
@@ -3002,6 +3041,32 @@ func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImpor
 	}
 	state, err := taskTraceTeamLoadState()
 	if err != nil {
+		return nil, err
+	}
+	// Never wait on another device while holding SQLite's writer. Cover both
+	// a new import and a reconnect with the same share lock, including the
+	// first snapshot read. A link can be revoked while we wait.
+	guard := TaskTraceTeamBinding{Repository: repository, ShareID: link.ShareID, Secret: link.Secret}
+	release, err := taskTraceTeamAcquireShareLock(&guard)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	manifest = TaskTraceTeamManifest{}
+	if err := taskTraceTeamReadBindingManifest(&guard, u.Username, &manifest); err != nil {
+		return nil, err
+	}
+	// The HTTP preflight has no transaction. Internal callers may already
+	// be creating the target project inside their own transaction.
+	if !s.IsInTx() {
+		if err := s.Begin(); err != nil {
+			return nil, err
+		}
+	}
+	if err := db.ReserveWrite(s); err != nil {
+		return nil, fmt.Errorf("reserve local collaboration import: %w", err)
+	}
+	if err := checkTarget(); err != nil {
 		return nil, err
 	}
 	if existing := taskTraceTeamFindBinding(&state, link.ShareID); existing != nil {
@@ -3053,11 +3118,6 @@ func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImpor
 	binding.Base = taskTraceTeamBaseFromSnapshot(initial)
 	state.Bindings = append(state.Bindings, binding)
 	importedBinding := &state.Bindings[len(state.Bindings)-1]
-	release, err := taskTraceTeamAcquireShareLock(importedBinding)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	if err := taskTraceTeamMergeBinding(s, a, &state, importedBinding, u.Username); err != nil {
 		return nil, err
 	}
@@ -3181,6 +3241,57 @@ func TaskTraceTeamConfigure(s *xorm.Session, a web.Auth, request TaskTraceTeamCo
 	return &status, err
 }
 
+// Check the whole batch against the current manifest while holding the share
+// lock. A stale dialog must not resolve even the first field of a mixed batch.
+func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor string, records map[string]taskTraceTeamResolutionRecord, choices []TaskTraceTeamResolution) ([]taskTraceTeamResolutionRecord, error) {
+	values := make(map[string]string, len(choices))
+	for _, choice := range choices {
+		values[choice.ConflictID] = choice.Value
+	}
+	remaining := []TaskTraceTeamConflict{}
+	planned := make([]taskTraceTeamResolutionRecord, 0, len(choices))
+	for _, conflict := range binding.Conflicts {
+		value, ok := values[conflict.ID]
+		if !ok {
+			remaining = append(remaining, conflict)
+			continue
+		}
+		node := conflict.NodeID
+		item := ""
+		if id, ok := strings.CutPrefix(conflict.Field, "outstanding:"); ok {
+			if id == "" {
+				return nil, errors.New("invalid outstanding conflict")
+			}
+			item = id
+		}
+		if !taskTraceTeamCan(manifest, node, "", actor, false) || !taskTraceTeamCan(manifest, node, item, actor, true) {
+			return nil, ErrGenericForbidden{}
+		}
+		id := binding.NodeTasks[node]
+		key := node + ":" + conflict.Field
+		if id == 0 || (conflict.TaskID != 0 && conflict.TaskID != id) || taskTraceTeamTaskDeleted(binding, node) ||
+			(records[key].ID != "" && records[key].ID != binding.ResolutionAcks[key]) {
+			return nil, errors.New("collaboration conflict changed, sync before resolving")
+		}
+		valid := value == conflict.Base
+		for _, option := range conflict.Options {
+			if option.Value == value {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return nil, errors.New("invalid conflict resolution")
+		}
+		planned = append(planned, taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC()})
+	}
+	if len(planned) == 0 || len(planned) != len(choices) {
+		return nil, errors.New("collaboration conflict is no longer pending")
+	}
+	binding.Conflicts = remaining
+	return planned, nil
+}
+
 func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamResolveRequest) (*TaskTraceTeamStatus, error) {
 	taskTraceTeamMu.Lock()
 	defer taskTraceTeamMu.Unlock()
@@ -3197,49 +3308,50 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 		return nil, err
 	}
 	defer release()
+	u, err := user.GetFromAuth(a)
+	if err != nil {
+		return nil, err
+	}
+	var manifest TaskTraceTeamManifest
+	if err := taskTraceTeamReadBindingManifest(binding, u.Username, &manifest); err != nil {
+		return nil, err
+	}
 	records, err := taskTraceTeamReadResolutions(binding)
 	if err != nil {
 		return nil, err
 	}
+	planned, err := taskTraceTeamPlanResolutions(binding, &manifest, u.Username, records, request.Resolutions)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.ReserveWrite(s); err != nil {
+		return nil, fmt.Errorf("reserve local conflict resolution: %w", err)
+	}
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
 	}
-	values := map[string]string{}
-	for _, resolution := range request.Resolutions {
-		values[resolution.ConflictID] = resolution.Value
-	}
-	remaining := []TaskTraceTeamConflict{}
-	for _, conflict := range binding.Conflicts {
-		value, ok := values[conflict.ID]
-		if !ok {
-			remaining = append(remaining, conflict)
-			continue
-		}
-		valid := value == conflict.Base
-		for _, option := range conflict.Options {
-			if option.Value == value {
-				valid = true
-				break
-			}
-		}
-		if !valid {
-			return nil, errors.New("invalid conflict resolution")
-		}
-		key := conflict.NodeID + ":" + conflict.Field
-		record := taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: conflict.NodeID, Field: conflict.Field, Value: value, Updated: time.Now().UTC()}
+	for _, record := range planned {
+		key := record.NodeID + ":" + record.Field
 		records[key] = record
 		if err := taskTraceTeamApplyResolution(s, a, binding, record); err != nil {
 			return nil, err
 		}
 		binding.ResolutionAcks[key] = record.ID
 	}
-	binding.Conflicts = remaining
-	if err := taskTraceTeamWriteResolutions(binding, records); err != nil {
-		return nil, err
-	}
-	u, _ := user.GetFromAuth(a)
 	snapshot, err := taskTraceTeamBuildSnapshot(s, binding, u.Username, state.DeviceID)
 	if err != nil {
+		return nil, err
+	}
+	// Conflict resolution also replaces this device's entire snapshot.
+	// Rebuilding from database rows alone would discard deletion events and
+	// let an offline member bring withdrawn progress back on reconnect.
+	previous, err := taskTraceTeamReadPublishedView(binding, u.Username, state.DeviceID)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	taskTraceTeamProtectSnapshotPermissions(&snapshot, previous, &manifest, u.Username)
+	taskTraceTeamReconcileLocalCommentEvents(&snapshot, previous, time.Now().UTC())
+	if err := taskTraceTeamWriteResolutions(binding, records); err != nil {
 		return nil, err
 	}
 	if err := taskTraceTeamWriteSnapshot(binding, snapshot); err != nil {

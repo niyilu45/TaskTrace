@@ -1,6 +1,8 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {createPinia, setActivePinia} from 'pinia'
-import {watch} from 'vue'
+import {effectScope, nextTick, ref, watch} from 'vue'
+import {useTasktraceTaskChanges, type TasktraceTaskChange} from '@/composables/useTasktraceTaskChanges'
+import * as websocket from '@/composables/useWebSocket'
 import {tasktraceTeamStatus, tasktraceTeamSync, tasktraceTeamMembersSearch, tasksTeamShare, tasktraceTeamNotificationsRead, tasktraceTeamNotificationsDelete} from '@/client/generated'
 import {useTasktraceTeamStore} from './tasktraceTeam'
 
@@ -17,6 +19,80 @@ beforeEach(() => {
 	vi.mocked(tasktraceTeamSync).mockImplementation(async () => ({data: snapshot()}) as never)
 })
 describe('collaboration refresh work', () => {
+	it('catches up after opening offline and merges repeated desktop notifications while an editor is busy', async () => {
+		vi.useFakeTimers()
+		const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+		const authenticated = ref(false)
+		const state = websocket.useWebSocket()
+		const socket = vi.spyOn(websocket, 'useWebSocket').mockReturnValue({...state, authenticated})
+		const scope = effectScope()
+		const refresh = vi.fn(async (changes: TasktraceTaskChange[] | null) => changes)
+		const blocked = ref(true)
+		try {
+			const store = useTasktraceTeamStore()
+			await store.refresh(true)
+			scope.run(() => useTasktraceTaskChanges(refresh, () => true, () => blocked.value))
+			const notification = {id: 'member-progress', task_id: 43, comment_id: 12}
+			const status = {...snapshot(), notifications: [notification]}
+			vi.mocked(tasktraceTeamStatus).mockResolvedValue({data: status} as never)
+			await store.refresh(true)
+			await vi.advanceTimersByTimeAsync(1000)
+			expect(refresh).not.toHaveBeenCalled()
+			blocked.value = false
+			await nextTick()
+			await vi.advanceTimersByTimeAsync(350)
+			expect(refresh).toHaveBeenLastCalledWith([{task_id: 43, project_id: 0}])
+			vi.mocked(tasktraceTeamStatus).mockResolvedValue({data: {...status, notifications: [{...notification, read: true}]}} as never)
+			await store.refresh(true)
+			await vi.advanceTimersByTimeAsync(1000)
+			expect(refresh).toHaveBeenCalledOnce()
+			authenticated.value = true
+			await nextTick()
+			await vi.advanceTimersByTimeAsync(350)
+			expect(refresh).toHaveBeenLastCalledWith(null)
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(refresh).toHaveBeenCalledTimes(2)
+		} finally {
+			scope.stop()
+			socket.mockRestore()
+			visible.mockRestore()
+			vi.useRealTimers()
+		}
+	})
+
+	it('reloads open cards for synced roots and children even when the socket missed the events', async () => {
+		vi.useFakeTimers()
+		const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+		const scope = effectScope()
+		const refresh = vi.fn(async (changes: TasktraceTaskChange[] | null) => changes)
+		try {
+			const store = useTasktraceTeamStore()
+			const before = {...snapshot(), bindings: [{share_id: 'main', root_task_id: 42, task_ids: [42, 43, 44]}]}
+			const after = {...snapshot(), bindings: [{share_id: 'main', root_task_id: 42, task_ids: [42, 43, 45]}, {share_id: 'part', root_task_id: 43}]}
+			vi.mocked(tasktraceTeamStatus).mockResolvedValueOnce({data: before} as never)
+			vi.mocked(tasktraceTeamSync).mockResolvedValue({data: after} as never)
+			await store.refresh(true)
+			scope.run(() => useTasktraceTaskChanges(refresh, () => true))
+			await Promise.all([store.sync(), store.sync()])
+			await vi.advanceTimersByTimeAsync(350)
+			expect(refresh).toHaveBeenCalledOnce()
+			const ids = refresh.mock.calls[0][0]!.map(change => change.task_id)
+			expect(ids.sort()).toEqual([42, 43, 44, 45])
+			// A desktop sync can have already consumed the change and left the status identical.
+			await store.sync()
+			await vi.advanceTimersByTimeAsync(350)
+			expect(refresh).toHaveBeenCalledTimes(2)
+			vi.mocked(tasktraceTeamStatus).mockResolvedValue({data: after} as never)
+			await store.refresh(true)
+			await vi.advanceTimersByTimeAsync(5000)
+			expect(refresh).toHaveBeenCalledTimes(2)
+		} finally {
+			scope.stop()
+			visible.mockRestore()
+			vi.useRealTimers()
+		}
+	})
+
 	it('waits for a member save before starting a newer status read', async () => {
 		let finish!: (value: never) => void
 		vi.mocked(tasksTeamShare).mockImplementationOnce(() => new Promise<never>(resolve => { finish = resolve }))

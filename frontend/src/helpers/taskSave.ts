@@ -27,20 +27,34 @@ export async function commentWriteHeaders(headers: Record<string, string>, origi
 	return {...headers, 'X-TaskTrace-Comment-SHA256': value}
 }
 
-type SaveFailure = {status?: number, detail?: string, message?: string, response?: {status?: number, data?: {detail?: string, message?: string}}, reason?: {response?: {status?: number, data?: {detail?: string, message?: string}}}}
-export function taskSaveStatus(cause: unknown) {
+type SaveProblem = {status?: number, code?: number, detail?: string, message?: string}
+type SaveResponse = {status?: number, data?: SaveProblem}
+type SaveFailure = SaveProblem & {response?: SaveResponse, reason?: {response?: SaveResponse}}
+
+// Generated API calls reject with a problem object. Older calls can wrap it
+// inside a response whose own code describes the transport, not the problem.
+export function taskSaveProblem(cause: unknown) {
 	const failure = cause as SaveFailure | null
-	return failure?.status ?? failure?.response?.status ?? failure?.reason?.response?.status
+	const response = failure?.reason?.response ?? failure?.response
+	return {
+		status: response?.status ?? response?.data?.status ?? failure?.status,
+		code: response?.data?.code ?? failure?.code,
+		detail: response?.data?.detail || response?.data?.message || failure?.detail || failure?.message || '',
+	}
+}
+
+export function taskSaveStatus(cause: unknown) {
+	return taskSaveProblem(cause).status
 }
 export function transientTaskSaveFailure(cause: unknown) {
-	const status = taskSaveStatus(cause)
+	const {status, code} = taskSaveProblem(cause)
+	if (code === 5033) return false
 	return status != null ? [500, 502, 503, 504].includes(status) : cause instanceof TaskSaveTimeoutError || cause instanceof TypeError && /fetch|network|load failed/i.test(cause.message)
 }
 export function taskSaveFailureMessage(cause: unknown) {
 	if (cause instanceof TaskSaveTimeoutError) return '等待保存结果超时，输入已保留。服务可能已收到请求，请核对后重试。'
-	const failure = cause as SaveFailure | null
-	const status = taskSaveStatus(cause)
-	const detail = failure?.detail || failure?.response?.data?.detail || failure?.response?.data?.message || failure?.reason?.response?.data?.detail || failure?.reason?.response?.data?.message || failure?.message || ''
+	const {status, code, detail} = taskSaveProblem(cause)
+	if (code === 5033) return (detail || '无法读取 teamData 的协作权限，请检查网络连接和共享目录。') + ' 输入已保留。'
 	if (status === 403) return `当前读写权限不足，内容已保留。所属人开放写权限后可直接重试。${detail && !/^forbidden$/i.test(detail) ? ' ' + detail : ''}`
 	if (status === 409 || status === 412) return `内容已在其他地方修改，请核对后重试；当前输入已保留。${detail ? ' ' + detail : ''}`
 	if (detail && !/unexpected error occurred|failed to fetch|networkerror|load failed/i.test(detail)) return `保存未完成：${detail} 输入已保留，请重试。`

@@ -6,7 +6,7 @@ import {deduplicateHtmlImages} from './tasktraceImages'
 import {isOutstandingComment, outstandingHeading, outstandingType, outstandingTypeAttribute} from './tasktraceCommentTypes'
 import {TASKTRACE_DEFAULT_PRIORITY} from './tasktracePriority'
 import {getToken} from './auth'
-import {commentWriteHeaders, taskSaveStatus, withTaskSaveDeadline, transientTaskSaveFailure, TaskSaveTimeoutError} from './taskSave'
+import {commentWriteHeaders, taskSaveProblem, taskSaveStatus, withTaskSaveDeadline, transientTaskSaveFailure, TaskSaveTimeoutError} from './taskSave'
 
 export const sharedHeading = outstandingHeading
 export type OutstandingItem = {
@@ -115,7 +115,10 @@ export function outstandingHtml(history: TaskComment[]) {
 
 const historyRequests = new Map<string, Promise<TaskComment[]>>()
 const historyRequestKey = (taskId: number) => `${getToken() || ''}:${taskId}`
-export function invalidateTaskHistory(taskId: number) { historyRequests.delete(historyRequestKey(taskId)) }
+export function invalidateTaskHistory(taskId?: number) {
+	if (taskId === undefined) historyRequests.clear()
+	else historyRequests.delete(historyRequestKey(taskId))
+}
 
 export async function readTaskHistory(taskId: number, options: {fresh?: boolean} = {}) {
 	const key = historyRequestKey(taskId)
@@ -138,9 +141,8 @@ export async function readTaskHistory(taskId: number, options: {fresh?: boolean}
 }
 
 function staleOutstandingList(cause: unknown) {
-	const failure = cause as {code?: number, response?: {data?: {code?: number}}, reason?: {response?: {data?: {code?: number}}}} | null
-	const code = failure?.code ?? failure?.response?.data?.code ?? failure?.reason?.response?.data?.code
-	return taskSaveStatus(cause) === 409 && code === 4097
+	const {status, code} = taskSaveProblem(cause)
+	return status === 409 && code === 4097
 }
 
 function outstandingComment(items: OutstandingItem[]) {

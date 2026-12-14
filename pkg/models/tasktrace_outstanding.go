@@ -71,15 +71,21 @@ type TaskTraceOutstandingMove struct {
 func (m *TaskTraceOutstandingMove) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
 	m.SourceCommentID, m.TargetCommentID = 0, 0
 	m.source = Task{ID: m.TaskID}
-	can, err := m.source.CanUpdate(s, a)
-	if err != nil || !can {
-		return can, err
-	}
 	m.target = Task{ID: m.TargetTaskID}
-	can, err = m.target.CanUpdate(s, a)
-	if err != nil || !can {
-		return can, err
+	for _, task := range []*Task{&m.source, &m.target} {
+		var access taskTraceTeamWriteAccess
+		can, err := task.canWriteWithAccess(s, a, &access)
+		if err != nil || !can {
+			return false, err
+		}
+		if access.readOnly[m.ItemID] {
+			return false, errTaskTraceOutstandingReadOnly{}
+		}
+		if m.TaskID == m.TargetTaskID {
+			break
+		}
 	}
+	var err error
 	// CanUpdate caches the task rather than populating its receiver.
 	m.source, err = GetTaskByIDSimple(s, m.TaskID)
 	if err != nil {
@@ -418,25 +424,30 @@ func (m *TaskTraceOutstandingMove) Create(s *xorm.Session, a web.Auth) error {
 	m.TargetCommentID, err = taskTraceWriteOutstanding(s, a, doer, m.target, target)
 	return err
 }
-func taskTraceWriteOutstanding(s *xorm.Session, a web.Auth, doer *user.User, task Task, list *taskTraceOutstandingList) (int64, error) {
+func (list *taskTraceOutstandingList) render() string {
 	var out strings.Builder
 	out.WriteString(`<h3 ` + taskTraceOutstandingTypeAttribute + `="` + taskTraceOutstandingType + `">` + taskTraceOutstandingHeading + "</h3><ul>")
 	for _, item := range list.items {
 		out.WriteString(`<li data-id="` + html.EscapeString(item.id) + `"` + item.metadata + `>` + item.content + "</li>")
 	}
 	out.WriteString("</ul>")
+	return out.String()
+}
+
+func taskTraceWriteOutstanding(s *xorm.Session, a web.Auth, doer *user.User, task Task, list *taskTraceOutstandingList) (int64, error) {
+	body := list.render()
 	if list.comment == nil {
-		comment := &TaskComment{TaskID: task.ID, Comment: out.String()}
+		comment := &TaskComment{TaskID: task.ID, Comment: body}
 		if err := comment.Create(s, a); err != nil {
 			return 0, err
 		}
 		return comment.ID, nil
 	}
-	if list.original == out.String() {
+	if list.original == body {
 		return list.comment.ID, nil
 	}
 	comment := *list.comment
-	comment.Comment = out.String()
+	comment.Comment = body
 	count, err := s.Where("id = ? AND task_id = ? AND comment = ?", comment.ID, task.ID, list.original).Cols("comment").Update(&comment)
 	if err != nil {
 		return 0, err

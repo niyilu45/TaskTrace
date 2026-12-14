@@ -391,6 +391,7 @@ import {dataUrlAsFile, deleteTaskTraceDraft, fileAsDataUrl, readTaskTraceDraft, 
 import {deduplicateHtmlImages} from '@/helpers/tasktraceImages'
 import {countProgressImages, persistProgressImages, stageProgressImages} from '@/helpers/progressEditorImages'
 import {isEditorContentEmpty} from '@/helpers/editorContentEmpty'
+import {taskSaveProblem} from '@/helpers/taskSave'
 import {editorContentSignature} from '@/helpers/editorContentSignature'
 import Editor from '@/components/input/AsyncEditor'
 import ReminderDetail from './ReminderDetail.vue'
@@ -917,9 +918,12 @@ async function save() {
 		emit('saved')
 	} catch (cause) {
 		if (taskId !== props.taskId || !mounted) return
-		const failure = cause as {status?: number, code?: number, response?: {status?: number, data?: {code?: number}}, reason?: {response?: {status?: number, data?: {code?: number}}}}
-		const status = failure?.status ?? failure?.response?.status ?? failure?.reason?.response?.status
-		const code = failure?.code ?? failure?.response?.data?.code ?? failure?.reason?.response?.data?.code
+		const {status, code, detail} = taskSaveProblem(cause)
+		if (code === 5033 || code === 4036) {
+			const retained = savedDraft.images.length || countProgressImages(savedDraft.note) ? '输入和图片已保留。' : '输入已保留。'
+			error.value = (detail || '无法确认此遗留事项的写权限。') + ' ' + retained
+			return
+		}
 		error.value = status === 403
 			? `当前协作读写权限不足：${getErrorText(cause)}。输入和图片已保留，所属人开放写权限后可直接再次保存。`
 			: cause instanceof Error && cause.message === 'Outstanding item no longer exists'

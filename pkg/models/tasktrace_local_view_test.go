@@ -206,7 +206,7 @@ func TestTaskTraceImportedLocalView(t *testing.T) {
 		require.NoError(t, taskTraceTeamSaveState(state))
 		task := &Task{ID: root}
 		can, err := task.CanUpdate(s, member.actor)
-		require.NoError(t, err)
+		require.ErrorAs(t, err, &ErrTaskTraceTeamUnavailable{})
 		require.False(t, can)
 		can, err = task.CanDelete(s, member.actor)
 		require.NoError(t, err)

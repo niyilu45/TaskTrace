@@ -14,6 +14,7 @@ import (
 	"xorm.io/xorm"
 )
 
+// The caller holds the destination share lock and validated its current manifest.
 // Reimporting the same authenticated share repairs its endpoint, rather than
 // making duplicate local tasks or discarding local edits and personal structure.
 func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTraceTeamState, binding *TaskTraceTeamBinding, repository string, link taskTraceTeamLink, manifest TaskTraceTeamManifest, actor string) (*TaskTraceTeamStatus, error) {
@@ -44,14 +45,6 @@ func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTrace
 	originalRepository := binding.Repository
 	binding.Repository = repository
 	binding.Members = manifest.Members
-	release, err := taskTraceTeamAcquireShareLock(binding)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	if err := taskTraceTeamValidateBinding(binding, actor); err != nil {
-		return nil, err
-	}
 	if !strings.EqualFold(filepath.Clean(originalRepository), filepath.Clean(repository)) {
 		binding.Base, err = taskTraceTeamReconnectionBase(binding, originalRepository, actor, state.DeviceID)
 		if err != nil {

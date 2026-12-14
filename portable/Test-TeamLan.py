@@ -1,0 +1,597 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Optional Windows collaboration integration tests (Python 3.9+, standard library).
+
+From the source root, pass the local server executable from a trusted build:
+
+    python portable/Test-TeamLan.py .local-build/my-build/TaskTrace-server.exe
+
+No installation, desktop app, real accounts or Windows shares are needed. The
+tests launch two or three instances of that executable on ephemeral loopback
+ports. Each gets its own temporary profile, configuration, SQLite database,
+credentials and attachments under .local-build. Only those children are stopped.
+
+The fixture seeds the owner's initial manifest and binding, then uses the real
+import link, HTTP API, file locks and synchronization code. A local directory
+stands in for SMB. Moving it simulates loss of access. Per-item permissions are
+changed in the synthetic manifest, bypassing Windows account/ACL management.
+This does not test SMB transport, network latency, Windows ACLs or desktop UI.
+
+Every operation must succeed on its first attempt, except where the scenario
+explicitly requires a rejection. A failed check exits nonzero. Startup waits
+only for a listener. Multiple sync passes exchange and verify peer snapshots.
+"""
+
+import argparse
+import base64
+import ctypes
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+BUILD = Path(__file__).resolve().parents[1] / ".local-build"
+HOST = "127.0.0.1"
+SYNC = "/tasktrace/team/sync"
+RESOLVE = "/tasktrace/team/conflicts/resolve"
+CHECKLIST = 'data-tasktrace-comment-type="outstanding"'
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def progress(author, body):
+    metadata = json.dumps({"id": str(uuid.uuid4()), "author": author}).encode()
+    marker = base64.urlsafe_b64encode(metadata).decode().rstrip("=")
+    return f"<h3>每日进展 · 2026-12-10</h3><p>{body}</p><!--tasktrace-team:{marker}-->"
+
+
+def item(key, title, note=""):
+    details = ""
+    if note:
+        details = f'<aside data-tasktrace-outstanding-note="true" hidden><p>{note}</p></aside>'
+    return (
+        f'<li data-id="{key}" data-done="false" data-priority="7" data-progress="0">'
+        f"{title}{details}</li>"
+    )
+
+
+def checklist(*items):
+    return f'<h3 {CHECKLIST}>TaskTrace 遗留事项清单</h3><ul>{"".join(items)}</ul>'
+
+
+def pixel(rgb):
+    """Make a distinct, valid 1x1 PNG for each participant."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">2I5B", 1, 1, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(b"\0" + bytes(rgb)))
+        + chunk(b"IEND", b"")
+    )
+
+
+class Peer:
+    def __init__(self, server, root, name):
+        self.server = server
+        self.name = name
+        self.root = root / name
+        self.data = self.root / "data"
+        self.team = self.root / "teamData"
+        self.database = self.data / "tasktrace.db"
+        self.config = self.data / "local.yml"
+        self.process = None
+        self.token = None
+        (self.data / "files").mkdir(parents=True)
+        self.team.mkdir()
+        with socket.socket() as port:
+            port.bind((HOST, 0))
+            self.port = port.getsockname()[1]
+        self.config.write_text(
+            f"""service:
+  interface: "{HOST}:{self.port}"
+  publicurl: "http://{HOST}:{self.port}/"
+  rootpath: {json.dumps(self.data.as_posix())}
+  secret: "{secrets.token_hex(32)}"
+  timezone: "Asia/Shanghai"
+  enableregistration: true
+database:
+  type: sqlite
+  path: {json.dumps(self.database.as_posix())}
+files:
+  basepath: {json.dumps((self.data / "files").as_posix())}
+mailer:
+  enabled: false
+log:
+  enabled: false
+""",
+            encoding="utf-8",
+        )
+
+    def start(self):
+        allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "PATH"}
+        env = {key: val for key, val in os.environ.items() if key.upper() in allowed}
+        env.update(
+            TASKTRACE_PACKAGE_ROOT=str(self.root),
+            TASKTRACE_DATA_ROOT=str(self.data),
+            TASKTRACE_TEAM_ROOT=str(self.team),
+            USERNAME=self.name,
+            USERPROFILE=str(self.root),
+            APPDATA=str(self.root),
+            LOCALAPPDATA=str(self.root),
+            TEMP=str(self.root),
+            TMP=str(self.root),
+        )
+        self.process = subprocess.Popen(
+            [str(self.server), "--config", str(self.config)],
+            cwd=self.root,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        deadline = time.monotonic() + 20
+        while self.process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{self.name}: server startup timed out")
+            with socket.socket() as probe:
+                probe.settimeout(0.08)
+                if probe.connect_ex((HOST, self.port)) == 0:
+                    break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"{self.name}: server exited with {self.process.returncode}")
+        check(self.database.is_file(), f"{self.name}: missing isolated database")
+        if self.token is None:
+            credentials = dict(username=self.name, password=secrets.token_urlsafe(24))
+            self.request("POST", "/register", dict(credentials, email=self.name + "@tasktrace.test"))
+            self.token = self.request("POST", "/login", credentials)["token"]
+        self.request("GET", "/projects")
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=15)
+
+    def request(self, method, path, body=None, *, status=None, previous=None, content_type=None):
+        if not content_type:
+            content_type = "application/merge-patch+json" if method == "PATCH" else "application/json"
+        headers = {"Content-Type": content_type}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        if previous is not None:
+            headers["X-TaskTrace-Comment-SHA256"] = hashlib.sha256(previous.encode()).hexdigest()
+        if body is not None and not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        check(self.process.poll() is None, f"{self.name}: server exited during test")
+        with closing(http.client.HTTPConnection(HOST, self.port, timeout=32)) as connection:
+            connection.request(method, "/api/v2" + path, body, headers)
+            response = connection.getresponse()
+            result = response.read()
+            if result and "json" in response.getheader("Content-Type", ""):
+                result = json.loads(result)
+            expected = 200 <= response.status < 300 if status is None else response.status == status
+            if not expected:
+                reason = result.get("detail", "") if isinstance(result, dict) else response.reason
+                raise AssertionError(f"{self.name} {method} {path}: HTTP {response.status} {reason}")
+            return result
+
+    @property
+    def state(self):
+        return read_json(self.data / "team-sync.json")
+
+    @property
+    def comments(self):
+        return f"/tasks/{self.task_id}/comments"
+
+    def task(self, title, parent=0):
+        fields = {"title": title, "priority": 2}
+        if parent:
+            fields["parent_task_id"] = parent
+        return self.request("POST", f"/projects/{self.project}/tasks", fields)["id"]
+
+    def rows(self):
+        return self.request("GET", self.comments + "?per_page=100&order_by=desc")["items"]
+
+    def history(self):
+        return [row["comment"] for row in self.rows()]
+
+    def current_list(self):
+        lists = [row for row in self.rows() if CHECKLIST in row["comment"]]
+        check(len(lists) == 1, f"{self.name}: expected one checklist, found {len(lists)}")
+        return lists[0]
+
+    def replace_list(self, before, after, status=200):
+        row = self.current_list()
+        check(before in row["comment"], f"{self.name}: missing text {before!r}")
+        body = {"comment": row["comment"].replace(before, after)}
+        return self.request(
+            "PUT", f'{self.comments}/{row["id"]}', body, previous=row["comment"], status=status
+        )
+
+    def post(self, html, status=201):
+        return self.request("POST", self.comments, {"comment": html}, status=status)
+
+    def import_from(self, owner):
+        body = dict(link=owner.link, project_id=self.project)
+        result = self.request("POST", "/tasktrace/team/import", body)
+        binding, = result["bindings"]
+        check(not binding.get("last_error") and not result["conflicts"], "import failed")
+        check(binding["link"] == owner.link and binding["share_id"] == owner.share, "wrong link")
+        self.task_id = binding["root_task_id"]
+
+    def sync(self, *, offline=False, conflicts=0):
+        result = self.request("POST", SYNC)
+        check(result["username"] == self.name, f"{self.name}: wrong identity")
+        binding, = result["bindings"]
+        error = binding.get("last_error", "")
+        if offline:
+            check(
+                ".tasktrace-write.lock" in error,
+                f"{self.name}: unexpected outage result {error!r}",
+            )
+        else:
+            check(not error, f"{self.name}: sync failed: {error}")
+        check(len(result["conflicts"]) == conflicts, f"{self.name}: unexpected conflict count")
+        return result
+
+    def upload(self, png):
+        boundary = uuid.uuid4().hex
+        prefix = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="photo.png"'
+            '\r\nContent-Type: image/png\r\n\r\n'
+        )
+        result = self.request(
+            "POST", f"/tasks/{self.task_id}/attachments",
+            prefix.encode() + png + f"\r\n--{boundary}--\r\n".encode(),
+            content_type="multipart/form-data; boundary=" + boundary,
+        )
+        uploaded, = result["success"]
+        return f'<img src="/api/v1/tasks/{self.task_id}/attachments/{uploaded["id"]}">'
+
+    def check_image(self, html, expected):
+        path, = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", html)
+        check(path.startswith(f"/tasks/{self.task_id}/"), f"{self.name}: wrong task in image URL")
+        check(self.request("GET", path) == expected, f"{self.name}: wrong image content")
+
+
+def seed_owner(owner, members):
+    """Replace only the share setup that normally requires Windows permissions."""
+    private = owner.task("Private parent")
+    owner.task_id = owner.task("Shared", private)
+    child = owner.task("Child", owner.task_id)
+    owner.task("Private sibling", private)
+    owner.share = str(uuid.uuid4())
+    owner.folder = owner.team / "tasks" / owner.share
+    owner.folder.mkdir(parents=True)
+    secret = secrets.token_urlsafe(32)
+    common = dict(share_id=owner.share, owner=owner.name, members=members)
+    permissions = [
+        dict(username=name, read=True, write=name != "readonly", owner=name == owner.name)
+        for name in members
+    ]
+    base = {
+        key: dict(title=title, description="", done=False, status="to-do",
+                  completion_known=True, outstanding="")
+        for key, title in (("root", "Shared"), ("child", "Child"))
+    }
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    manifest = dict(
+        **common, schema=1, root_node="root", permissions=dict(root=permissions, child=permissions),
+        base=base, token_hash=hashlib.sha256(secret.encode()).hexdigest(), created=now, updated=now,
+    )
+    binding = dict(
+        **common, secret=secret, repository=str(owner.team), root_task_id=owner.task_id,
+        project_id=owner.project, node_tasks={"root": owner.task_id, "child": child},
+        base=base, notify=True,
+    )
+    write_json(owner.folder / "manifest.json", manifest)
+    state = dict(schema=1, device_id=str(uuid.uuid4()), bindings=[binding])
+    write_json(owner.data / "team-sync.json", state)
+    link = owner.sync()["bindings"][0]["link"]
+    payload = link.split("tasktrace-team://import/", 1)[1]
+    address = json.loads(base64.urlsafe_b64decode(payload + "==="))
+    for path in [address["repository"], *address.get("repositories", [])]:
+        check(Path(path) == owner.team, "refusing a link outside the temporary repository")
+    return link
+
+
+@contextmanager
+def clients(server, *members, contend_import=False):
+    with ExitStack() as stack:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="test-team-", dir=BUILD))
+        peers = []
+        for index, name in enumerate(("alice", *members)):
+            peer = Peer(server, Path(directory), name)
+            stack.callback(peer.stop)
+            peer.start()
+            peer.project = peer.request("POST", "/projects", {"title": name})["id"]
+            # Ensure a task ID copied literally fails on another device.
+            for slot in range(index * 3):
+                peer.task(f"Private {slot}")
+            peers.append(peer)
+        owner = peers[0]
+        owner.link = seed_owner(owner, [peer.name for peer in peers])
+        for peer in peers[1:]:
+            if contend_import:
+                during_local_write(owner, peer, peer.import_from, owner)
+            else:
+                peer.import_from(owner)
+        check(len({p.state["device_id"] for p in peers}) == len(peers), "duplicate device ID")
+        for peer in peers:
+            nodes = peer.state["bindings"][0]["node_tasks"]
+            check(set(nodes) == {"root", "child"}, "private ancestor or sibling imported")
+            root = peer.request("GET", f"/tasks/{peer.task_id}")
+            child = peer.request("GET", f'/tasks/{nodes["child"]}')
+            check(root["title"] == "Shared" and child["title"] == "Child", "wrong imported tasks")
+            check(root["priority"] == (2 if peer is owner else 3), "priority leaked across devices")
+            peer.sync()
+        yield peers
+
+
+def exchange(*peers):
+    """Publish concurrently, then let each device read the other devices' writes."""
+    gate = threading.Barrier(len(peers))
+
+    def publish(peer):
+        gate.wait(timeout=10)
+        peer.sync()
+
+    with ThreadPoolExecutor(max_workers=len(peers)) as pool:
+        list(pool.map(publish, peers))
+    for peer in reversed(peers):
+        peer.sync()
+
+
+def during_local_write(owner, member, operation, *args):
+    """Force a WAL commit between the HTTP request and its first local write."""
+    with closing(sqlite3.connect(member.database, timeout=3)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        # A private task exists even before the member's initial import.
+        changed = writer.execute("UPDATE tasks SET updated=updated+1 WHERE id=(SELECT min(id) FROM tasks)")
+        check(changed.rowcount == 1, "local writer did not change a task")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(operation, *args)
+            lock = owner.folder / ".tasktrace-write.lock"
+            deadline = time.monotonic() + 3
+            while not lock.exists() and not pending.done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.15)
+            waiting = lock.exists() and not pending.done()
+            writer.commit()
+            pending.result()
+            check(waiting, f"{operation.__name__} did not wait under the share lock")
+
+
+def test_sqlite_writer(server):
+    with clients(server, "bob", contend_import=True) as (owner, member):
+        owner.post(checklist(item("one", "pending")))
+        owner.sync()
+        during_local_write(owner, member, member.sync)
+        check("pending" in member.current_list()["comment"], "first sync lost incoming change")
+
+        nodes = member.state["bindings"][0]["node_tasks"]
+        owner.replace_list("pending", "reconnected")
+        owner.sync()
+        during_local_write(owner, member, member.import_from, owner)
+        check(member.state["bindings"][0]["node_tasks"] == nodes, "reimport duplicated tasks")
+        check("reconnected" in member.current_list()["comment"], "reimport lost incoming change")
+
+
+def verify_images(peers, pictures):
+    for peer in peers:
+        history = peer.history()
+        html = peer.current_list()["comment"]
+        for author, picture in zip(peers, pictures):
+            name = author.name
+            reports = [c for c in history if "每日进展" in c and f"report-{name}" in c]
+            check(len(reports) == 1, f"{peer.name}: missing or duplicate report from {name}")
+            peer.check_image(reports[0], picture)
+            blocks = re.findall(f'<li[^>]*data-id="{name}"[^>]*>(.*?)</li>', html, re.S)
+            check(
+                len(blocks) == 1 and f"{name} note" in blocks[0],
+                f"{peer.name}: wrong note from {name}",
+            )
+            peer.check_image(blocks[0], picture)
+            count = sum(f'data-item-id="{name}"' in c for c in history)
+            check(count == 1, f"{peer.name}: {count} activity records for {name}")
+
+
+def test_images_and_restart(server):
+    pictures = [pixel(rgb) for rgb in ((180, 105, 120), (55, 90, 185), (15, 120, 24))]
+    with clients(server, "bob", "carol") as peers:
+        for peer, picture in zip(peers, pictures):
+            name = peer.name
+            graphic = peer.upload(picture)
+            peer.post(progress(name, f"report-{name}" + graphic))
+            peer.post(checklist(item(name, f"{name} issue", f"{name} note" + graphic)))
+        exchange(*peers)
+        verify_images(peers, pictures)
+        for peer in peers:
+            peer.stop()
+        for peer in peers:
+            peer.start()
+            peer.sync()
+        verify_images(peers, pictures)
+
+
+def test_disconnect(server):
+    with clients(server, "bob", "readonly") as peers:
+        owner, member, reader = peers
+        member.post(checklist(item("x", "issue-x"), item("y", "issue-y")))
+        exchange(*peers)
+        reader.post(progress(reader.name, "blocked"), status=403)
+        reader.request("PATCH", f"/tasks/{reader.task_id}", {"title": "blocked"}, status=403)
+        reader.replace_list("issue-x", "blocked", status=403)
+
+        # The member saved changes locally but has not published them yet.
+        member.replace_list("issue-x", "queued-item")
+        member.post(progress(member.name, "queued-report"))
+        missing = owner.folder.with_name("disconnected")
+        owner.folder.rename(missing)
+        try:
+            member.sync(offline=True)
+            member.stop()
+            member.start()
+            check("queued-item" in member.current_list()["comment"], "lost unsent change on restart")
+            owner.replace_list("issue-y", "offline-item")
+            owner.post(progress(owner.name, "offline-report"))
+            denied = member.replace_list("queued-item", "blocked", status=503)
+            check(denied["code"] == 5033, "expected unavailable permission manifest")
+            for peer in (member, reader):
+                denied = peer.post(progress(peer.name, "blocked"), status=503)
+                check(denied["code"] == 5033, "wrong offline progress error")
+        finally:
+            missing.rename(owner.folder)
+        exchange(*peers)
+        for peer in peers:
+            html = peer.current_list()["comment"]
+            check("offline-item" in html and "queued-item" in html, f"{peer.name}: lost offline edits")
+            history = peer.history()
+            check(not any("blocked" in text for text in history), f"{peer.name}: forbidden data synced")
+            check(peer.request("GET", f"/tasks/{peer.task_id}")["title"] == "Shared", "title changed")
+            for report in ("offline-report", "queued-report"):
+                check(sum(report in c for c in history) == 1, f"{peer.name}: lost or duplicated {report}")
+
+
+def change_access(owner, member, target, writable):
+    path = owner.folder / "manifest.json"
+    manifest = read_json(path)
+    permissions = manifest["permissions"][target]
+    row, = [entry for entry in permissions if entry["username"] == member.name]
+    row.update(write=writable, assignee=False)
+    write_json(path, manifest)
+
+
+def test_item_access(server):
+    with clients(server, "bob") as (owner, member):
+        owner.post(checklist(item("x", "item-x"), item("y", "item-y")))
+        owner.sync()
+        member.sync()
+        change_access(owner, member, "root/outstanding/x", False)
+        member.replace_list("item-x", "forbidden", status=403)
+        member.replace_list("item-y", "allowed")
+        member.sync()
+        owner.sync()
+        check("allowed" in owner.current_list()["comment"], "sibling write did not sync")
+
+        # Lower the task's permission without changing y's explicit write grant.
+        change_access(owner, member, "root", False)
+        member.replace_list("allowed", "explicit-grant")
+        member.replace_list("item-x", "forbidden", status=403)
+        member.replace_list("</ul>", item("new", "forbidden") + "</ul>", status=403)
+        member.sync()
+        owner.sync()
+        for peer in (owner, member):
+            html = peer.current_list()["comment"]
+            check(
+                "item-x" in html and "explicit-grant" in html and "forbidden" not in html,
+                f"{peer.name}: bad item permissions",
+            )
+
+
+def test_conflicts(server):
+    with clients(server, "bob") as (owner, member):
+        owner.post(checklist(item("x", "old-x"), item("y", "old-y")))
+        owner.sync()
+        member.sync()
+        # Both participants edit the same two rows before either syncs.
+        for peer in (owner, member):
+            name = peer.name
+            peer.replace_list("old-x", name + "-x")
+            peer.replace_list("old-y", name + "-y")
+            peer.replace_list("</ul>", item(name, "new-" + name) + "</ul>")
+        owner.sync()
+        conflicts = member.sync(conflicts=2)["conflicts"]
+        by_field = {row["field"]: row for row in conflicts}
+        check(set(by_field) == {"outstanding:x", "outstanding:y"}, "wrong fields in conflict")
+
+        def choice(key, name):
+            conflict = by_field["outstanding:" + key]
+            value, = [opt["value"] for opt in conflict["options"] if name + "-" + key in opt["value"]]
+            return dict(conflict_id=conflict["id"], value=value)
+
+        def resolve(*selections, status=201):
+            body = dict(share_id=owner.share, resolutions=selections)
+            return member.request("POST", RESOLVE, body, status=status)
+
+        x, y = choice("x", owner.name), choice("y", member.name)
+        change_access(owner, member, "root/outstanding/x", False)
+        resolve(y, x, status=403)
+        check(len(member.state["bindings"][0]["conflicts"]) == 2, "forbidden batch partially applied")
+        change_access(owner, member, "root/outstanding/x", True)
+        remaining, = resolve(x)["conflicts"]
+        check(remaining["id"] == y["conflict_id"], "wrong conflict remained")
+        check(not resolve(y)["conflicts"], "second resolution did not clear conflicts")
+        exchange(owner, member)
+        for peer in (owner, member):
+            html = peer.current_list()["comment"]
+            for text in ("alice-x", "bob-y", "new-alice", "new-bob"):
+                check(html.count(text) == 1, f"{peer.name}: lost or duplicated {text}")
+            check("bob-x" not in html and "alice-y" not in html, "rejected values resurfaced")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("server", type=Path, help="Path to the local TaskTrace-server.exe")
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("This test uses the Windows portable server.")
+
+    def require_local(path):
+        if path.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
+            parser.error("The server and test folder must be on a local fixed disk.")
+
+    for path in (args.server, BUILD):
+        require_local(path.absolute())
+        require_local(path.resolve())
+    server = args.server.resolve()
+    if server.name.lower() != "tasktrace-server.exe" or not server.is_file():
+        parser.error("Supply an existing TaskTrace-server.exe.")
+    if BUILD.resolve() != BUILD:
+        parser.error("The test output directory must not redirect outside the source tree.")
+    BUILD.mkdir(exist_ok=True)
+    tests = (
+        test_sqlite_writer,
+        test_images_and_restart,
+        test_disconnect,
+        test_item_access,
+        test_conflicts,
+    )
+    for test in tests:
+        print("Running", test.__name__, flush=True)
+        test(server)
+        print("PASS", test.__name__, flush=True)
+
+
+if __name__ == "__main__":
+    main()

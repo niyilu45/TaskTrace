@@ -2,6 +2,8 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount, type VueWrapper} from '@vue/test-utils'
 import {taskAttachmentsUpload, taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate, tasksPersonalPriorityUpdate} from '@/client/generated'
 import SharedOutstanding from './SharedOutstanding.vue'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
+import {readTaskHistory} from '@/helpers/sharedOutstanding'
 import {readTaskTraceDraft, deleteTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
 
 vi.mock('@/client/generated', () => ({
@@ -108,6 +110,27 @@ afterEach(() => {
 })
 
 describe('outstanding item images', () => {
+	it('does not reuse a pre-sync read or replace a draft when another member adds an item', async () => {
+		history = [{id: 1, comment: shared('<li data-id="one">Before</li>')}]
+		await open()
+		await click('编辑')
+		await wrapper.get('textarea').setValue('My draft')
+		vi.useFakeTimers()
+		vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+		let finish!: (value: never) => void
+		list.mockImplementationOnce(() => new Promise<never>(resolve => {finish = resolve}))
+		const stale = readTaskHistory(42)
+		const before = structuredClone(history)
+		history[0].comment = shared('<li data-id="one">Before</li><li data-id="two">From another member</li>')
+		publishTasktraceTaskChanges([{task_id: 42, project_id: 0}])
+		await vi.advanceTimersByTimeAsync(350)
+		finish({data: {items: before, total_pages: 1}} as never)
+		await stale
+		await vi.advanceTimersByTimeAsync(50)
+		expect(wrapper.text()).toContain('From another member')
+		expect(wrapper.get('textarea').element.value).toBe('My draft')
+	})
+
 	it('allows a shared-task reader to update only their personal item priority', async () => {
 		history = [{id: 1, comment: shared('<li data-id="first" data-priority="7">Read-only item</li>')}]
 		await open(true)
@@ -582,6 +605,37 @@ it('keeps the member input and gives an actionable message after repeated intern
 	expect(history).toEqual([])
 })
 
+
+it('retains the draft and stops after one failed check of the shared permissions', async () => {
+	await open()
+	await startNew()
+	await wrapper.get('textarea').setValue('Keep my unsent edit')
+	await paste('preserved.png')
+	const problem = {status: 503, code: 5033, detail: '暂时无法读取协作权限，请检查共享目录后重试。'}
+	create.mockRejectedValue(problem)
+	vi.useFakeTimers()
+	await click('添加遗留事项')
+	await vi.runAllTimersAsync()
+	await flushPromises()
+	expect(create).toHaveBeenCalledOnce()
+	expect(wrapper.get('[role="alert"]').text()).toContain(problem.detail + ' 输入和图片已保留。')
+	expect(wrapper.get('textarea').element).toHaveProperty('value', 'Keep my unsent edit')
+	expect(wrapper.get('.outstanding-images img').attributes('src')).toBe('blob:preserved.png')
+	expect(wrapper.emitted('saved')).toBeUndefined()
+})
+
+it('identifies a read-only entry without claiming images were retained on a text-only edit', async () => {
+	history = [{id: 1, comment: shared('<li data-id="first"><p>Before</p></li>')}]
+	await open()
+	await click('编辑')
+	await wrapper.get('textarea').setValue('New version')
+	const problem = {code: 4036, detail: '要修改的遗留事项是只读的，请联系任务所属人开放该条目的写权限。'}
+	update.mockRejectedValueOnce({response: {status: 403, data: problem}})
+	await click('保存修改')
+	expect(update).toHaveBeenCalledOnce()
+	expect(wrapper.get('[role="alert"]').text()).toContain(problem.detail + ' 输入已保留。')
+	expect(wrapper.get('textarea').element).toHaveProperty('value', 'New version')
+})
 
 it('shows the specific shared-file busy reason while retaining the draft', async () => {
 	await open()

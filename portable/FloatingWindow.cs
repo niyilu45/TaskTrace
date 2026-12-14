@@ -437,7 +437,7 @@ internal sealed partial class FloatingWindow : Form {
                     return;
                 } catch(Exception error) {
                     var apiError=error as FloatingApiException;
-                    bool transient=apiError!=null && !apiError.SessionRenewal &&
+                    bool transient=apiError!=null && !apiError.SessionRenewal && apiError.Code!=5033 &&
                         (apiError.Status==404 || (apiError.Status==409 && apiError.Code==4097) ||
                          apiError.Status==500 || apiError.Status==502 || apiError.Status==503 || apiError.Status==504);
                     if(attempt>0 || SaveCancellation.IsCancellationRequested ||
@@ -596,13 +596,9 @@ internal sealed partial class FloatingWindow : Form {
                     string message = response.StatusCode == HttpStatusCode.Forbidden
                         ? "当前不具备写权限，修改已保留。所属人开放写权限后无需关闭窗口，直接重试保存即可。"
                         : "操作未保存（" + (int)response.StatusCode + "），请刷新后重试。";
-                    message=ApiFailureMessage(response.StatusCode,path,responseBody,message);
-                    int errorCode=0;
+                    int errorCode;
+                    message=ApiFailureMessage(response.StatusCode,path,responseBody,message,out errorCode);
                     if(response.StatusCode==HttpStatusCode.Conflict) {
-                        try {
-                            object code;
-                            if(ReadObject(responseBody).TryGetValue("code",out code))Int32.TryParse(Convert.ToString(code),out errorCode);
-                        } catch(ArgumentException){} catch(InvalidOperationException){}
                         if(errorCode==4097)message="遗留事项清单正在其他窗口更新，当前输入已保留，请稍后重试。";
                         if(errorCode==4098)message="此进展已存在其他版本，当前输入已保留，请核对历史进展后再保存。";
                     }
@@ -638,11 +634,13 @@ internal sealed partial class FloatingWindow : Form {
             }
         } finally { refreshGate.Release(); }
     }
-    string ApiFailureMessage(HttpStatusCode code,string path,string body,string fallback) {
+    string ApiFailureMessage(HttpStatusCode code,string path,string body,string fallback,out int errorCode) {
+        errorCode=0;
         try {
             var problem=ReadObject(body);object value;
+            if(problem.TryGetValue("code",out value))Int32.TryParse(Convert.ToString(value),out errorCode);
             if(code==HttpStatusCode.Conflict && path.StartsWith("/projects/",StringComparison.Ordinal) && path.EndsWith("/tasks",StringComparison.Ordinal)
-                && problem.TryGetValue("code",out value) && Convert.ToString(value)=="4090")return TaskDepthMessage;
+                && errorCode==4090)return TaskDepthMessage;
             string summary=problem.TryGetValue("detail",out value)||problem.TryGetValue("message",out value)?Convert.ToString(value):"";
             var details=new List<string>();
             if(problem.TryGetValue("errors",out value)&&value is IEnumerable)foreach(object entry in (IEnumerable)value){var error=entry as Dictionary<string,object>;object reason;if(error!=null&&error.TryGetValue("message",out reason)&&!String.IsNullOrWhiteSpace(Convert.ToString(reason)))details.Add(Convert.ToString(reason));}
@@ -728,7 +726,7 @@ internal sealed partial class FloatingWindow : Form {
                 return id;
             } catch(Exception error) {
                 var apiError=error as FloatingApiException;
-                bool transient=apiError!=null && !apiError.SessionRenewal &&
+                bool transient=apiError!=null && !apiError.SessionRenewal && apiError.Code!=5033 &&
                     (apiError.Status==503 || (replayable && (apiError.Status==500 || apiError.Status==502 || apiError.Status==504)));
                 if(commentId>0 && version!=null && !SaveCancellation.IsCancellationRequested &&
                     (error is HttpRequestException || error is TimeoutException || (apiError!=null && apiError.Code==4098)))

@@ -165,7 +165,9 @@ func taskTraceTeamShare(ctx context.Context, in *struct {
 func taskTraceTeamImport(ctx context.Context, in *struct {
 	Body models.TaskTraceTeamImportRequest
 }) (*singleBody[models.TaskTraceTeamStatus], error) {
-	s, a, err := taskTraceTeamWriteSession(ctx)
+	// Read project permission before accessing the network, without opening
+	// a stale SQLite snapshot. Import starts its transaction under the share lock.
+	s, a, err := taskTraceTeamReadSession(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +254,7 @@ func taskTraceTeamResolve(ctx context.Context, in *struct {
 	defer events.CleanupPending(s)
 	status, err := models.TaskTraceTeamResolve(s, a, in.Body)
 	if err != nil {
-		return nil, huma.Error422UnprocessableEntity("cannot resolve team task conflicts", err)
+		return nil, taskTraceTeamMutationError("cannot resolve team task conflicts", err)
 	}
 	if err := s.Commit(); err != nil {
 		return nil, huma.Error500InternalServerError("save conflict resolutions", err)

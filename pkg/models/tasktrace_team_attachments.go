@@ -52,7 +52,7 @@ func taskTraceTeamPublishAttachment(path string, source *files.File, expected st
 	if digest != expected || count != size {
 		return fmt.Errorf("local attachment %q changed during synchronization", source.Name)
 	}
-	if err := os.Rename(temp.Name(), path); err != nil {
+	if err := taskTraceTeamReplaceFile(temp.Name(), path); err != nil {
 		if _, statErr := os.Stat(path); statErr != nil {
 			return err
 		}

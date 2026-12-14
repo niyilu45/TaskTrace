@@ -24,6 +24,8 @@ import {
 	type TaskTraceTeamStatus,
 } from '@/client/generated'
 import {overrideTeamLinkRepository} from '@/helpers/tasktraceTeam'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
+import {useWebSocket} from '@/composables/useWebSocket'
 import {isTeamAccessCancelled, needsTeamAccessConsent, teamAccessHeaders, withTeamAccessConsent} from '@/helpers/tasktraceTeamAccess'
 import {
 	mergeTeamMemberCandidates,
@@ -55,7 +57,29 @@ async function withRequestTimeout<T>(
 	}
 }
 
+function publishSyncedTasks(before: TaskTraceTeamStatus, after: TaskTraceTeamStatus, explicit: boolean) {
+	const ids = new Set<number>()
+	if (explicit) {
+		// A manual sync may return unchanged metadata after the desktop process
+		// already imported the edits. Include removed children to refresh old views.
+		for (const binding of [...(before.bindings ?? []), ...(after.bindings ?? [])]) {
+			if (binding.root_task_id) ids.add(binding.root_task_id)
+			for (const id of binding.task_ids ?? []) if (id > 0) ids.add(id)
+		}
+	} else {
+		// Without live events, the existing status poll can still identify new or
+		// newly resolved notices. A read receipt or last_sync tick is not an edit.
+		const known = new Map((before.notifications ?? []).map(notice => [notice.id, notice]))
+		for (const notice of after.notifications ?? []) {
+			const previous = known.get(notice.id)
+			if (notice.task_id && (previous?.task_id !== notice.task_id || previous?.comment_id !== notice.comment_id)) ids.add(notice.task_id)
+		}
+	}
+	if (ids.size) publishTasktraceTaskChanges([...ids].map(id => ({task_id: id, project_id: 0})))
+}
+
 export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
+	const {authenticated} = useWebSocket()
 	const status = ref<TaskTraceTeamStatus>({enabled: false, bindings: [], conflicts: [], notifications: []})
 	const loading = ref(false)
 	const loaded = ref(false)
@@ -71,11 +95,16 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 	let appliedSequence = 0
 	const hydratingProfiles = new Set<string>()
 
-	function apply(next?: TaskTraceTeamStatus, sequence = ++requestSequence) {
+	function apply(next?: TaskTraceTeamStatus, sequence = ++requestSequence, synced = false) {
 		if (sequence < appliedSequence) return status.value
 		appliedSequence = sequence
 		if (next) {
-			if (!equal(status.value, next)) status.value = next
+			const before = status.value
+			if (!equal(before, next)) status.value = next
+			const missedEvents = loaded.value && !authenticated.value && before !== status.value
+			if (next.enabled && (synced || missedEvents)) {
+				publishSyncedTasks(before, next, synced)
+			}
 			lastReadAt = Date.now()
 			rememberMemberProfiles((next.profiles ?? []).map(profile => ({
 				username: profile.username || '',
@@ -108,7 +137,7 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 		const start = kind === 'read' ? Promise.resolve() : writeTail.catch(() => undefined)
 		const operation = start
 			.then(() => withRequestTimeout(request, timeoutMs))
-			.then(result => apply(result.data, sequence))
+			.then(result => apply(result.data, sequence, kind === 'sync'))
 			.finally(() => {
 				mutations.delete(operation)
 				pending--

@@ -57,6 +57,14 @@ func taskTraceGeneratedImage(file *files.File, cutoff time.Time) bool {
 }
 
 func taskTraceCleanupImages(now time.Time, removeBlob func(int64) error) error {
+	return taskTraceImageCleaner{writeBudget: taskTraceImageCleanupWriteBudget}.run(now, removeBlob)
+}
+
+type taskTraceImageCleaner struct {
+	writeBudget time.Duration
+}
+
+func (cleaner taskTraceImageCleaner) run(now time.Time, removeBlob func(int64) error) error {
 	// The desktop's SQLite writer reservation serializes reference checks with saves.
 	// Other database engines need their own reference locking before enabling this.
 	if db.Type() != schemas.SQLITE || !taskTraceImageCleanupRun.TryLock() {
@@ -120,7 +128,7 @@ func taskTraceCleanupImages(now time.Time, removeBlob func(int64) error) error {
 			taskTraceImageCleanupCursor = file.ID
 			continue
 		}
-		if err := taskTraceCleanupImage(file.ID, now, drafts, removeBlob); err != nil {
+		if err := cleaner.cleanImage(file.ID, now, drafts, removeBlob); err != nil {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				return fmt.Errorf("file %d: %w", file.ID, err)
 			}
@@ -511,8 +519,38 @@ func taskTraceImageCleanupSession(ctx context.Context) (*xorm.Session, error) {
 	return s, nil
 }
 
-func taskTraceCleanupImage(fileID int64, now time.Time, drafts map[int64]bool, removeBlob func(int64) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), taskTraceImageCleanupWriteBudget)
+// A file without a live attachment must have a valid retry checkpoint.
+// Returning nil skips the file without touching its metadata or bytes.
+func taskTraceImageCleanupCheckpoint(s *xorm.Session, file *files.File, attachments []*TaskAttachment, pendingPath string) (*taskTraceImageCleanupPending, error) {
+	pending := &taskTraceImageCleanupPending{FileID: file.ID}
+	switch len(attachments) {
+	case 0:
+		if err := taskTraceTeamReadJSON(pendingPath, pending); err != nil {
+			if os.IsNotExist(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if pending.FileID != file.ID || len(pending.AttachmentIDs) == 0 || len(pending.TaskIDs) == 0 {
+			return nil, errors.New("invalid image cleanup checkpoint")
+		}
+	case 1:
+		pruned, err := s.ID(attachments[0].TaskID).Where("task_trace_view_pruned = ?", true).Exist(&Task{})
+		if err != nil {
+			return nil, err
+		}
+		if pruned {
+			pending.RetiredCreated = file.Created
+		}
+	default:
+		// Duplicated tasks can share the same stored file; never infer ownership.
+		return nil, nil
+	}
+	return pending, nil
+}
+
+func (cleaner taskTraceImageCleaner) cleanImage(fileID int64, now time.Time, drafts map[int64]bool, removeBlob func(int64) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cleaner.writeBudget)
 	defer cancel()
 	s, err := taskTraceImageCleanupSession(ctx)
 	if err != nil {
@@ -552,31 +590,10 @@ func taskTraceCleanupImage(fileID int64, now time.Time, drafts map[int64]bool, r
 	if err := s.Where(builder.Eq{"file_id": fileID}).Find(&attachments); err != nil {
 		return err
 	}
-	// Duplicated tasks can share the same stored file; never infer ownership.
-	if len(attachments) > 1 {
-		return nil
-	}
-	pending := taskTraceImageCleanupPending{FileID: fileID}
 	pendingPath := taskTraceImageCleanupPendingPath(fileID)
-	if len(attachments) == 1 {
-		pruned, err := s.ID(attachments[0].TaskID).Where("task_trace_view_pruned = ?", true).Exist(&Task{})
-		if err != nil {
-			return err
-		}
-		if pruned {
-			pending.RetiredCreated = file.Created
-		}
-	}
-	if len(attachments) == 0 {
-		if err := taskTraceTeamReadJSON(pendingPath, &pending); err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		if pending.FileID != fileID || len(pending.AttachmentIDs) == 0 || len(pending.TaskIDs) == 0 {
-			return errors.New("invalid image cleanup checkpoint")
-		}
+	pending, err := taskTraceImageCleanupCheckpoint(s, file, attachments, pendingPath)
+	if err != nil || pending == nil {
+		return err
 	}
 	retired := !pending.RetiredCreated.IsZero() && pending.RetiredCreated.Equal(file.Created)
 	if !retired && !taskTraceGeneratedImage(file, now.Add(-taskTraceImageCleanupGrace)) {
@@ -592,7 +609,7 @@ func taskTraceCleanupImage(fileID int64, now time.Time, drafts map[int64]bool, r
 		}
 		pending.AttachmentIDs = append(pending.AttachmentIDs, attachment.ID)
 		pending.TaskIDs = append(pending.TaskIDs, attachment.TaskID)
-		if err := taskTraceTeamWriteJSON(pendingPath, &pending); err != nil {
+		if err := taskTraceTeamWriteJSON(pendingPath, pending); err != nil {
 			return err
 		}
 		if _, err := s.ID(attachment.ID).Delete(&TaskAttachment{}); err != nil {
@@ -604,11 +621,11 @@ func taskTraceCleanupImage(fileID int64, now time.Time, drafts map[int64]bool, r
 	}
 	taskTraceTeamMu.Unlock()
 	teamLocked = false
-	return taskTraceFinishImageCleanup(fileID, pending, pendingPath, drafts, removeBlob)
+	return cleaner.finishImageCleanup(fileID, pending, pendingPath, drafts, removeBlob)
 }
 
-func taskTraceFinishImageCleanup(fileID int64, pending taskTraceImageCleanupPending, pendingPath string, drafts map[int64]bool, removeBlob func(int64) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), taskTraceImageCleanupWriteBudget)
+func (cleaner taskTraceImageCleaner) finishImageCleanup(fileID int64, pending *taskTraceImageCleanupPending, pendingPath string, drafts map[int64]bool, removeBlob func(int64) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cleaner.writeBudget)
 	defer cancel()
 	finish, err := taskTraceImageCleanupSession(ctx)
 	if err != nil {
@@ -662,6 +679,11 @@ func taskTraceFinishImageCleanup(fileID int64, pending taskTraceImageCleanupPend
 		if err != nil || referenced {
 			return err
 		}
+	}
+	// A timed-out transaction can already have released its writer since
+	// the last SQL check. Never start a non-transactional delete in that case.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// Keep metadata/checkpoint on sharing errors. Attachment deletion was already
 	// committed, so rollback cannot resurrect a live attachment without its bytes.

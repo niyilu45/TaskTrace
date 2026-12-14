@@ -1,8 +1,18 @@
 import {afterEach, describe, expect, it, vi} from 'vitest'
-import {TaskSaveTimeoutError, taskSaveFailureMessage, withTaskSaveDeadline} from './taskSave'
+import {TaskSaveTimeoutError, taskSaveFailureMessage, transientTaskSaveFailure, withTaskSaveDeadline} from './taskSave'
 
 afterEach(() => vi.useRealTimers())
 describe('bounded task saves', () => {
+	it('does not retry unverifiable shared permissions, but still retries a busy file', () => {
+		const denied = {status: 503, code: 5033, detail: '暂时无法读取共享权限，请检查网络。'}
+		const response = {status: 503, data: denied}
+		for (const error of [denied, {code: 'ERR_BAD_RESPONSE', response}, {reason: {response}}]) {
+			expect(transientTaskSaveFailure(error)).toBe(false)
+			expect(taskSaveFailureMessage(error)).toContain(denied.detail)
+		}
+		expect(transientTaskSaveFailure({status: 503, code: 5032})).toBe(true)
+	})
+
 	it('aborts a stalled request and releases its timer', async () => {
 		vi.useFakeTimers()
 		let signal!: AbortSignal
