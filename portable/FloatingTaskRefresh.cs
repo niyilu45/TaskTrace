@@ -117,12 +117,13 @@ internal sealed partial class FloatingWindow {
             return left.TaskId==right.TaskId && left.Id==right.Id && left.Done==right.Done &&
                 left.Priority==right.Priority && left.Completion==right.Completion && left.Html==right.Html &&
                 left.NoteHtml==right.NoteHtml && left.CompletedAt==right.CompletedAt && left.ReminderAt==right.ReminderAt &&
-                left.RepeatRule==right.RepeatRule;
+                left.RepeatRule==right.RepeatRule && left.EffectiveColorKey==right.EffectiveColorKey;
 
         var leftTask=previous as TaskNode;
         var rightTask=current as TaskNode;
         return previous.Tag is long && Object.Equals(previous.Tag,current.Tag) &&
             previous.ToolTipText==current.ToolTipText &&
+            (leftTask==null?null:leftTask.EffectiveColorKey)==(rightTask==null?null:rightTask.EffectiveColorKey) &&
             (leftTask==null?0:leftTask.ReminderCount)==(rightTask==null?0:rightTask.ReminderCount) &&
             SameTaskTree(previous.Nodes.Cast<TreeNode>(),current.Nodes.Cast<TreeNode>());
     }
@@ -147,13 +148,14 @@ internal sealed partial class FloatingWindow {
         var visible=new List<TreeNode>();
         foreach(var node in flat) {
             long id=(long)node.Tag;SharedList shared;sharedLists.TryGetValue(id,out shared);
-            // A selected parent remains a row while it is the current item.
-            if(ShowTaskRows && (id==selectedTaskRow || (!parentIds.Contains(id) && (matchingTasks==null || matchingTasks.Contains(id)))))visible.Add(node);
+            // Pin a selected parent across layouts, but never bypass the active filters.
+            if(ShowTaskRows && (id==selectedTaskRow || !parentIds.Contains(id)) &&
+                (matchingTasks==null || matchingTasks.Contains(id)))visible.Add(node);
             if(!ShowOutstandingRows || shared==null || shared.Items.Count==0)continue;
             var titles=new List<string>();long cursor=id;
             while(all.ContainsKey(cursor)) {titles.Add((string)all[cursor]["title"]);if(!parents.ContainsKey(cursor))break;cursor=parents[cursor];}
             string path=TaskTreeView.SingleLineSeparator+String.Join(TaskTreeView.SingleLineSeparator,titles);
-            for(int index=0;index<shared.Items.Count;index++)visible.Add(CreateOutstandingNode(id,shared.Items[index],index,path));
+            for(int index=0;index<shared.Items.Count;index++)visible.Add(CreateOutstandingNode(id,shared.Items[index],index,path,parents));
         }
         return visible;
     }
@@ -326,7 +328,6 @@ internal sealed partial class FloatingWindow {
         // Childless nodes report IsExpanded=false even when the user never collapsed
         // them. Do not carry that state onto children arriving from the web/team sync.
         var expansion=SimpleTaskNodes(tasks.Nodes).Where(node=>node.Nodes.Count>0).ToDictionary(node=>(long)node.Tag,node=>node.IsExpanded);
-        long selectedId=SelectedTaskId();
         taskCache=all;taskParents=parents;taskOrder=order.Positions;taskViewId=order.ViewId;
         if(!filterOnly){filterDataReady=true;filterProjectId=project==null?0:project.Id;filterTaskIds=new List<long>(ordered);filterOrder=order;filterSharedLists=reminderSharedLists;}
         if(projectChanged) {
@@ -349,7 +350,6 @@ internal sealed partial class FloatingWindow {
                     else if(background && expansion.TryGetValue(pair.Key,out expanded)) {if(!expanded)pair.Value.Collapse();}
                     else if(query.Length==0 && collapsedTasks.Contains(pair.Key))pair.Value.Collapse();
                 }
-                if(nodes.ContainsKey(selectedId) && nodes[selectedId].TreeView==tasks)tasks.SelectedNode=nodes[selectedId];
                 var selected=FindRefreshNode(selectedKey);if(selected!=null)tasks.SelectedNode=selected;
             }finally{tasks.EndUpdate();rendering=false;}
         }
@@ -387,7 +387,8 @@ internal sealed partial class FloatingWindow {
             } finally {rendering=false;}
             taskSurface.RevealSelection(restoredSelection);
         } else {
-            if(restoredSelection!=null && tasks.SelectedNode!=restoredSelection)tasks.SelectedNode=restoredSelection;
+            // Hiding or removing a leaf must not retarget keyboard actions to its owner.
+            if(selectedKey!="" && tasks.SelectedNode!=restoredSelection)tasks.SelectedNode=restoredSelection;
             var restoredTop=FindRefreshNode(topKey);if(restoredTop!=null && tasks.TopNode!=restoredTop)tasks.TopNode=restoredTop;
         }
         completedHideRefreshAfterUtc=nextCompletionRefreshUtc;

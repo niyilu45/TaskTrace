@@ -10,19 +10,20 @@ internal sealed partial class FloatingWindow {
         return Path.Combine(root,".cache","tasktrace-drafts",kind,taskId.ToString(),safe+".json");
     }
     void WriteDraftCache(string kind,long taskId,string key,object value) {
-        string path=DraftCachePath(kind,taskId,key),directory=Path.GetDirectoryName(path),temporary=path+".tmp";
-        Directory.CreateDirectory(directory);File.WriteAllText(temporary,json.Serialize(value));
-        if(File.Exists(path))File.Delete(path);File.Move(temporary,path);
+        string path=DraftCachePath(kind,taskId,key);
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string temporary=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try {
+            File.WriteAllText(temporary,json.Serialize(value));
+            if(File.Exists(path))File.Replace(temporary,path,null);
+            else File.Move(temporary,path);
+        } finally {
+            try{File.Delete(temporary);}catch(IOException){}catch(UnauthorizedAccessException){}
+        }
     }
     T ReadDraftCache<T>(string kind,long taskId,string key) where T:class {
         try {string path=DraftCachePath(kind,taskId,key);return File.Exists(path)?json.Deserialize<T>(File.ReadAllText(path)):null;}catch{return null;}
     }
     bool HasDraftCache(string kind,long taskId,string key) {return File.Exists(DraftCachePath(kind,taskId,key));}
     void DeleteDraftCache(string kind,long taskId,string key) {try{string path=DraftCachePath(kind,taskId,key);if(File.Exists(path))File.Delete(path);}catch{}}
-    void DeleteDraftCaches(string kind,long taskId) {
-        try {
-            string directory=Path.GetDirectoryName(DraftCachePath(kind,taskId,"all"));
-            if(Directory.Exists(directory))Directory.Delete(directory,true);
-        } catch {}
-    }
 }

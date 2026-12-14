@@ -25,6 +25,11 @@ internal sealed partial class FloatingWindow {
             ProgressTestRecord(43,day,"owner","owner-final","42","first,second","2026-10-13T11:00:00Z"),
             ProgressTestRecord(44,"2026-10-12","member","yesterday","42","final","2026-10-13T12:00:00Z")
         };
+        // A legacy comment with a valid base64 object but no id must not
+        // supply a null dictionary key and prevent the entire calendar opening.
+        var missing=ProgressTestRecord(55,day,"local","","","","2026-10-13T12:00:00Z");
+        missing["comment"]=missing["comment"]+"<!--tasktrace-team:e30-->";
+        if(DailyHistory(new List<Dictionary<string,object>>{missing}).Count!=1)throw new Exception("Malformed metadata hid a progress entry");
         var result=DailyHistory(history);
         if(!result.Select(note=>Convert.ToInt64(note["id"])).SequenceEqual(new long[]{43,42,44}))throw new Exception("Cross-device ids hid a member, another date, or the final revision");
         if(ProgressDates(history).Count!=2)throw new Exception("Calendar lost a progress date");
@@ -37,6 +42,8 @@ internal sealed partial class FloatingWindow {
             ProgressTestRecord(90,day,"member","previous","","","2026-10-13T09:00:00Z"),
             ProgressTestRecord(20,day,"CHINA\\\\member","newest","90","","2026-10-13T10:00:00Z")
         };
+        // The older version has a later wall-clock time in its own time zone.
+        oldPeer[0]["created"]="2026-10-13T17:00:00+08:00";
         oldPeer.Add(oldPeer[1]); // A concurrent paginated read can repeat a row.
         if(DailyHistory(oldPeer).Count!=1 || Convert.ToInt64(DailyHistory(oldPeer)[0]["id"])!=20)throw new Exception("Legacy peer final progress or duplicate page handling failed");
         Console.WriteLine("PASS independent comment ids, owner/member isolation, stable revision history, calendar dates and legacy numeric references.");

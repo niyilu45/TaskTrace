@@ -1,8 +1,23 @@
 import {taskCommentsCreate, taskCommentsUpdate, type TaskComment} from '@/client/generated'
 import {readTaskHistory, invalidateTaskHistory} from './sharedOutstanding'
 import {readTeamCommentMarker} from './tasktraceTeam'
+import {mergedDay} from './progressNotes'
 import {editorContentSignature} from './editorContentSignature'
 import {TaskSaveTimeoutError, taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from './taskSave'
+
+export function progressBase(history: TaskComment[], day: string, author: string) {
+	const selected = mergedDay(history, day, author)
+	const source = selected.id ? history.find(note => note.id === selected.id)?.comment || '' : ''
+	return {selected, source}
+}
+
+export type ProgressBase = ReturnType<typeof progressBase>
+
+// A revision only supersedes the content seen by its editor. An earlier save
+// whose response was lost is the one exception: replay its stable id.
+export function unseenRevision(original: string, latest: ProgressBase, pendingId?: string) {
+	return original !== latest.source && !(pendingId && latest.selected.teamId === pendingId)
+}
 
 // A progress save starts with a read so revisions from a synchronized task
 // can be merged. Retrying this read cannot submit or duplicate a revision.

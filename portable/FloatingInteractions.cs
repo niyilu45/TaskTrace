@@ -377,10 +377,15 @@ internal sealed partial class FloatingWindow {
     static List<string> ProgressEditorImageKeys(string html) {
         return Regex.Matches(html??"",@"<img\b[^>]*>",RegexOptions.IgnoreCase).Cast<Match>().Select(match=>ReferenceAttribute(match.Value,"data-tasktrace-src")??ReferenceAttribute(match.Value,"data-src")??ReferenceAttribute(match.Value,"src")??"").ToList();
     }
+    // Compare where the images sit as well as which attachments they represent.
+    // Strip large previews before normalizing the surrounding markup.
+    static string EditorContentLayout(string html) {
+        string slots=Regex.Replace(html??"",@"<img\b[^>]*>","<img>",RegexOptions.IgnoreCase);
+        return ProgressSnapshotHtml(slots,0,true).Replace("\r\n","\n").Replace("\r","\n");
+    }
     static bool SameProgressEditorContent(string left,string right) {
         if(String.Equals(left,right,StringComparison.Ordinal))return true;
-        Func<string,string> layout=value=>ProgressSnapshotHtml(Regex.Replace(value??"",@"<img\b[^>]*>","",RegexOptions.IgnoreCase),0).Replace("\r\n","\n").Replace("\r","\n");
-        return layout(left)==layout(right) && ProgressEditorImageKeys(left).SequenceEqual(ProgressEditorImageKeys(right),StringComparer.Ordinal);
+        return EditorContentLayout(left)==EditorContentLayout(right) && ProgressEditorImageKeys(left).SequenceEqual(ProgressEditorImageKeys(right),StringComparer.Ordinal);
     }
     static bool SameOutstandingNoteEditorContent(string left,string right) {
         // MSHTML may insert a single BR into an empty editable element when it gains focus.
@@ -458,6 +463,11 @@ internal sealed partial class FloatingWindow {
                     if(MessageBox.Show(dialog,"当前修改尚未保存，是否放弃？\r\n\r\n放弃后再次打开会显示最近一次正式保存的内容。","遗留事项",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return false;
                     DeleteDraftCache("outstanding",id,draftKey());return true;
                 };
+                Action<bool> lockEntry=delegate(bool locked) {
+                    buttons.Enabled=list.Enabled=bulk.Enabled=priority.Enabled=appearance.Enabled=!locked;
+                    input.ReadOnly=locked;
+                    noteEditor.SetReadOnly(locked);
+                };
                 Func<PendingItem,bool,string,Task> loadEditor=async delegate(PendingItem item,bool restoreDraft,string preparedNote) {
                     if(!editorEntry.ChangeKey(FloatingEditorWindows.OutstandingKey(id,item==null?null:item.Id))) {
                         loading=true;
@@ -467,6 +477,7 @@ internal sealed partial class FloatingWindow {
                     }
                     loading=true;
                     editorRevision++;
+                    lockEntry(true);
                     try {
                         uploadedNoteFiles.Clear();
                         lastSubmittedNote=null;
@@ -526,7 +537,7 @@ internal sealed partial class FloatingWindow {
                             }
                         }
                         renderPreviews();
-                    } finally {loading=false;}
+                    } finally {loading=false;if(!writing && !dialog.IsDisposed)lockEntry(false);}
                 };
                 Func<PendingItem,Task> edit=item=>loadEditor(item,true,null);
                 list.SelectedIndexChanged+=async delegate{if(loading || writing)return;var selected=list.SelectedItem as PendingItem;if(selected==null || selected.Id==editingId)return;if(!mayDiscard()){loading=true;list.SelectedItem=shared.Items.FirstOrDefault(item=>item.Id==editingId);loading=false;return;}await edit(selected);};
@@ -585,13 +596,14 @@ internal sealed partial class FloatingWindow {
                 reminder.Click+=async delegate{if(writing||editingId==null)return;if(dirty()){feedback.Text="请先保存当前内容，再设置提醒。";return;}string selectedId=editingId;reminder.Enabled=false;try{if(await ShowReminderEditor(id,selectedId,dialog)){shared=ReadShared(await ReadHistory(id));render();var selected=shared.Items.FirstOrDefault(item=>item.Id==selectedId);if(selected!=null){loading=true;list.SelectedItem=selected;loading=false;await edit(selected);}feedback.Text="提醒已保存，并已同步到网页模式。";}}catch(Exception e){feedback.Text="提醒未保存："+e.Message;}finally{if(!dialog.IsDisposed)reminder.Enabled=editingId!=null;}};
                 Func<bool,Task<bool>> write=async delegate(bool deleting){
                     if(loading || writing || (deleting && editingId==null))return false;
-                    if(!deleting && noteEditor.IsPastePending){feedback.Text="正在读取粘贴的图文，请完成后再保存。";return false;}
                     if(!deleting && String.IsNullOrWhiteSpace(input.Text) && pictures.Count==0 && (removeExistingImages || !Regex.IsMatch(originalHtml,@"<img\b",RegexOptions.IgnoreCase))){feedback.Text="请输入内容或添加图片。";return false;}
 
                     editorRevision++;
-                    writing=true;buttons.Enabled=false;list.Enabled=false;input.ReadOnly=true;noteEditor.SetReadOnly(true);priority.Enabled=false;appearance.Enabled=false;
-                    feedback.Text=deleting?"正在删除遗留事项…":"正在保存遗留事项…";
+                    writing=true;buttons.Enabled=list.Enabled=bulk.Enabled=false;input.ReadOnly=true;
                     string savedDraftKey=draftKey(),continueEditingId=!deleting?editingId:null;bool persisted=false;try{
+                        if(!deleting && !await noteEditor.FinishPaste(feedback))return false;
+                        lockEntry(true);
+                        feedback.Text=deleting?"正在删除遗留事项…":"正在保存遗留事项…";
                         using(BeginFloatingSave()){
                         bool textChanged=OutstandingEditorText(OutstandingTextHtml(input.Text))!=originalText;
                         bool noteChanged=noteDirty();
@@ -648,7 +660,7 @@ internal sealed partial class FloatingWindow {
                         feedback.Text=deleting?"遗留事项已删除，可按 Ctrl+Z 撤销。":"已正式保存。备注和图片随遗留事项保存，所有日期共享。";if(deleting)await RefreshUndo();return true;
                         }
                     }catch(Exception e){Error(e);feedback.Text=persisted?"遗留事项已保存，显示刷新未完成；可稍后重新打开查看。"+FloatingRefreshFailure(e):FloatingSaveFailure(e);recover.Visible=!persisted && editingId!=null;return persisted;}
-                    finally{writing=false;buttons.Enabled=true;list.Enabled=true;input.ReadOnly=false;noteEditor.SetReadOnly(false);priority.Enabled=true;appearance.Enabled=true;}
+                    finally{writing=false;if(!dialog.IsDisposed)lockEntry(false);}
                 };
                 save.Click+=async delegate{await write(false);};remove.Click+=async delegate{if(editingId==null || MessageBox.Show(dialog,"确定删除当前遗留事项？删除后可按 Ctrl+Z 撤销。","删除遗留事项",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;await write(true);};
                 input.TextChanged+=delegate{if(!loading && !writing && dirty())feedback.Text="内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。";};
@@ -656,12 +668,12 @@ internal sealed partial class FloatingWindow {
                 priority.SelectedIndexChanged+=delegate{if(!loading && !writing && dirty())feedback.Text="内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。";};
                 appearance.SelectedIndexChanged+=delegate{if(!loading && !writing && dirty())feedback.Text="背景色尚未保存；仅保存到本机，不会同步给协作成员。";};
                 dialog.KeyDown+=delegate(object sender,KeyEventArgs e){
-                    if(e.Control && e.KeyCode==Keys.V && !writing && !noteEditor.ContainsFocus) {
+                    if(e.Control && e.KeyCode==Keys.V && !loading && !writing && !noteEditor.ContainsFocus) {
                         try{var bytes=FloatingClipboard.ImageOnlyBytes(Clipboard.GetDataObject());if(bytes!=null){e.SuppressKeyPress=true;pictures.Add(new PastedImage{Bytes=bytes});renderPreviews();feedback.Text="已粘贴遗留事项图片，可右击缩略图复制原图。";}}catch{feedback.Text="剪贴板读取失败，请重试。";}
                     }
                     if(e.Control && e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;save.PerformClick();}
                 };
-                var autoTimer=new Timer{Interval=autoSaveSeconds*1000};autoTimer.Tick+=delegate{if(autoSaveEnabled && !loading && !writing && dirty())try{cacheOutstanding();}catch(Exception e){feedback.Text="草稿缓存失败："+e.Message+"；内容仍在当前窗口中。";}};autoTimer.Start();
+                var autoTimer=new Timer{Interval=autoSaveSeconds*1000};autoTimer.Tick+=delegate{if(autoSaveEnabled && !loading && !writing && !noteEditor.IsPastePending && dirty())try{cacheOutstanding();}catch(Exception e){feedback.Text="草稿缓存失败："+e.Message+"；内容仍在当前窗口中。";}};autoTimer.Start();
                 Action discardOutstandingChanges=delegate{
                     updateDiscarded=true;
                     autoTimer.Stop();
@@ -702,7 +714,7 @@ internal sealed partial class FloatingWindow {
                 bool closeAfterSave=false,closeSavePending=false;
                 dialog.FormClosing+=delegate(object sender,FormClosingEventArgs e){
                     if(closeAfterSave || editParentRequested || verify)return;
-                    if(writing || closeSavePending){e.Cancel=true;return;}
+                    if(loading || writing || closeSavePending){e.Cancel=true;return;}
                     if(!dirty()){DeleteDraftCache("outstanding",id,draftKey());return;}
                     var choice=MessageBox.Show(dialog,"当前遗留事项尚未保存。是否保存后关闭？\r\n\r\n选择“不保存”会丢弃草稿，下次打开显示最近一次正式保存的内容。","遗留事项",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Question);
                     if(choice==DialogResult.Cancel){e.Cancel=true;return;}
@@ -745,11 +757,19 @@ internal sealed partial class FloatingWindow {
     }
     async Task<byte[]> DownloadImage(string path){
         string safe=AttachmentPath(path);if(safe==null)throw new Exception("不支持的图片地址。");
-        // Refresh independently before streaming binary content. Never send tokens to external URLs.
-        var parts=safe.Split('/');await Api("GET","/tasks/"+parts[4],null);
-        using(var request=new HttpRequestMessage(HttpMethod.Get,url+safe)){
-            request.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",token);
+        // Request the attachment directly. Renew the session only if that request
+        // is rejected, without a separate task read for each embedded image.
+        bool renewed=false,retriedBusy=false;
+        for(;;)using(var request=new HttpRequestMessage(HttpMethod.Get,url+safe)){
+            string requestToken=token;
+            request.Headers.Authorization=new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer",requestToken);
             using(var response=await SendLocalRequest(http,request)){
+                if(response.StatusCode==HttpStatusCode.Unauthorized && !renewed) {
+                    renewed=true;await RefreshDesktopSession(requestToken);continue;
+                }
+                if(response.StatusCode==HttpStatusCode.ServiceUnavailable && !retriedBusy) {
+                    retriedBusy=true;await Task.Delay(180,SaveCancellation);continue;
+                }
                 if(!response.IsSuccessStatusCode)throw new Exception("图片无法读取，请关闭窗口后重试。");
                 return await response.Content.ReadAsByteArrayAsync();
             }

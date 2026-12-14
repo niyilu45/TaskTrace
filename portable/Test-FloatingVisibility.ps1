@@ -19,7 +19,8 @@ using System.Windows.Forms;
 internal sealed class VisibilityApi : HttpMessageHandler {
     internal readonly List<Dictionary<string,object>> Tasks=new List<Dictionary<string,object>>();
     internal readonly Dictionary<long,List<Dictionary<string,object>>> Notes=new Dictionary<long,List<Dictionary<string,object>>>();
-    internal int TaskPages,CommentReads;
+    internal int TaskPages,CommentReads,ProjectReads;
+    internal TaskCompletionSource<bool> HoldProjectReads;
     internal VisibilityApi(){
         for(int id=1;id<=210;id++)Tasks.Add(new Dictionary<string,object>{{"id",id},{"title","task "+id},{"done",id==10},{"priority",3},{"comment_count",0}});
         Tasks[1]["related_tasks"]=new Dictionary<string,object>{{"parenttask",new[]{new Dictionary<string,object>{{"id",1}}}}};
@@ -35,7 +36,11 @@ internal sealed class VisibilityApi : HttpMessageHandler {
         string path=request.RequestUri.AbsolutePath;var q=HttpUtility.ParseQueryString(request.RequestUri.Query);int p=q["page"]==null?1:Int32.Parse(q["page"]);
         object result;
         if(path.EndsWith("/tasktrace/undo"))result=new{id=0,label=""};
-        else if(path.EndsWith("/projects"))result=new{items=new[]{new{id=1,title="Fixture project"}},total=1};
+        else if(path.EndsWith("/projects")){
+            ProjectReads++;result=new{items=new[]{new{id=1,title="Fixture project"}},total=1};
+            if(HoldProjectReads!=null)return HoldProjectReads.Task.ContinueWith(_=>
+                new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(new JavaScriptSerializer().Serialize(result))});
+        }
         else if(path.EndsWith("/views"))result=new{items=new object[0]};
         else if(path.EndsWith("/tasks")){TaskPages++;result=new{items=Tasks.OrderByDescending(t=>Convert.ToInt64(t["id"])).Skip((p-1)*100).Take(100).ToArray(),total_pages=3,total=Tasks.Count};}
         else if(path.EndsWith("/comments")){
@@ -47,8 +52,10 @@ internal sealed class VisibilityApi : HttpMessageHandler {
     }
 }
 internal sealed partial class FloatingWindow {
-    internal FloatingWindow(string directory,VisibilityApi api) {
-        root=directory;data=directory;url="http://127.0.0.1:1";selfTest=true;
+    MouseButtons fixtureMouseButtons;
+    Point fixtureMousePosition;
+    internal FloatingWindow(string directory,VisibilityApi api,bool test=true) {
+        root=directory;data=directory;url="http://127.0.0.1:1";selfTest=test;
         http.Dispose();http=new HttpClient(api);token="fixture";
         projects.Items.Add(new Project{Id=1,Title="Fixture project"});projects.SelectedIndex=0;projectsDirty=false;
         ShowInTaskbar=false;Opacity=0;ClientSize=new Size(450,300);
@@ -64,9 +71,6 @@ internal sealed partial class FloatingWindow {
         return true;
     }
     async Task ReadVisibility(bool background=false,bool filterOnly=false) {
-        // The isolated HTTP handler completes synchronously. Wait for a physical
-        // user mouse gesture to finish before testing the production idle guard.
-        if(background)for(int attempt=0;AutoRefreshInteractionActive() && attempt<250;attempt++)await Task.Delay(20);
         if(!await LoadTasks(background,filterOnly))throw new Exception("Current load was cancelled: visible="+Visible+
             ", busy="+busy+", rendering="+rendering+", dragging="+dragging+", interacting="+AutoRefreshInteractionActive());
         // Production keeps the native TreeView off-screen. Do not explicitly rebuild here:
@@ -292,6 +296,54 @@ internal sealed partial class FloatingWindow {
         }finally{singleLine.CheckedChanged-=changed;taskSurface.ClearSelection();collapsedTasks.Clear();}
         Console.WriteLine("PASS checkbox switches preserve exact task, parent and outstanding selection and reveal the rendered row across scroll, collapsed ancestors, identical item IDs and refresh.");
     }
+    internal async Task TestLayoutFiltering(VisibilityApi api) {
+        var failures=new List<string>();
+        simpleMode=false;search.Text="";displayTasks=displayOutstanding=true;SetDisplayStatuses(displayStates);
+        visiblePriorities.Clear();visiblePriorities.UnionWith(Enumerable.Range(0,10));collapsedTasks.Clear();
+        singleLine.Checked=false;ApplyTaskTreeLayout();await ReadVisibility();
+        SelectLayoutRow("task:178");
+        singleLine.Checked=true;await ChangeTaskTreeLayout();
+        AssertLayoutSelection("task:178");
+        search.Text="Identical item title";await ReadVisibility(false,true);
+        taskSurface.TestKey(Keys.Control|Keys.A);
+        if(tasks.Nodes.Count!=2 || SelectedActionNodes().Count!=2 || SelectedActionNodes().Any(node=>node.Tag is long) ||
+            searchMatchedCount!=tasks.Nodes.Count)failures.Add("A previously selected parent leaked into a flat search and Ctrl+A.");
+        taskSurface.ClearSelection();search.Text="";await ReadVisibility(false,true);
+        SelectLayoutRow("task:180");visiblePriorities.Remove(7);await ReadVisibility();
+        if(FindRefreshNode("task:180")!=null || FindRefreshNode("leaf:180:same-id")==null)
+            failures.Add("A selected task bypassed the priority filter when an outstanding item matched.");
+        visiblePriorities.Add(7);taskSurface.ClearSelection();await ReadVisibility();
+        SelectLayoutRow("leaf:180:same-id");displayOutstanding=false;await ReadVisibility();
+        int completions=0,opened=0;taskSurface.CompletionClicked=delegate{completions++;};
+        taskSurface.NodeDoubleClicked=delegate{opened++;};
+        taskSurface.TestKey(Keys.Space);taskSurface.TestKey(Keys.Enter);
+        if(completions!=0 || opened!=0 || tasks.SelectedNode!=null)
+            failures.Add("Hiding a selected outstanding item redirected keyboard actions to an unselected task.");
+        SelectLayoutRow("task:180");
+        taskSurface.TestKey(Keys.Space);taskSurface.TestKey(Keys.Enter);
+        if(completions!=1 || opened!=1)failures.Add("A visible, selected row no longer handled keyboard actions.");
+        taskSurface.TestSelectionClick(taskSurface.TitleBounds(tasks.SelectedNode),MouseButtons.Left,Keys.Control);
+        taskSurface.TestKey(Keys.Space);taskSurface.TestKey(Keys.Enter);
+        if(completions!=1 || opened!=1)failures.Add("A Ctrl-deselected item still handled keyboard actions.");
+        taskSurface.ClearSelection();displayOutstanding=true;displayTasks=false;
+        // Move the branch between two identically named parents. The path and IDs do
+        // not change, so the inherited color alone must refresh retained rows.
+        var previousParent=api.Tasks[178]["related_tasks"];
+        api.Tasks[176]["title"]=api.Tasks[177]["title"];
+        localTaskColors[177]="mint";localTaskColors[178]="soft-rose";
+        localOutstandingColors[OutstandingAppearanceKey(179,"same-id")]="lavender";
+        api.Tasks[178]["related_tasks"]=new Dictionary<string,object>{{"parenttask",new[]{new Dictionary<string,object>{{"id",177}}}}};
+        await ReadVisibility();
+        Func<long,string> leafColor=id=>((OutstandingLeaf)FindRefreshNode("leaf:"+id+":same-id").Tag).EffectiveColorKey;
+        if(leafColor(180)!="mint" || leafColor(179)!="lavender")
+            failures.Add("The first flat layout after moving a branch used stale inherited colors.");
+        api.Tasks[178]["related_tasks"]=previousParent;await ReadVisibility(true);
+        if(leafColor(180)!="soft-rose" || leafColor(179)!="lavender")
+            failures.Add("A background refresh between identically named ancestors lost inherited or local colors.");
+        localTaskColors.Clear();localOutstandingColors.Clear();displayTasks=true;singleLine.Checked=false;ApplyTaskTreeLayout();
+        if(failures.Count>0)throw new Exception(String.Join(Environment.NewLine,failures));
+        Console.WriteLine("PASS filtered flat selection, keyboard targets, and inherited local colors.");
+    }
     void SelectLayoutRow(string key) {
         var row=FindRefreshNode(key);var bounds=taskSurface.NodeBounds(row);
         if(bounds.IsEmpty)throw new Exception("Could not find the selection fixture "+key);
@@ -311,6 +363,38 @@ internal sealed partial class FloatingWindow {
         if(RefreshNodeKey(node)!=key || !taskSurface.IsSelected(node) ||
             !taskSurface.ClientRectangle.IntersectsWith(taskSurface.NodeBounds(node)))
             throw new Exception("Layout did not retain and reveal "+key+" (selected "+RefreshNodeKey(node)+", offset "+taskSurface.ScrollOffset+").");
+    }
+    internal async Task TestExpiryRefresh(VisibilityApi api) {
+        // Drive real timer ticks manually. No watcher, database or live server is started.
+        autoRefreshInitialized=true;autoRefreshDatabaseRetryAfterUtc=DateTime.MaxValue;
+        SetDisplayStatuses(new[]{"to-do"});completedHideDelayMinutes=5;
+        visiblePriorities.Clear();visiblePriorities.UnionWith(Enumerable.Range(0,10));
+        api.Tasks[3]["done"]=true;RememberTaskCompletion(4,true);await ReadVisibility();
+        if(FindRefreshNode("task:4")==null)throw new Exception("Missing task during completion grace period.");
+        recentlyCompletedTasks[4]=DateTime.UtcNow.AddMinutes(-6);completedHideRefreshAfterUtc=DateTime.UtcNow.AddMinutes(-1);
+        SignalAutoRefreshChange();autoRefreshLastSignalUtc=DateTime.UtcNow.AddSeconds(-1);
+        var gate=api.HoldProjectReads=new TaskCompletionSource<bool>();
+        int before=api.ProjectReads;
+        fixtureMouseButtons=MouseButtons.Left;
+        fixtureMousePosition=new Point(Bounds.Right+10,Bounds.Bottom+10);
+        if(AutoRefreshInteractionActive())throw new Exception("Dragging in a different application blocked synchronization.");
+        fixtureMousePosition=new Point(Bounds.Left+10,Bounds.Top+10);
+        AutoRefreshTimerTick(null,EventArgs.Empty);
+        if(!AutoRefreshInteractionActive() || api.ProjectReads!=before || !AutoRefreshPending || AutoRefreshInProgress)
+            throw new Exception("A mouse gesture did not defer a pending background refresh.");
+        fixtureMouseButtons=MouseButtons.None;
+        for(int tick=0;tick<3;tick++)AutoRefreshTimerTick(null,EventArgs.Empty);
+        int starts=api.ProjectReads-before;
+        api.HoldProjectReads=null;gate.SetResult(true);
+        for(int i=0;i<200 && (AutoRefreshInProgress || AutoRefreshPending);i++)await Task.Delay(10);
+        if(starts!=1 || api.ProjectReads!=before+1 || AutoRefreshPending || AutoRefreshInProgress || FindRefreshNode("task:4")!=null)
+            throw new Exception("Completion expiry and a database change launched competing loads: "+starts+" simultaneous project reads.");
+        int reads=api.ProjectReads;
+        completedHideRefreshAfterUtc=DateTime.UtcNow.AddMinutes(-1);
+        AutoRefreshTimerTick(null,EventArgs.Empty);
+        if(api.ProjectReads!=reads || completedHideRefreshAfterUtc!=DateTime.MaxValue)
+            throw new Exception("A timer-only expiry reloaded unchanged data.");
+        Console.WriteLine("PASS mouse gestures defer pending updates; slow database refresh coalesces completion deadlines and repeated ticks; timer-only expiry uses the cached snapshot.");
     }
     internal async Task TestEmptyDataTransitions(VisibilityApi api) {
         api.Tasks.Clear();
@@ -389,8 +473,15 @@ internal static class FloatingVisibilityTests {
     [STAThread] static int Main(){
         Application.EnableVisualStyles();var api=new VisibilityApi();int result=0;
         using(var app=new FloatingWindow(AppDomain.CurrentDomain.BaseDirectory,api)){
-            app.Shown+=async delegate{try{await app.TestSearchCounters(api);api.TaskPages=api.CommentReads=0;await app.TestVisibility(api);await app.TestStatusFilters(api);await app.TestRowTypeFilters();await app.TestNewChildrenAndLegacyLists(api);await app.TestLayoutSelection(api);await app.TestEmptyDataTransitions(api);}catch(Exception ex){Console.Error.WriteLine(ex);result=1;}finally{app.Close();}};
+            app.Shown+=async delegate{try{await app.TestSearchCounters(api);api.TaskPages=api.CommentReads=0;await app.TestVisibility(api);await app.TestStatusFilters(api);await app.TestRowTypeFilters();await app.TestNewChildrenAndLegacyLists(api);await app.TestLayoutSelection(api);await app.TestLayoutFiltering(api);await app.TestEmptyDataTransitions(api);}catch(Exception ex){Console.Error.WriteLine(ex);result=1;}finally{app.Close();}};
             Application.Run(app);
+        }
+        if(result==0) {
+            var timerApi=new VisibilityApi();
+            using(var timerApp=new FloatingWindow(AppDomain.CurrentDomain.BaseDirectory,timerApi,false)){
+                timerApp.Shown+=async delegate{try{await timerApp.TestExpiryRefresh(timerApi);}catch(Exception ex){Console.Error.WriteLine(ex);result=1;}finally{timerApp.Close();}};
+                Application.Run(timerApp);
+            }
         }
         return result;
     }
@@ -400,12 +491,20 @@ $harness=Join-Path $testRoot 'FloatingVisibilityTests.cs'
 [IO.File]::WriteAllText($harness,$source,[Text.UTF8Encoding]::new($false))
 $compiler=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $binary=Join-Path $testRoot 'FloatingVisibilityTests.exe'
-$sources=@(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Floating*.cs' | ForEach-Object FullName)
+# WinForms reports global mouse buttons, even while a different app has focus.
+# Substitute only that external input in the temporary test assembly. Leave the
+# real interaction guard, timer and every in-flight refresh check intact.
+$refreshCopy=Join-Path $testRoot 'FloatingAutoRefresh.cs'
+$refreshText=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'FloatingAutoRefresh.cs'))
+if(([regex]::Matches($refreshText,'Control\.MouseButtons')).Count -ne 1){throw 'Expected one desktop mouse state read in FloatingAutoRefresh.cs.'}
+[IO.File]::WriteAllText($refreshCopy,$refreshText.Replace('Control.MouseButtons','fixtureMouseButtons').Replace('Control.MousePosition','fixtureMousePosition'),[Text.UTF8Encoding]::new($true))
+$sources=@(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Floating*.cs' | Where-Object Name -ne 'FloatingAutoRefresh.cs' | ForEach-Object FullName)
+$sources+=$refreshCopy
 & $compiler /nologo /target:exe /platform:x64 /optimize+ /main:FloatingVisibilityTests /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Net.Http.dll /reference:System.Web.Extensions.dll /reference:System.Web.dll ('/out:'+$binary) @sources $harness
 if($LASTEXITCODE -ne 0){throw 'Visibility test compilation failed.'}
 $stdout=Join-Path $testRoot 'results.txt';$stderr=Join-Path $testRoot 'errors.txt'
 $process=Start-Process -FilePath $binary -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-if(!$process.WaitForExit(30000)){ $process.Kill();throw 'Visibility test timed out.' }
+if(!$process.WaitForExit(60000)){ $process.Kill();throw 'Visibility test timed out.' }
 $process.WaitForExit();$process.Refresh()
 Get-Content -LiteralPath $stdout
 if((Get-Item -LiteralPath $stderr).Length -gt 0){Get-Content -LiteralPath $stderr;throw 'Visibility test failed'}

@@ -3,6 +3,12 @@ const teamLinkPrefix = 'tasktrace-team://import/'
 
 export type TeamCommentMarker = {id: string, author: string, editor?: string}
 
+// The marker identifies the stored revision. It must never become part of a
+// draft, otherwise a reference-only edit can be mistaken for a retried save.
+export function stripTeamCommentMarkers(html: string) {
+	return html.replace(new RegExp(marker, 'g'), '')
+}
+
 export function readTeamCommentMarker(html: string): TeamCommentMarker | null {
 	const encoded = html.match(marker)?.[1]
 	if (!encoded) return null

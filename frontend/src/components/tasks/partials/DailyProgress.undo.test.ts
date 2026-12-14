@@ -1,12 +1,14 @@
+import {createHash} from 'node:crypto'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createPinia, setActivePinia} from 'pinia'
 import {mount, flushPromises, type VueWrapper} from '@vue/test-utils'
 import DailyProgress from './DailyProgress.vue'
 import DailyProgressMemberEditor from './DailyProgressMemberEditor.vue'
-import {taskCommentsCreate} from '@/client/generated'
+import {taskCommentsCreate, taskCommentsUpdate} from '@/client/generated'
 import {changeOutstanding, readTaskHistory, sharedOutstanding} from '@/helpers/sharedOutstanding'
 import {readTeamCommentMarker, serializeTeamCommentMarker} from '@/helpers/tasktraceTeam'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
+import {serializeProgressReferences} from '@/helpers/progressReferences'
 import {undoBlockReason, undoInProgress} from '@/helpers/tasktraceUndo'
 
 const draftMocks = vi.hoisted(() => ({write: vi.fn(async () => {}), read: vi.fn(async () => null), remove: vi.fn(async () => {}), check: undefined as undefined | (() => Promise<void>)}))
@@ -36,6 +38,12 @@ vi.mock('./ReadonlyRichText.vue', () => ({default: {template: '<span />'}}))
 
 let wrapper: VueWrapper
 beforeEach(() => {
+	// Resolve SHA-256 on the same event loop as Vue. flushPromises() does not
+	// wait for the separate Web Crypto worker that the save-helper tests use.
+	vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (_, data) => {
+		const bytes = new Uint8Array(data as ArrayBuffer)
+		return Uint8Array.from(createHash('sha256').update(bytes).digest()).buffer
+	})
 	setActivePinia(createPinia())
 	const teamStore = useTasktraceTeamStore()
 	teamStore.loaded = true
@@ -46,6 +54,7 @@ afterEach(() => {
 	localStorage.clear()
 	undoInProgress.value = false
 	draftMocks.check = undefined
+	vi.restoreAllMocks()
 	vi.clearAllMocks()
 })
 
@@ -91,6 +100,9 @@ describe('daily progress Undo drafts', () => {
 		await flushPromises()
 		expect(changeOutstanding).not.toHaveBeenCalled()
 		expect(taskCommentsCreate).toHaveBeenCalledTimes(1)
+		expect(vi.mocked(taskCommentsCreate).mock.calls[0][0].headers).toMatchObject({
+			'X-TaskTrace-Comment-SHA256': createHash('sha256').update('').digest('hex'),
+		})
 	})
 
 	it('reuses the same save marker when a comment request is retried', async () => {
@@ -148,7 +160,8 @@ describe('daily progress Undo drafts', () => {
 		await alice.trigger('submit')
 		await flushPromises()
 
-		const request = vi.mocked(taskCommentsCreate).mock.calls.at(-1)?.[0]
+		const calls = vi.mocked(taskCommentsCreate).mock.calls
+		const request = calls[calls.length - 1]?.[0]
 		const body = request?.body?.comment || ''
 		expect(body).toContain('alice corrected')
 		expect(body).toContain('data-tasktrace-team-merged="alice-old,alice-final"')
@@ -365,4 +378,229 @@ it('does not rewrite unchanged progress just because its saved heading reference
 	expect(readTaskHistory).toHaveBeenCalledTimes(before)
 	expect(taskCommentsCreate).not.toHaveBeenCalled()
 	expect(wrapper.get('[role=status]').text()).toContain('没有需要保存的修改')
+})
+
+describe('daily progress editor isolation', () => {
+	const day = '2026-12-01'
+	const member = {id: 10, comment: '<h3>每日进展 · 2026-12-01</h3><p>member text</p>' + serializeTeamCommentMarker({id: 'alice-first', author: 'alice'})}
+	const controls = () => wrapper.vm as unknown as {switchDate: (day: string) => Promise<boolean>, refreshHistory: () => Promise<boolean>}
+	async function openDay() {
+		wrapper = mount(DailyProgress, {props: {taskId: 81}})
+		await flushPromises()
+		expect(await controls().switchDate(day)).toBe(true)
+		await flushPromises()
+	}
+
+	it('submits a new revision with exactly one fresh marker when only a reference is removed', async () => {
+		const teamStore = useTasktraceTeamStore()
+		teamStore.status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const marker = serializeTeamCommentMarker({id: 'old-team-id', author: 'current'})
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 81, date: '2026-11-30', commentIds: [1], html: '<p>already fixed</p>'}])
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([{id: 5, comment: '<h3>每日进展 · 2026-12-01</h3><p>unchanged body' + marker + '</p>' + quote}])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		await wrapper.get('.reference-toggle').trigger('click')
+		await wrapper.get('.reference-heading button').trigger('click')
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await flushPromises()
+		const body = vi.mocked(taskCommentsCreate).mock.calls[0][0].body?.comment || ''
+		expect(body).toContain('data-tasktrace-team-merged="old-team-id"')
+		expect(body).toContain('<p>unchanged body</p>')
+		expect(body).not.toContain('already fixed')
+		expect(body).not.toContain(marker)
+		expect(body.match(/<!--tasktrace-team:/g)).toHaveLength(1)
+	})
+
+	it('keeps a member editor mounted while paste and save are pending', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
+		let release!: () => void
+		const gate = new Promise<void>(resolve => {release = resolve})
+		vi.mocked(taskCommentsCreate).mockImplementationOnce(async () => {
+			await gate
+			return {data: {id: 99}} as never
+		})
+		await openDay()
+		const second = {id: 11, comment: '<h3>每日进展 · 2026-12-01</h3><p>another editor</p>' + serializeTeamCommentMarker({id: 'bob-first', author: 'bob'})}
+		vi.mocked(readTaskHistory).mockResolvedValue([member, second])
+		await controls().refreshHistory()
+		await flushPromises()
+		const form = wrapper.findAllComponents(DailyProgressMemberEditor).find(child => child.props('author') === 'bob')!
+		const editor = form.getComponent({name: 'ProgressTestEditor'})
+		editor.vm.$emit('uploading', true)
+		await flushPromises()
+		expect(wrapper.get('#progress-date-81').attributes('disabled')).toBeDefined()
+		expect(await controls().switchDate('2026-12-02')).toBe(false)
+		await form.get('textarea').setValue('<p>revised</p><img src="/api/v1/tasks/81/attachments/7">')
+		editor.vm.$emit('uploading', false)
+		await flushPromises()
+		await form.trigger('submit')
+		await flushPromises()
+		expect(wrapper.get('#progress-date-81').attributes('disabled')).toBeDefined()
+		expect(await controls().switchDate('2026-12-02')).toBe(false)
+		release()
+		await flushPromises()
+		expect(draftMocks.remove).toHaveBeenCalledWith('progress', 81, day + '--bob')
+		expect(await controls().switchDate('2026-12-02')).toBe(true)
+	})
+
+	it('checks the original ordinary progress version even after a refresh and date switch', async () => {
+		const marker = serializeTeamCommentMarker({id: 'local-progress-original', author: 'current'})
+		const original = '<h3>每日进展 · 2026-12-01</h3>\r\n<p>我的原文</p>' + marker
+		const remote = original.replace('我的原文', '另一个窗口的修改')
+		const checksum = async (text: string) => {
+			const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+			return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+		}
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([{id: 20, comment: original}])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsUpdate).mockRejectedValueOnce({status: 409, code: 4098, detail: 'Progress changed'})
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		await editor.setValue('<p>my unsaved edit</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([{id: 20, comment: remote}])
+		await controls().refreshHistory()
+		await controls().switchDate('2026-12-02')
+		await controls().switchDate(day)
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await vi.waitFor(() => expect(wrapper.get('[role=status]').text()).toContain('已在其他地方修改'))
+		expect(taskCommentsUpdate).toHaveBeenCalledOnce()
+		expect(vi.mocked(taskCommentsUpdate).mock.calls[0][0].headers).toMatchObject({'X-TaskTrace-Comment-SHA256': await checksum(original)})
+		expect(editor.element.value).toContain('my unsaved edit')
+		expect(wrapper.emitted('saved')).toBeUndefined()
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		await wrapper.get('details.progress-reference button').trigger('click')
+		expect(editor.element.value).toContain('my unsaved edit')
+		expect(taskCommentsUpdate).toHaveBeenCalledOnce()
+		vi.mocked(taskCommentsUpdate).mockResolvedValueOnce({data: {id: 20}} as never)
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await vi.waitFor(() => expect(wrapper.emitted('saved')).toHaveLength(1))
+		expect(vi.mocked(taskCommentsUpdate).mock.calls[1][0].headers).toMatchObject({'X-TaskTrace-Comment-SHA256': await checksum(remote)})
+	})
+
+	it('uses a valid stable draft key for the same member across account formats', async () => {
+		wrapper = mount(DailyProgressMemberEditor, {props: {taskId: 81, date: day, author: 'CHINA\\Alice', editor: 'current', history: [member]}})
+		await flushPromises()
+		expect(draftMocks.read).toHaveBeenCalledWith('progress', 81, day + '--alice')
+		await wrapper.get('textarea').setValue('<p>still editing</p>')
+		await wrapper.setProps({author: 'alice@example.com'})
+		await flushPromises()
+		expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toContain('still editing')
+		await wrapper.setProps({author: 'CHINA\\中文账号'})
+		await flushPromises()
+		expect(draftMocks.read).toHaveBeenLastCalledWith('progress', 81, expect.stringMatching(/^[A-Za-z0-9._-]{1,120}$/))
+	})
+
+	it.each(['current', 'alice'])('keeps the draft for %s until a concurrent shared revision is reviewed', async author => {
+		const teamStore = useTasktraceTeamStore()
+		teamStore.status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const note = (id: number, content: string) => ({id, comment: '<h3>每日进展 · 2026-12-01</h3><p>' + content + '</p>' + serializeTeamCommentMarker({id: 'shared-' + id, author})})
+		const first = note(11, 'original')
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([first])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>(author === 'current' ? '.daily-progress__editor textarea' : '.member-progress-editor textarea')
+		const submit = () => author === 'current' ? wrapper.get('.daily-progress__heading-row button').trigger('click') : wrapper.get('.member-progress-editor').trigger('submit')
+		await editor.setValue('<p>local draft</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([first, note(12, 'remote revision')])
+		await controls().refreshHistory()
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		expect(editor.element.value).toContain('local draft')
+		await wrapper.get('details.progress-reference button').trigger('click')
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		await editor.setValue('<p>local draft and remote revision</p>')
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		const body = vi.mocked(taskCommentsCreate).mock.calls[0][0].body?.comment
+		expect(body).toContain('local draft and remote revision')
+		expect(body).toContain('shared-12')
+		expect(vi.mocked(taskCommentsCreate).mock.calls[0][0].headers).toMatchObject({
+			'X-TaskTrace-Comment-SHA256': createHash('sha256').update(note(12, 'remote revision').comment).digest('hex'),
+		})
+	})
+
+	it('offers review when the server rejects a member revision changed between the read and write', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
+		await openDay()
+		const form = wrapper.get('.member-progress-editor')
+		await form.get('textarea').setValue('<p>do not overwrite</p>')
+		vi.mocked(taskCommentsCreate).mockImplementationOnce(async () => {
+			vi.mocked(readTaskHistory).mockResolvedValue([{...member, comment: member.comment.replace('member text', 'changed after preflight')}])
+			throw {status: 409, code: 4098}
+		})
+		await form.trigger('submit')
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(form.get('details.progress-reference').text()).toContain('请核对')
+		expect(form.get<HTMLTextAreaElement>('textarea').element.value).toContain('do not overwrite')
+		expect(wrapper.emitted('saved')).toBeUndefined()
+	})
+
+	it('keeps a dirty member editor visible when a refresh removes its last revision', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
+		await openDay()
+		await wrapper.get('.member-progress-editor textarea').setValue('<p>do not lose this</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([])
+		await controls().refreshHistory()
+		await flushPromises()
+		await wrapper.get('.member-progress-editor').trigger('submit')
+		await flushPromises()
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		expect(wrapper.get<HTMLTextAreaElement>('.member-progress-editor textarea').element.value).toContain('do not lose this')
+		expect(wrapper.get('details.progress-reference').text()).toContain('已被删除')
+	})
+
+	it('ignores changes to a different author or date and recognizes an acknowledged member retry', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
+		await openDay()
+		const form = wrapper.get('.member-progress-editor')
+		await form.get('textarea').setValue('<p>safe edit</p>')
+		const other = {...member, id: 21, comment: member.comment.replace('2026-12-01', '2026-12-02').replace('member text', 'unrelated date')}
+		const another = {id: 22, comment: '<h3>每日进展 · 2026-12-01</h3><p>other author</p>' + serializeTeamCommentMarker({id: 'bob-new', author: 'bob'})}
+		vi.mocked(readTaskHistory).mockResolvedValue([member, other, another])
+		vi.mocked(taskCommentsCreate).mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({data: {id: 99}} as never)
+		await form.trigger('submit')
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		const first = vi.mocked(taskCommentsCreate).mock.calls[0][0].body!.comment!
+		vi.mocked(readTaskHistory).mockResolvedValue([member, other, another, {id: 99, comment: first}])
+		await form.trigger('submit')
+		await flushPromises()
+		expect(wrapper.find('details.progress-reference').exists()).toBe(false)
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+		expect(readTeamCommentMarker(vi.mocked(taskCommentsCreate).mock.calls[1][0].body!.comment!)?.id).toEqual(readTeamCommentMarker(first)?.id)
+	})
+
+	it('does not label a saved copy as an unsaved draft after a close during save', async () => {
+		const marker = serializeTeamCommentMarker({id: 'existing', author: 'current'})
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([{id: 20, comment: '<h3>每日进展 · 2026-12-01</h3><p>saved</p>' + marker}])
+		draftMocks.read.mockResolvedValueOnce(null).mockResolvedValueOnce({progress: '<p>saved' + marker + '</p>'} as never)
+		await openDay()
+		expect(wrapper.get('[role=status]').text()).toContain('已载入')
+		expect(undoBlockReason.value).toBe('')
+	})
+
+	it('ignores an old refresh arriving after a new date has loaded', async () => {
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
+		await openDay()
+		let finish!: () => void
+		const gate = new Promise<void>(resolve => {finish = resolve})
+		vi.mocked(readTaskHistory).mockImplementationOnce(async () => {
+			await gate
+			return []
+		})
+		const earlier = controls().refreshHistory()
+		await controls().switchDate('2026-12-02')
+		await controls().switchDate(day)
+		await flushPromises()
+		expect(wrapper.find('.member-progress-editor').exists()).toBe(true)
+		finish()
+		await earlier
+		await flushPromises()
+		expect(wrapper.find('.member-progress-editor').exists()).toBe(true)
+	})
 })

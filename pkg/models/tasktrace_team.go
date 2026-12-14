@@ -1587,7 +1587,24 @@ func taskTraceTeamNormalizeText(value string) string {
 	return normalized.String()
 }
 
-func taskTraceTeamCanonicalHTML(value string, attachments []TaskTraceTeamAttachment) string {
+// Rewrite each original reference once. Repeated substring replacements can
+// change 11 when replacing 1, or rewrite the new local ID as another source ID.
+var taskTraceTeamAttachmentReference = regexp.MustCompile(`/api/v[12]/tasks/[0-9]+/attachments/[0-9]+|tasktrace-team-attachment:[a-zA-Z0-9_-]+`)
+
+func taskTraceTeamReplaceAttachments(value string, replacements map[string]string) string {
+	return taskTraceTeamAttachmentReference.ReplaceAllStringFunc(value, func(source string) string {
+		if target := replacements[source]; target != "" {
+			return target
+		}
+		return source
+	})
+}
+
+func taskTraceTeamCanonicalAttachmentPaths(value string, attachments []TaskTraceTeamAttachment) string {
+	if len(attachments) == 0 || !strings.Contains(value, "/attachments/") {
+		return value
+	}
+	targets := make(map[string]string, 2*len(attachments))
 	for _, attachment := range attachments {
 		if attachment.ID == "" {
 			continue
@@ -1595,9 +1612,16 @@ func taskTraceTeamCanonicalHTML(value string, attachments []TaskTraceTeamAttachm
 		canonical := "tasktrace-team-attachment:" + attachment.ID
 		for _, version := range []string{"v1", "v2"} {
 			source := fmt.Sprintf("/api/%s/tasks/%d/attachments/%d", version, attachment.SourceTaskID, attachment.SourceAttachmentID)
-			value = strings.ReplaceAll(value, source, canonical)
+			if targets[source] == "" {
+				targets[source] = canonical
+			}
 		}
 	}
+	return taskTraceTeamReplaceAttachments(value, targets)
+}
+
+func taskTraceTeamCanonicalHTML(value string, attachments []TaskTraceTeamAttachment) string {
+	value = taskTraceTeamCanonicalAttachmentPaths(value, attachments)
 	doc, err := html.Parse(strings.NewReader("<div>" + value + "</div>"))
 	if err != nil {
 		return strings.TrimSpace(taskTraceTeamNormalizeText(value))
@@ -1722,6 +1746,12 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 		}
 		if canonical != snapshotBaseCanonical {
 			if values[canonical] == nil {
+				// Distinct computers can assign the very same numeric URL to
+				// different images. Resolve the winning author's links before
+				// combining the attachment tables of all collaborators.
+				if field == "description" || strings.HasPrefix(field, "outstanding:") {
+					value = taskTraceTeamCanonicalAttachmentPaths(value, task.Attachments)
+				}
 				values[canonical] = &fieldValue{value: value}
 			}
 			values[canonical].actors = append(values[canonical].actors, snapshot.Actor)
@@ -2304,23 +2334,25 @@ func taskTraceTeamEnsureAttachments(s *xorm.Session, a web.Auth, binding *TaskTr
 }
 
 func taskTraceTeamRewriteAttachments(body string, taskID int64, attachments []TaskTraceTeamAttachment, binding *TaskTraceTeamBinding) string {
-	if body == "" {
+	if len(attachments) == 0 || (!strings.Contains(body, "/attachments/") && !strings.Contains(body, "tasktrace-team-attachment:")) {
 		return body
 	}
 	nodeID := taskTraceTeamNodeForTask(binding, taskID)
+	targets := make(map[string]string, 3*len(attachments))
 	for _, attachment := range attachments {
 		localID := binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(nodeID, attachment.ID)]
-		if localID == 0 {
+		if localID == 0 || attachment.ID == "" {
 			continue
 		}
-		body = strings.ReplaceAll(body, "tasktrace-team-attachment:"+attachment.ID, fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", taskID, localID))
+		targets["tasktrace-team-attachment:"+attachment.ID] = fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", taskID, localID)
 		for _, version := range []string{"v1", "v2"} {
 			source := fmt.Sprintf("/api/%s/tasks/%d/attachments/%d", version, attachment.SourceTaskID, attachment.SourceAttachmentID)
-			target := fmt.Sprintf("/api/%s/tasks/%d/attachments/%d", version, taskID, localID)
-			body = strings.ReplaceAll(body, source, target)
+			if targets[source] == "" {
+				targets[source] = fmt.Sprintf("/api/%s/tasks/%d/attachments/%d", version, taskID, localID)
+			}
 		}
 	}
-	return body
+	return taskTraceTeamReplaceAttachments(body, targets)
 }
 
 func taskTraceTeamAttachmentSourceKey(attachment TaskTraceTeamAttachment) string {

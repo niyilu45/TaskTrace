@@ -148,14 +148,16 @@ func taskCommentsRead(ctx context.Context, in *struct {
 }
 
 func taskCommentsCreate(ctx context.Context, in *struct {
-	TaskID int64  `path:"task"`
-	Format string `query:"format" enum:"html,markdown" doc:"How rich-text fields are exchanged. See the API description."`
-	Body   models.TaskComment
+	TaskID         int64  `path:"task"`
+	Format         string `query:"format" enum:"html,markdown" doc:"How rich-text fields are exchanged. See the API description."`
+	ExpectedSHA256 string `header:"X-TaskTrace-Comment-SHA256" pattern:"^[a-fA-F0-9]{64}$" doc:"For marked daily progress only, SHA-256 of the selected previous HTML in UTF-8, or of the empty string for the first entry."`
+	Body           models.TaskComment
 }) (*singleBody[models.TaskComment], error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
 	}
+	in.Body.ExpectedCommentSHA256 = in.ExpectedSHA256
 	in.Body.TaskID = in.TaskID // URL wins over body
 	if err := convertToHTML(ctx, &in.Body.Comment); err != nil {
 		return nil, translateDomainError(err)
@@ -169,16 +171,18 @@ func taskCommentsCreate(ctx context.Context, in *struct {
 
 // Body matches the read shape so AutoPatch's GET→PUT echo of max_permission validates.
 func taskCommentsUpdate(ctx context.Context, in *struct {
-	TaskID int64  `path:"task"`
-	ID     int64  `path:"commentid"`
-	Format string `query:"format" enum:"html,markdown" doc:"How rich-text fields are exchanged. See the API description."`
-	Body   taskCommentReadBody
+	TaskID         int64  `path:"task"`
+	ID             int64  `path:"commentid"`
+	Format         string `query:"format" enum:"html,markdown" doc:"How rich-text fields are exchanged. See the API description."`
+	ExpectedSHA256 string `header:"X-TaskTrace-Comment-SHA256" pattern:"^[a-fA-F0-9]{64}$" doc:"Optional SHA-256 digest of the original HTML comment in UTF-8. Reject stale writes with 409."`
+	Body           taskCommentReadBody
 }) (*singleBody[models.TaskComment], error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	comment := &in.Body.TaskComment
+	comment.ExpectedCommentSHA256 = in.ExpectedSHA256
 	comment.ID = in.ID         // URL wins over body
 	comment.TaskID = in.TaskID // parent from the path scopes the update
 	if err := convertToHTML(ctx, &comment.Comment); err != nil {
@@ -192,14 +196,15 @@ func taskCommentsUpdate(ctx context.Context, in *struct {
 }
 
 func taskCommentsDelete(ctx context.Context, in *struct {
-	TaskID int64 `path:"task"`
-	ID     int64 `path:"commentid"`
+	TaskID         int64  `path:"task"`
+	ID             int64  `path:"commentid"`
+	ExpectedSHA256 string `header:"X-TaskTrace-Comment-SHA256" pattern:"^[a-fA-F0-9]{64}$" doc:"Optional SHA-256 digest of the original HTML comment in UTF-8. Reject stale deletes with 409."`
 }) (*emptyBody, error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := handler.DoDelete(ctx, &models.TaskComment{ID: in.ID, TaskID: in.TaskID}, a); err != nil {
+	if err := handler.DoDelete(ctx, &models.TaskComment{ID: in.ID, TaskID: in.TaskID, ExpectedCommentSHA256: in.ExpectedSHA256}, a); err != nil {
 		return nil, translateDomainError(err)
 	}
 	return &emptyBody{}, nil

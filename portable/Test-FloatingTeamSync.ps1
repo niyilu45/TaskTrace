@@ -1,4 +1,4 @@
-param([string]$OutputDirectory = '.local-build/floating-team-sync-tests')
+﻿param([string]$OutputDirectory = '.local-build/floating-team-sync-tests')
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $testRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))

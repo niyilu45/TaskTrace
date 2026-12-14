@@ -18,7 +18,7 @@
 			:id="`progress-date-${taskId}`"
 			:model-value="date"
 			:marked-dates="progressDates"
-			:disabled="saving || referenceLoading || importingMedia"
+			:disabled="saving || referenceLoading || importingMedia || busyMembers.size > 0"
 			@update:modelValue="switchDate"
 		/>
 		<section
@@ -59,6 +59,12 @@
 				正文内有 {{ imageCount }} 张图片。自动保存只缓存到 .cache；点击“保存进展”后才会正式提交。
 			</p>
 
+			<DailyProgressConflict
+				v-if="conflict"
+				:source="conflict.source"
+				:disabled="saving || restoring || importingMedia || referenceLoading"
+				@accept="acceptLatestBase"
+			/>
 			<section
 				v-if="otherAuthorsForDate.length"
 				class="member-progress-list"
@@ -67,13 +73,15 @@
 				<h4>其他成员在当天提交的进展</h4>
 				<DailyProgressMemberEditor
 					v-for="author in otherAuthorsForDate"
-					:key="`${date}:${author.toLowerCase()}`"
+					:key="`${date}:${teamMemberKey(author)}`"
 					:task-id="taskId"
 					:date="date"
 					:author="author"
 					:editor="currentUsername"
 					:history="referenceHistory"
 					:data-progress-author-key="teamMemberKey(author)"
+					@busy="setMemberBusy(author, $event)"
+					@dirty="setMemberDirty(author, $event)"
 					@saved="memberSaved"
 				/>
 			</section>
@@ -217,8 +225,9 @@
 
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, reactive, ref, watch} from 'vue'
-import {readProgressHistoryForSave, saveProgressComment} from '@/helpers/saveProgressComment'
-import {taskSaveFailureMessage} from '@/helpers/taskSave'
+import {progressBase, readProgressHistoryForSave, saveProgressComment, unseenRevision, type ProgressBase} from '@/helpers/saveProgressComment'
+import DailyProgressConflict from './DailyProgressConflict.vue'
+import {commentWriteHeaders, taskSaveFailureMessage, taskSaveStatus} from '@/helpers/taskSave'
 import Editor from '@/components/input/AsyncEditor'
 import AutoSaveSettings from './AutoSaveSettings.vue'
 import DailyProgressMemberEditor from './DailyProgressMemberEditor.vue'
@@ -231,7 +240,7 @@ import {createProgressReference, normalizeProgressReferences, serializeProgressR
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
 import {useAuthStore} from '@/stores/auth'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
-import {createTeamCommentId, serializeTeamCommentMarker} from '@/helpers/tasktraceTeam'
+import {createTeamCommentId, serializeTeamCommentMarker, stripTeamCommentMarkers} from '@/helpers/tasktraceTeam'
 import {teamMemberKey} from '@/helpers/tasktraceTeamMembers'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {deleteTaskTraceDraft, forgetRememberedTaskTraceDraft, readTaskTraceDraft, rememberTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
@@ -256,6 +265,8 @@ const autoTeamId = ref('')
 const saving = ref(false)
 const importingMedia = ref(false)
 const sharedBusy = ref(false)
+const busyMembers = reactive(new Set<string>())
+const dirtyMembers = reactive(new Map<string, string>())
 const references = ref<ProgressReference[]>([])
 const showReferencePicker = ref(false)
 const selectedReferenceDates = ref<string[]>([])
@@ -282,6 +293,10 @@ const otherAuthorsForDate = computed(() => {
 		if (!note.daily || note.date !== date.value || !note.author || teamMemberKey(note.author) === current) continue
 		if (!result.some(author => teamMemberKey(author) === teamMemberKey(note.author))) result.push(note.author.trim())
 	}
+	// A remote deletion must not unmount an editor containing unsaved work.
+	for (const [key, author] of dirtyMembers) {
+		if (!result.some(value => teamMemberKey(value) === key)) result.push(author)
+	}
 	return result
 })
 const referenceDates = computed(() => [...new Set(sortProgressNotes(referenceHistory.value)
@@ -289,12 +304,38 @@ const referenceDates = computed(() => [...new Set(sortProgressNotes(referenceHis
 	.map(note => note.date))].sort().reverse())
 const referenceCandidates = computed(() => referenceDates.value.map(day => ({date: day, html: mergedDay(referenceHistory.value, day).html})))
 
-type ProgressDraft = {html: string, references: ProgressReference[]}
-type CachedProgressDraft = {progress?: string, references?: ProgressReference[]}
+type ProgressDraft = {html: string, references: ProgressReference[], source?: string}
+type CachedProgressDraft = {progress?: string, references?: ProgressReference[], source?: string}
+const conflict = ref<ProgressBase | null>(null)
+let originalComment = ''
+
+function applyBase({selected, source}: ProgressBase, keepInput = false) {
+	autoCommentId.value = selected.id
+	autoTeamId.value = selected.teamId
+	mergedIds.value = selected.mergedIds
+	mergedTeamIds.value = selected.mergedTeamIds
+	originalComment = source
+	const refs = normalizeProgressReferences(selected.references)
+	lastSaved.value = snapshot(selected.html, refs)
+	if (!keepInput) {
+		progress.value = selected.html
+		references.value = refs
+	}
+	conflict.value = null
+}
+
+function acceptLatestBase() {
+	if (!conflict.value) return
+	applyBase(conflict.value, true)
+	stash()
+	rememberCurrentDraft()
+	message.value = '已保留当前输入，请合并需要的改动后再保存。'
+}
+
 const drafts = reactive(new Map<string, ProgressDraft>())
 const cachedSnapshots = new Map<string, string>()
 const pendingCreates = new Map<string, {signature: string, id: string}>()
-const snapshot = () => JSON.stringify([date.value, editorContentSignature(progress.value), references.value])
+const snapshot = (html = progress.value, refs = references.value) => JSON.stringify([date.value, editorContentSignature(html), refs])
 const draftKey = (taskId = props.taskId, day = date.value) => `${taskId}:${day}`
 
 function pendingCreateId(key: string, signature: string, shared: boolean) {
@@ -314,7 +355,7 @@ function stash() {
 		drafts.delete(key)
 		return
 	}
-	drafts.set(key, {html: progress.value, references: normalizeProgressReferences(references.value)})
+	drafts.set(key, {html: progress.value, source: originalComment, references: normalizeProgressReferences(references.value)})
 }
 
 function rememberCurrentDraft() {
@@ -323,7 +364,7 @@ function rememberCurrentDraft() {
 		forgetRememberedTaskTraceDraft('progress', props.taskId, date.value)
 		return
 	}
-	rememberTaskTraceDraft('progress', props.taskId, date.value, {progress: progress.value, references: normalizeProgressReferences(references.value), images: []})
+	rememberTaskTraceDraft('progress', props.taskId, date.value, {progress: progress.value, source: originalComment, references: normalizeProgressReferences(references.value), images: []})
 }
 
 function handleBeforeUnload(event: BeforeUnloadEvent) {
@@ -346,7 +387,7 @@ async function cacheChangedDrafts() {
 		if (!key.startsWith(prefix)) continue
 		const signature = JSON.stringify(draft)
 		if (cachedSnapshots.get(key) === signature) continue
-		await writeTaskTraceDraft('progress', props.taskId, key.slice(prefix.length), {progress: draft.html, references: draft.references, images: []})
+		await writeTaskTraceDraft('progress', props.taskId, key.slice(prefix.length), {progress: draft.html, source: draft.source, references: draft.references, images: []})
 		if (drafts.has(key) && JSON.stringify(drafts.get(key)) === signature) {
 			cachedSnapshots.set(key, signature)
 			changed = true
@@ -356,13 +397,15 @@ async function cacheChangedDrafts() {
 }
 
 async function switchDate(value: string, initial = false) {
-	if (importingMedia.value) return false
+	if (importingMedia.value || busyMembers.size > 0) return false
 	if (saving.value || referenceLoading.value) {
 		message.value = '正在保存或读取引用，请完成后再切换日期。'
 		return false
 	}
 	if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
 	if (!initial) stash()
+	if (date.value !== value) dirtyMembers.clear()
+	++historyRefreshVersion
 	const request = ++version
 	const taskId = props.taskId
 	restoring.value = true
@@ -375,13 +418,8 @@ async function switchDate(value: string, initial = false) {
 		referenceHistory.value = history
 		showReferencePicker.value = false
 		selectedReferenceDates.value = []
-		const selected = mergedDay(history, value, currentUsername.value)
-		autoCommentId.value = selected.id
-		autoTeamId.value = selected.teamId
-		mergedIds.value = selected.mergedIds
-		mergedTeamIds.value = selected.mergedTeamIds
-		progress.value = selected.html
-		references.value = normalizeProgressReferences(selected.references)
+		const base = progressBase(history, value, currentUsername.value)
+		applyBase(base)
 		const key = draftKey(taskId, value)
 		let draft = drafts.get(key)
 		if (!draft) {
@@ -390,7 +428,7 @@ async function switchDate(value: string, initial = false) {
 				const legacy = JSON.parse(localStorage.getItem(`tasktrace-progress-draft-${taskId}`) || 'null')
 				const saved = cached || (legacy?.date === value ? legacy : null)
 				if (saved?.progress !== undefined) {
-					draft = {html: saved.progress, references: normalizeProgressReferences(saved.references)}
+					draft = {html: stripTeamCommentMarkers(saved.progress), source: typeof saved.source === 'string' ? saved.source : undefined, references: normalizeProgressReferences(saved.references)}
 					cachedSnapshots.set(key, JSON.stringify(draft))
 				}
 			} catch {
@@ -398,15 +436,21 @@ async function switchDate(value: string, initial = false) {
 			}
 		}
 		if (request !== version || taskId !== props.taskId) return false
-		lastSaved.value = snapshot()
+		if (draft && snapshot(draft.html, draft.references) === lastSaved.value) {
+			draft = undefined
+			drafts.delete(key)
+		}
 		if (draft) {
+			// A background refresh or date switch must not silently rebase a draft
+			// onto a newer server version that the editor never displayed.
+			originalComment = draft.source ?? base.source
 			progress.value = draft.html
 			references.value = normalizeProgressReferences(draft.references)
 		}
 		loaded = true
 		message.value = draft
 			? '已恢复 .cache 中的草稿，内容尚未保存；点击“保存进展”后才会正式提交。'
-			: selected.id ? '已载入我在当天的最终进展；保存后评论区会保留修改记录。' : '我在此日期尚无进展。'
+			: base.selected.id ? '已载入我在当天的最终进展；保存后评论区会保留修改记录。' : '我在此日期尚无进展。'
 	} catch {
 		message.value = '历史读取失败，已暂停保存，请重新选择日期重试。'
 		return false
@@ -416,30 +460,34 @@ async function switchDate(value: string, initial = false) {
 	return loaded
 }
 
+function setMemberBusy(author: string, busy: boolean) {
+	if (busy) busyMembers.add(teamMemberKey(author))
+	else busyMembers.delete(teamMemberKey(author))
+}
+
+function setMemberDirty(author: string, dirty: boolean) {
+	if (dirty) dirtyMembers.set(teamMemberKey(author), author)
+	else dirtyMembers.delete(teamMemberKey(author))
+}
+
 async function memberSaved() {
 	emit('saved')
 	await refreshHistory()
 }
 
 async function refreshHistory() {
+	if (restoring.value) return false
 	const before = snapshot()
 	const day = date.value
-	const pristine = !restoring.value && !saving.value && !importingMedia.value && before === lastSaved.value
+	const pristine = !saving.value && !importingMedia.value && before === lastSaved.value
 	const request = ++historyRefreshVersion
 	const taskId = props.taskId
 	try {
 		const history = await readTaskHistory(taskId)
-		if (request !== historyRefreshVersion || taskId !== props.taskId) return false
+		if (request !== historyRefreshVersion || taskId !== props.taskId || busyMembers.size > 0) return false
 		referenceHistory.value = history
 		if (pristine && day === date.value && !restoring.value && !saving.value && !importingMedia.value && snapshot() === before && before === lastSaved.value) {
-			const selected = mergedDay(history, day, currentUsername.value)
-			autoCommentId.value = selected.id
-			autoTeamId.value = selected.teamId
-			mergedIds.value = selected.mergedIds
-			mergedTeamIds.value = selected.mergedTeamIds
-			progress.value = selected.html
-			references.value = normalizeProgressReferences(selected.references)
-			lastSaved.value = snapshot()
+			applyBase(progressBase(history, day, currentUsername.value))
 		}
 		return true
 	} catch {
@@ -531,7 +579,7 @@ async function save() {
 	const author = currentUsername.value, shared = collaborative.value
 	const submittedReferences = normalizeProgressReferences(references.value)
 	const submittedIds = [...mergedIds.value], submittedTeamIds = [...mergedTeamIds.value]
-	const previousId = autoCommentId.value, previousTeamId = autoTeamId.value
+	const previousId = autoCommentId.value, previousTeamId = autoTeamId.value, original = originalComment
 	const key = draftKey(taskId, day)
 	let prepared = progress.value
 	let visibleSignature = editorContentSignature(prepared)
@@ -547,11 +595,20 @@ async function save() {
 	++historyRefreshVersion
 	try {
 		const latestHistory = await readProgressHistoryForSave(taskId)
+		const latest = progressBase(latestHistory, day, author)
+		const latestSelected = latest.selected
+		const compareBeforeWrite = shared || previousId !== latestSelected.id || !globalThis.crypto?.subtle
+		if (compareBeforeWrite && unseenRevision(original, latest, pendingCreates.get(key)?.id)) {
+			if (current()) {
+				conflict.value = latest
+				message.value = taskSaveFailureMessage({status: 409})
+			}
+			return
+		}
 		const outstanding = sharedOutstanding(latestHistory)
 		if (!outstanding.id && outstanding.items.length > 0) await changeOutstanding(taskId, items => items, headers)
 		const body = await persistProgressImages(prepared, taskId, applyUploaded)
 		const createSignature = JSON.stringify([taskId, day, author, body, submittedReferences])
-		const latestSelected = mergedDay(latestHistory, day, author)
 		const absorbedIds = [...new Set([...submittedIds, ...latestSelected.mergedIds, previousId, latestSelected.id].filter((id): id is number => !!id))]
 		const absorbedTeamIds = [...new Set([...submittedTeamIds, ...latestSelected.mergedTeamIds, previousTeamId, latestSelected.teamId].filter(Boolean))]
 		const numericAttribute = absorbedIds.length ? ` data-tasktrace-merged="${absorbedIds.join(',')}"` : ''
@@ -559,10 +616,13 @@ async function save() {
 		let comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}`
 		const teamId = shared || !previousId ? pendingCreateId(key, createSignature, shared) : previousTeamId
 		if (teamId) comment += serializeTeamCommentMarker({id: teamId, author})
-		const saved = await saveProgressComment(taskId, comment, shared ? undefined : previousId, headers)
+		const guarded = await commentWriteHeaders(headers, original)
+		const saved = await saveProgressComment(taskId, comment, shared ? undefined : previousId, guarded)
 		pendingCreates.delete(key)
 		if (!current()) return
 		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
+		originalComment = saved.comment || comment
+		conflict.value = null
 		autoCommentId.value = saved.id
 		autoTeamId.value = teamId
 		mergedIds.value = []
@@ -588,6 +648,12 @@ async function save() {
 		emit('saved')
 	} catch (cause) {
 		if (current()) message.value = taskSaveFailureMessage(cause)
+		if (current() && (taskSaveStatus(cause) === 409 || (previousId && taskSaveStatus(cause) === 404))) {
+			try {
+				const history = await readTaskHistory(taskId, {fresh: true})
+				if (current()) conflict.value = progressBase(history, day, author)
+			} catch { /* Keep the failed write and the user's draft visible. */ }
+		}
 	} finally {
 		saving.value = false
 	}

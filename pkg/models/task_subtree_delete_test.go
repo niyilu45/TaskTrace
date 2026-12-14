@@ -3,6 +3,7 @@
 package models
 
 import (
+	"path/filepath"
 	"testing"
 
 	"code.vikunja.io/api/pkg/db"
@@ -11,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func taskTraceDeletionTree(t *testing.T) (*user.User, []int64, TaskTraceTeamManifest, string) {
+func taskTraceDeletionTree(t *testing.T) (*user.User, []int64) {
 	t.Helper()
 	actor, binding, manifest, path := taskTraceSharedParentForSubtask(t, true)
 	s := db.NewSession()
@@ -26,6 +27,13 @@ func taskTraceDeletionTree(t *testing.T) (*user.User, []int64, TaskTraceTeamMani
 		require.NoError(t, task.Create(s, actor))
 		ids = append(ids, task.ID)
 	}
+	// Only the owner deletes shared content. Recipients remove their local
+	// view instead (covered by TestTaskTraceImportedLocalView).
+	binding.Owner = actor.Username
+	manifest.Owner = actor.Username
+	for i, permission := range manifest.Permissions["root"] {
+		manifest.Permissions["root"][i].Owner = permission.Username == actor.Username
+	}
 	binding.RootTaskID = ids[0]
 	binding.NodeTasks = map[string]int64{"root": ids[0], "child": ids[1], "grandchild": ids[2]}
 	manifest.Permissions["child"] = append([]TaskTraceTeamMemberPermission{}, manifest.Permissions["root"]...)
@@ -35,7 +43,34 @@ func taskTraceDeletionTree(t *testing.T) (*user.User, []int64, TaskTraceTeamMani
 	comment := &TaskComment{TaskID: ids[2], Comment: taskTraceTeamOutstandingHTML(map[string]string{"retained": "Retained outstanding item"}, []string{"retained"})}
 	require.NoError(t, comment.Create(s, actor))
 	require.NoError(t, s.Commit())
-	return actor, ids, manifest, path
+	return actor, ids
+}
+
+// An owner's own permission cannot be revoked. Model an independently
+// shared read-only descendant under an otherwise writable branch.
+func taskTraceReadOnlyGrandchild(t *testing.T, actor *user.User, id int64) {
+	t.Helper()
+	state, err := taskTraceTeamLoadState()
+	require.NoError(t, err)
+	require.Len(t, state.Bindings, 1)
+	delete(state.Bindings[0].NodeTasks, "grandchild")
+	binding := TaskTraceTeamBinding{
+		ShareID: "imported", Repository: state.Bindings[0].Repository, Owner: "user2",
+		Members: []string{"user2", actor.Username}, RootTaskID: id, ProjectID: 1,
+		NodeTasks: map[string]int64{"grandchild": id},
+	}
+	manifest := TaskTraceTeamManifest{
+		Schema: taskTraceTeamSchema, ShareID: binding.ShareID, RootNode: "grandchild",
+		Owner: binding.Owner, Members: binding.Members,
+		Permissions: map[string][]TaskTraceTeamMemberPermission{"grandchild": {
+			{Username: binding.Owner, Owner: true, Read: true, Write: true},
+			{Username: actor.Username, Read: true},
+		}},
+	}
+	path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
+	require.NoError(t, taskTraceTeamWriteJSON(path, &manifest))
+	state.Bindings = append(state.Bindings, binding)
+	require.NoError(t, taskTraceTeamSaveState(state))
 }
 
 func taskTraceDeleteSnapshot(t *testing.T, actor *user.User, id int64) string {
@@ -59,9 +94,10 @@ func taskTraceDeleteSnapshot(t *testing.T, actor *user.User, id int64) string {
 }
 
 func TestTaskTraceDeleteSubtreeAndUndo(t *testing.T) {
-	actor, ids, _, _ := taskTraceDeletionTree(t)
+	actor, ids := taskTraceDeletionTree(t)
 	payload := taskTraceDeleteSnapshot(t, actor, ids[1])
 	s := db.NewSession()
+	defer s.Close()
 	for index, id := range ids {
 		_, err := GetTaskByIDSimple(s, id)
 		if index == 1 || index == 2 {
@@ -88,16 +124,17 @@ func TestTaskTraceDeleteSubtreeAndUndo(t *testing.T) {
 }
 
 func TestTaskTraceDeleteSubtreeChecksEveryPermission(t *testing.T) {
-	actor, ids, manifest, path := taskTraceDeletionTree(t)
-	manifest.Permissions["grandchild"][1].Write = false
-	require.NoError(t, taskTraceTeamWriteJSON(path, &manifest))
+	actor, ids := taskTraceDeletionTree(t)
+	taskTraceReadOnlyGrandchild(t, actor, ids[2])
 	s := db.NewSession()
 	defer s.Close()
 	task := &Task{ID: ids[1]}
+	require.NoError(t, taskTraceUndoTaskWrite(s, actor, ids[1]))
+	require.ErrorAs(t, taskTraceUndoTaskWrite(s, actor, ids[2]), &ErrGenericForbidden{})
 	allowed, err := task.CanDelete(s, actor)
-	require.ErrorAs(t, err, &ErrGenericForbidden{})
+	require.ErrorAs(t, err, &ErrTaskTraceMoveInvalid{})
 	require.False(t, allowed)
-	require.ErrorAs(t, task.Delete(s, actor), &ErrGenericForbidden{})
+	require.ErrorAs(t, task.Delete(s, actor), &ErrTaskTraceMoveInvalid{})
 	for _, id := range ids {
 		_, err := GetTaskByIDSimple(s, id)
 		require.NoError(t, err)
@@ -105,10 +142,9 @@ func TestTaskTraceDeleteSubtreeChecksEveryPermission(t *testing.T) {
 }
 
 func TestTaskTraceDeleteSubtreeUndoRejectsRevokedPermission(t *testing.T) {
-	actor, ids, manifest, path := taskTraceDeletionTree(t)
+	actor, ids := taskTraceDeletionTree(t)
 	payload := taskTraceDeleteSnapshot(t, actor, ids[1])
-	manifest.Permissions["grandchild"][1].Write = false
-	require.NoError(t, taskTraceTeamWriteJSON(path, &manifest))
+	taskTraceReadOnlyGrandchild(t, actor, ids[2])
 	s := db.NewSession()
 	defer s.Close()
 	_, err := restoreTaskTraceUndo(s, actor, payload)
@@ -120,9 +156,10 @@ func TestTaskTraceDeleteSubtreeUndoRejectsRevokedPermission(t *testing.T) {
 }
 
 func TestTaskTraceDeleteSubtreeUndoGuardsLaterRelations(t *testing.T) {
-	actor, ids, _, _ := taskTraceDeletionTree(t)
+	actor, ids := taskTraceDeletionTree(t)
 	payload := taskTraceDeleteSnapshot(t, actor, ids[1])
 	s := db.NewSession()
+	defer s.Close()
 	_, err := s.Insert(&TaskRelation{TaskID: ids[3], OtherTaskID: ids[2], RelationKind: RelationKindRelated, CreatedByID: actor.ID})
 	require.NoError(t, err)
 	require.NoError(t, s.Commit())
@@ -134,7 +171,7 @@ func TestTaskTraceDeleteSubtreeUndoGuardsLaterRelations(t *testing.T) {
 }
 
 func TestTaskTraceDeleteSubtreeRejectsCrossProjectLinks(t *testing.T) {
-	actor, ids, _, _ := taskTraceDeletionTree(t)
+	actor, ids := taskTraceDeletionTree(t)
 	s := db.NewSession()
 	defer s.Close()
 	require.NoError(t, (&TaskRelation{TaskID: ids[2], OtherTaskID: 14, RelationKind: RelationKindSubtask}).Create(s, actor))
@@ -147,7 +184,7 @@ func TestTaskTraceDeleteSubtreeRejectsCrossProjectLinks(t *testing.T) {
 }
 
 func TestTaskTraceDeleteSubtreeLeavesUpstreamSemanticsUnchanged(t *testing.T) {
-	actor, ids, _, _ := taskTraceDeletionTree(t)
+	actor, ids := taskTraceDeletionTree(t)
 	t.Setenv("TASKTRACE_TEAM_ROOT", "")
 	s := db.NewSession()
 	defer s.Close()
@@ -161,7 +198,7 @@ func TestTaskTraceDeleteSubtreeLeavesUpstreamSemanticsUnchanged(t *testing.T) {
 
 func TestTaskTraceDeleteSubtreeRejectsScopeChangesAndOtherRoots(t *testing.T) {
 	t.Run("new descendant after permission check", func(t *testing.T) {
-		actor, ids, _, _ := taskTraceDeletionTree(t)
+		actor, ids := taskTraceDeletionTree(t)
 		s := db.NewSession()
 		defer s.Close()
 		defer events.CleanupPending(s)
@@ -178,7 +215,7 @@ func TestTaskTraceDeleteSubtreeRejectsScopeChangesAndOtherRoots(t *testing.T) {
 		}
 	})
 	t.Run("descendant also belongs to another root", func(t *testing.T) {
-		actor, ids, _, _ := taskTraceDeletionTree(t)
+		actor, ids := taskTraceDeletionTree(t)
 		s := db.NewSession()
 		defer s.Close()
 		defer events.CleanupPending(s)
@@ -192,8 +229,9 @@ func TestTaskTraceDeleteSubtreeRejectsScopeChangesAndOtherRoots(t *testing.T) {
 }
 
 func TestTaskTraceDeleteSubtreeUndoSavedFilterPositions(t *testing.T) {
-	actor, ids, _, _ := taskTraceDeletionTree(t)
+	actor, ids := taskTraceDeletionTree(t)
 	s := db.NewSession()
+	defer s.Close()
 	filter := &SavedFilter{Title: "Subtree filter", OwnerID: actor.ID, Filters: &TaskCollection{}}
 	_, err := s.Insert(filter)
 	require.NoError(t, err)

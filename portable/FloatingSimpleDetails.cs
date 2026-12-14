@@ -221,11 +221,11 @@ internal sealed partial class FloatingWindow {
             if(tasks.TopNode!=first)tasks.TopNode=first;
         }
     }
-    TreeNode CreateOutstandingNode(long taskId,PendingItem item,int index,string path="") {
+    TreeNode CreateOutstandingNode(long taskId,PendingItem item,int index,string path="",Dictionary<long,long> parents=null) {
         int number=index+1;
         string summary=OutstandingText(item.Html,item.NoteHtml,url);
         string current=number+". "+"[P"+item.Priority+"] "+(showCompletion.Checked?CompletionStatus(item.Done?"完成":"待办",item.Completion,item.Done):"")+summary;
-        string localColor=LocalOutstandingAppearance(taskId,item.Id);string inherited=EffectiveTaskAppearance(taskId,taskParents);
+        string localColor=LocalOutstandingAppearance(taskId,item.Id);string inherited=EffectiveTaskAppearance(taskId,parents??taskParents);
         var state=new OutstandingLeaf{TaskId=taskId,Id=item.Id,Html=item.Html,NoteHtml=item.NoteHtml,Done=item.Done,CompletedAt=item.CompletedAt,ReminderAt=item.ReminderAt,RepeatRule=item.RepeatRule,Priority=item.Priority,Completion=item.Completion,CurrentTextLength=current.Length,LocalColorKey=localColor,EffectiveColorKey=localColor!=""?localColor:inherited};
         var leaf=new TreeNode(current+path){Tag=state,Checked=item.Done,
             ForeColor=item.Done && grayCompleted?Color.FromArgb(100,110,125):ForeColor,

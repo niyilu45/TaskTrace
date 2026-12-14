@@ -1,6 +1,6 @@
 import type {TaskComment} from '@/client/generated'
 import {splitProgressReferences, normalizeProgressReferences} from './progressReferences'
-import {readTeamCommentMarker} from './tasktraceTeam'
+import {readTeamCommentMarker, stripTeamCommentMarkers} from './tasktraceTeam'
 import {teamMemberKey} from './tasktraceTeamMembers'
 import {deduplicateHtmlImages} from './tasktraceImages'
 import {isOutstandingComment, isOutstandingActivity} from './tasktraceCommentTypes'
@@ -48,7 +48,7 @@ function parseRecord(note: TaskComment) {
 			label.remove()
 		}
 	}
-	const progress = doc.body.innerHTML
+	const progress = stripTeamCommentMarkers(doc.body.innerHTML)
 	const {html: ownProgress, references} = splitProgressReferences(progress)
 	const fallbackAuthor = note.author?.username || note.author?.name || ''
 	const teamMarker = readTeamCommentMarker(note.comment || '')

@@ -145,7 +145,16 @@ internal sealed class ProgressHtmlEditor : UserControl {
     internal ProgressHtmlEditor(Func<string> readClipboardHtml):this(readClipboardHtml,FloatingClipboard.Copy) {}
     internal ProgressHtmlEditor(Func<string> readClipboardHtml,Func<string,string,bool> writeClipboardHtml) {
         bridge.ReadClipboardHtml=readClipboardHtml;bridge.WriteClipboardHtml=writeClipboardHtml;
-        bridge.PasteCompleted=delegate(int id,string html){if(!IsDisposed && !Disposing && IsHandleCreated)FloatingUi.Post(this,new Action(delegate{if(!IsDisposed && ready && browser.Document!=null)browser.Document.InvokeScript("completeTaskTracePaste",new object[]{id,html});}));};
+        bridge.PasteCompleted=delegate(int id,string html) {
+            if(IsDisposed || Disposing || !IsHandleCreated)return;
+            FloatingUi.Post(this,new Action(delegate {
+                if(IsDisposed || !ready || browser.Document==null)return;
+                browser.Document.InvokeScript("completeTaskTracePaste",new object[]{id,html});
+                // Send the inserted content to a linked editor before the waiting
+                // save can lock either document or a focus event can replace it.
+                NotifyChanged();
+            }));
+        };
         bridge.ClipboardError=delegate(string message){if(!IsDisposed && !Disposing && IsHandleCreated)FloatingUi.Post(this,new Action(delegate{var handler=ClipboardFailed;if(!IsDisposed && handler!=null)handler(this,new ProgressClipboardErrorEventArgs(message));}));};
         bridge.ImageDoubleClicked=QueueImageDoubleClick;bridge.Pasted=delegate{if(!IsDisposed && !Disposing && IsHandleCreated)FloatingUi.Post(this,new Action(QueueChanged));};browser.ObjectForScripting=bridge;
         browser.ClipboardShortcut=HandleClipboardShortcut;
@@ -253,6 +262,10 @@ internal sealed class ProgressHtmlEditor : UserControl {
 
     void QueueChanged(){if(IsDisposed || Disposing || changing || !ready || changeTimer.Enabled)return;changeTimer.Start();}
 
+    static bool EmptyPlaceholder(string value) {
+        return String.IsNullOrEmpty(value) || (value.Length<=6 && Regex.IsMatch(value,@"^<br ?/?>$",RegexOptions.IgnoreCase));
+    }
+
     void NotifyChanged() {
         if(IsDisposed || Disposing)return;
         changeTimer.Stop();
@@ -260,6 +273,10 @@ internal sealed class ProgressHtmlEditor : UserControl {
         var editor=browser.Document.GetElementById("progress-editor");
         string current=editor==null?CleanHtml(pendingHtml):CleanHtml(editor.InnerHtml);
         if(String.Equals(current,observedHtml,StringComparison.Ordinal))return;
+        // MSHTML inserts or removes one placeholder BR on focus. Propagating
+        // that empty-to-empty transition would reset the other window's range,
+        // undo stack and pending clipboard insertions.
+        if(EmptyPlaceholder(observedHtml) && EmptyPlaceholder(current)){observedHtml=current;return;}
         observedHtml=current;changeVersion++;
         notifying=true;try{if(HtmlChanged != null)HtmlChanged(this,EventArgs.Empty);}finally{notifying=false;}
     }
@@ -278,6 +295,17 @@ internal sealed class ProgressHtmlEditor : UserControl {
         }
     }
 
+    internal async Task<bool> FinishPaste(Label feedback) {
+        if(!IsPastePending)return true;
+        feedback.Text="正在读取粘贴的图文，请稍候。";
+        var wait=System.Diagnostics.Stopwatch.StartNew();
+        // Keep the active document editable until its queued insertion has run.
+        while(!IsDisposed && IsPastePending && wait.Elapsed<TimeSpan.FromSeconds(15))
+            await Task.Delay(40);
+        if(IsDisposed)return false;
+        if(IsPastePending)throw new TimeoutException("读取粘贴内容超时，当前输入已保留。请在图文准备好后重试。");
+        return true;
+    }
     internal bool HasOwnPendingPaste {get{return ready && browser.Document!=null && Convert.ToBoolean(browser.Document.InvokeScript("eval",new object[]{"taskTracePasteOrder.length>0"}));}}
     internal bool IsPastePending {get{return HasOwnPendingPaste || (LinkedPastePending!=null && LinkedPastePending());}}
     public int ImageCount { get { return !ready || browser.Document==null?Regex.Matches(pendingHtml??"",@"<img\b",RegexOptions.IgnoreCase).Count:browser.Document.Images.Count; } }
@@ -397,7 +425,12 @@ internal sealed partial class FloatingWindow {
             try {
                 byte[] bytes=await DownloadImage(retained);
                 output.Append("<img src=\"data:image/png;base64,").Append(Convert.ToBase64String(bytes)).Append("\" data-tasktrace-src=\"").Append(WebUtility.HtmlEncode(retained.Replace("/api/v2/","/api/v1/"))).Append("\" alt=\"").Append(description?"任务描述图片":"进展图片").Append("\">");
-            } catch(OperationCanceledException){throw;} catch { output.Append("<p>图片加载失败，请保存其他内容后重试。</p>"); }
+            } catch(OperationCanceledException){throw;} catch {
+                // A failed preview is still an attachment. Keep its position and ID
+                // without embedding the error message as user-authored progress.
+                output.Append("<img data-tasktrace-src=\"").Append(WebUtility.HtmlEncode(retained.Replace("/api/v2/","/api/v1/")))
+                    .Append("\" alt=\"图片暂时无法加载，双击重试\" title=\"双击重新查看原图\">");
+            }
         }
         output.Append(safe.Substring(cursor));return await PrepareInlineEditorFiles(output.ToString());
     }
@@ -421,6 +454,8 @@ internal sealed partial class FloatingWindow {
             }
             string source=ReferenceAttribute(image.Value,"src")??"";
             var dataImage=Regex.Match(source,@"^data:image/(?<type>png|jpe?g|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$",RegexOptions.IgnoreCase);
+            if(!dataImage.Success && AttachmentPath(retained)!=null)
+                throw new Exception("引用的其他任务图片尚未加载，已保留输入。请恢复连接后再保存，或移除该图片。");
             if(dataImage.Success) {
                 string extension=dataImage.Groups["type"].Value.ToLowerInvariant();if(extension=="jpeg")extension="jpg";
                 long attachmentId=await UploadProgressEditorImage(taskId,Convert.FromBase64String(Regex.Replace(dataImage.Groups["data"].Value,@"\s","")),extension,uploaded);
@@ -439,7 +474,8 @@ internal sealed partial class FloatingWindow {
     sealed class FloatingTeamMarker { public string id; public string author; }
     static FloatingTeamMarker ReadFloatingTeamMarker(string html) {
         var match=Regex.Match(html??"",@"<!--tasktrace-team:([A-Za-z0-9_-]+)-->");if(!match.Success)return null;
-        try {string encoded=match.Groups[1].Value.Replace('-','+').Replace('_','/');encoded+=new string('=',(4-encoded.Length%4)%4);return new JavaScriptSerializer().Deserialize<FloatingTeamMarker>(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));}catch{return null;}
+        try {string encoded=match.Groups[1].Value.Replace('-','+').Replace('_','/');encoded+=new string('=',(4-encoded.Length%4)%4);var marker=new JavaScriptSerializer().Deserialize<FloatingTeamMarker>(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));
+            return marker==null || String.IsNullOrWhiteSpace(marker.id)?null:marker;}catch{return null;}
     }
     static string FloatingTeamMarkerHtml(string id,string author) {
         string value=new JavaScriptSerializer().Serialize(new FloatingTeamMarker{id=id,author=author??""});return "<!--tasktrace-team:"+Convert.ToBase64String(Encoding.UTF8.GetBytes(value)).TrimEnd('=').Replace('+','-').Replace('/','_')+"-->";

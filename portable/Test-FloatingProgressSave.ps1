@@ -38,7 +38,13 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
     internal bool LoseNextOutstandingReply;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
-    internal bool BusyNextProgress,BusyNextImage,ExpireNextImage;
+    internal bool BusyNextProgress,BusyNextImage,ExpireNextImage,FailNextDownload;
+    internal int DownloadAttempts,TaskReads;
+    internal bool ExpireDownload,BusyDownload;
+    internal string SimultaneousList;
+    internal bool ExpireList;
+    internal int GuardedPuts;
+    internal TaskCompletionSource<bool> HeldDownload;
     internal int AttachmentAttempts,FailAttachmentAttempt,Renewals;
     internal TaskCompletionSource<bool> HeldHistory;
     internal const string AttachmentFailure = "fixture: attachment could not be written";
@@ -61,7 +67,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         string path=request.RequestUri.AbsolutePath,method=request.Method.Method;
         if(path=="/api/v2/oauth/token" && method=="POST"){Renewals++;return Reply(new{access_token="test.jwt.token",refresh_token="new-refresh-token"});}
         if(path=="/api/v2/tasktrace/team" && method=="GET")return Reply(new {enabled=true,username=Environment.UserName,
-            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56},owner=Environment.UserName}}});
+            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67},owner=Environment.UserName}}});
         if(path=="/api/v2/tasktrace/undo" && method=="GET")return Reply(new {id=0,label=""});
         if(path=="/api/v2/projects" && method=="GET")return Reply(new {items=new object[0],total=0});
         if(path=="/api/v2/tasktrace/tasks/44/priority" && method=="PUT") {
@@ -73,7 +79,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
             throw new InvalidOperationException("Unexpected fake API route: "+method+" "+path);
         long taskId;
         if(!Int64.TryParse(parts[4],out taskId))throw new InvalidOperationException("Unexpected task id");
-        if(parts.Length==5 && method=="GET")return Reply(new {id=taskId,title="Progress save fixture "+taskId,description=""});
+        if(parts.Length==5 && method=="GET"){TaskReads++;return Reply(new {id=taskId,title="Progress save fixture "+taskId,description=""});}
         if(parts.Length==6 && parts[5]=="attachments" && method=="POST") {
             AttachmentAttempts++;
             if(ExpireNextImage){ExpireNextImage=false;return Reply(new{detail="expired"},HttpStatusCode.Unauthorized);}
@@ -86,6 +92,12 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
             return Reply(new {success=new[]{new {id=attachmentId}},errors=new object[0]});
         }
         if(parts.Length==7 && parts[5]=="attachments" && method=="GET") {
+            DownloadAttempts++;
+            if(ExpireDownload){ExpireDownload=false;return Reply(new{detail="expired"},HttpStatusCode.Unauthorized);}
+            if(BusyDownload){BusyDownload=false;return Reply(new{detail="temporary"},HttpStatusCode.ServiceUnavailable);}
+            if(FailNextDownload){FailNextDownload=false;return Reply(new{detail="fixture image offline"},HttpStatusCode.NotFound);}
+            var held=HeldDownload;
+            if(held!=null){HeldDownload=null;await held.Task;}
             return new HttpResponseMessage(HttpStatusCode.OK) {Content=new ByteArrayContent(attachments[Int64.Parse(parts[6])])};
         }
         if(parts.Length>=6 && parts[5]=="comments") {
@@ -115,6 +127,33 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 if(outstanding && FailNextOutstanding) {
                     FailNextOutstanding=false;
                     return Reply(new {message="fixture: outstanding content write failed"},HttpStatusCode.Forbidden);
+                }
+                if(daily && ((taskId==65 && method=="PUT") || taskId==67 || taskId==68)) {
+                    var current=Notes(taskId).LastOrDefault();
+                    var original=current==null?"":Convert.ToString(current["comment"]);
+                    string digest;
+                    using(var hash=System.Security.Cryptography.SHA256.Create())
+                        digest=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(original))).Replace("-","").ToLowerInvariant();
+                    if(!request.Headers.Contains("X-TaskTrace-Comment-SHA256"))throw new Exception("Missing daily progress write precondition");
+                    if(request.Headers.GetValues("X-TaskTrace-Comment-SHA256").Single()!=digest)
+                        return Reply(new{code=4098,detail="fixture: daily content changed"},HttpStatusCode.Conflict);
+                }
+                if(taskId==64 && !daily) {
+                    if(method=="PUT"){
+                        var previous=Convert.ToString(Notes(taskId).Single()["comment"]);
+                        string digest;
+                        using(var hash=System.Security.Cryptography.SHA256.Create())
+                            digest=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(previous))).Replace("-","").ToLowerInvariant();
+                        if(!request.Headers.Contains("X-TaskTrace-Comment-SHA256") || request.Headers.GetValues("X-TaskTrace-Comment-SHA256").Single()!=digest)
+                            throw new Exception("The PUT did not guard the exact observed HTML");
+                        GuardedPuts++;
+                        if(ExpireList){ExpireList=false;return Reply(new{detail="expired"},HttpStatusCode.Unauthorized);}
+                    }
+                    if(SimultaneousList!=null) {
+                        if(method=="POST")Seed(taskId,SimultaneousList);else Notes(taskId).Single()["comment"]=SimultaneousList;
+                        SimultaneousList=null;
+                        return Reply(new{code=4097,detail="another window committed first"},HttpStatusCode.Conflict);
+                    }
                 }
                 if(daily && method=="POST") {
                     string marker=System.Text.RegularExpressions.Regex.Match(html,"<!--tasktrace-team:[A-Za-z0-9_-]+-->").Value;
@@ -466,15 +505,31 @@ internal sealed partial class FloatingWindow {
             var taskButtons=visibleButtons.Select(button=>button==save?"save":button.Text).ToArray();
             SaveCheck(taskButtons.Contains("编辑所属任务"),"Task-entry outstanding window is missing the shared parent-edit action");
 
+            // The detached note can still be loading a paste when Save is clicked.
+            var delayedNote=new TaskCompletionSource<string>();
+            var mirrorBrowser=(WebBrowser)detachedNote.Controls[0];
+            ((ProgressHtmlEditorBridge)mirrorBrowser.ObjectForScripting).ReadClipboardHtmlAsync=()=>delayedNote.Task;
+            mirrorBrowser.Document.InvokeScript("eval",new object[]{"pasteTaskTrace({preventDefault:function(){}})"});
+            await SaveUntil(()=>note.IsPastePending,"Outstanding paste did not start");
+            // MSHTML can populate a newly focused empty document while the other
+            // window is still decoding the clipboard. This must not reset its queue.
+            SaveCheck(note.SimulateUserHtmlForTest("<br>") && note.IsPastePending,
+                "A focus placeholder in the main editor cancelled the detached paste");
             // A later genuine change must still remain a draft if the content request fails.
             input.Text="写入失败时保留";
             fake.FailNextOutstanding=true;
             save.PerformClick();
+            bool waiting=!save.Enabled && fake.FailNextOutstanding;
+            delayedNote.SetResult("<p>未完成粘贴的备注</p>");
             await SaveUntil(()=>!fake.FailNextOutstanding && save.Enabled,"Outstanding failure did not finish");
+            SaveCheck(waiting && Plain(note.Html)=="未完成粘贴的备注","Save did not wait for the detached note paste. Waiting="+waiting+
+                ", source="+json.Serialize(note.Html)+", mirror="+json.Serialize(detachedNote.Html)+", feedback="+feedback.Text);
             SaveCheck(fake.OutstandingWrites==1 && input.Text=="写入失败时保留" && editor.IsDirty() &&
                 feedback.Text.Contains("fixture: outstanding content write failed"),"A failed content write discarded the draft");
             save.PerformClick();
             await SaveUntil(()=>fake.OutstandingWrites==2 && save.Enabled,"Outstanding retry did not finish");
+            SaveCheck(ReadShared(fake.Notes(id)).Items.Any(item=>Plain(item.NoteHtml)=="未完成粘贴的备注"),
+                "Retry lost the note pasted just before clicking save");
             // The browser can add this caret placeholder when the cleared editor regains focus.
             SaveCheck(note.SimulateUserHtmlForTest("<br>"),"Could not insert the browser's blank placeholder");
             await Task.Delay(1100);
@@ -767,6 +822,230 @@ internal sealed partial class FloatingWindow {
         if(ui!=null)await CloseSaveUi(ui);
         if(failure!=null)throw failure;
     }
+    async Task TestEditorContentSafety(ProgressSaveHttp fake) {
+        var failures=new List<string>();
+        const long taskId=60;
+        string heading="<h3>每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3>";
+        string path="/api/v1/tasks/60/attachments/9801";
+        string tag="<img src=\""+path+"\">";
+        string original="<p>前文"+tag+"后文</p>";
+        string moved="<p>前文后文"+tag+"</p>";
+        using(var bitmap=new Bitmap(20,15))
+        using(var stream=new MemoryStream()) {
+            bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
+            fake.SeedAttachment(9801,stream.ToArray());
+        }
+        int uploads=fake.AttachmentWrites;
+        if(SameProgressEditorContent(original,moved) || SameOutstandingNoteEditorContent(original,moved))
+            failures.Add("Moving an image relative to text was treated as an unchanged document");
+        fake.Seed(taskId,heading+original);
+        fake.FailNextDownload=true;
+        var ui=await OpenSaveUi(taskId);
+        try {
+            ui.Editor.SimulateUserHtmlForTest(ui.Editor.Html.Replace("前文","修改前文"));
+            await PressSave(ui,fake,fake.DailyWrites+1,"Editing next to an unavailable image failed");
+            string saved=Convert.ToString(fake.Notes(taskId).Single()["comment"]);
+            if(!saved.Contains("修改前文") || !saved.Contains(path) || saved.Contains("加载失败") || ui.Editor.ImageCount!=1)
+                failures.Add("Editing progress after an image read failure erased the attachment or persisted the error text");
+            foreach(bool note in new[]{true,false}) {
+                fake.FailNextDownload=true;
+                var prepared=note?await PrepareOutstandingNoteEditorHtml(taskId,original):await PrepareTaskDescriptionEditorHtml(taskId,original);
+                string html=prepared.Replace("后文","修改后文");
+                var result=note?await PersistOutstandingNoteEditorImages(taskId,html,new Dictionary<string,long>()):await PersistTaskDescriptionEditorImages(taskId,html);
+                if(!result.Contains("修改后文") || !result.Contains(path) || result.Contains("加载失败"))
+                    failures.Add((note?"Outstanding note":"Description")+" lost its image reference after a preview failure");
+            }
+            if(fake.AttachmentWrites!=uploads)failures.Add("Restoring an unavailable preview uploaded a new attachment");
+            int taskReads=fake.TaskReads,renewals=fake.Renewals,attempts=fake.DownloadAttempts;
+            fake.ExpireDownload=fake.BusyDownload=true;
+            string ready=await PrepareProgressEditorHtml(taskId,original);
+            SaveCheck(ready.Contains("data:image/png") && fake.Renewals==renewals+1 && fake.TaskReads==taskReads && fake.DownloadAttempts==attempts+3,
+                "A preview could not recover from a session refresh and a busy response without extra task reads");
+            string inline=System.Text.RegularExpressions.Regex.Match(ui.Editor.Html,@"<img\b[^>]*>",System.Text.RegularExpressions.RegexOptions.IgnoreCase).Value;
+            ui.Editor.SimulateUserHtmlForTest("<p>修改前文后文"+inline+"</p>");
+            await PressSave(ui,fake,fake.DailyWrites+1,"Moving the existing image did not trigger a write");
+            SaveCheck(Convert.ToString(fake.Notes(taskId).Single()["comment"]).Contains("后文<img") && fake.AttachmentWrites==uploads,
+                "Moving an existing image lost its position or duplicated its attachment");
+        } catch(Exception error) {failures.Add(error.Message);}
+        await CloseSaveUi(ui);
+
+        ui=await OpenSaveUi(61);
+        var yesterday=DateTime.Today.AddDays(-1);
+        try {
+            var clipboard=new TaskCompletionSource<string>();
+            var browser=(WebBrowser)ui.Editor.Controls[0];
+            ((ProgressHtmlEditorBridge)browser.ObjectForScripting).ReadClipboardHtmlAsync=()=>clipboard.Task;
+            browser.Document.InvokeScript("eval",new object[]{"pasteTaskTrace({preventDefault:function(){}})"});
+            await SaveUntil(()=>ui.Editor.IsPastePending,"Pending-paste date fixture did not start");
+            int reads=fake.HistoryReads;
+            ui.Day.Value=yesterday;
+            clipboard.SetResult("<p>切换前粘贴</p>");
+            await SaveUntil(()=>fake.HistoryReads>reads && !ui.Editor.IsPastePending && ui.Day.Value==yesterday && !ui.Editor.IsReadOnly,"Date change after paste did not finish");
+            if(Plain(ui.Editor.Html)!="")failures.Add("A pending paste leaked to a different day");
+            ui.Day.Value=DateTime.Today;
+            await SaveUntil(()=>!ui.Editor.IsReadOnly && Plain(ui.Editor.Html)=="切换前粘贴","Original date did not restore its pasted draft");
+            if(Plain(ui.Editor.Html)!="切换前粘贴")failures.Add("Switching dates dropped an in-flight paste");
+        } catch(Exception error) {failures.Add(error.Message);}
+        await CloseSaveUi(ui);
+
+        fake.Seed(62,"<h3>每日进展 · "+yesterday.ToString("yyyy-MM-dd")+"</h3><p>昨日原文</p>");
+        ui=await OpenSaveUi(62);
+        try {
+            ui.Day.Value=yesterday;
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="昨日原文" && !ui.Editor.IsReadOnly,"Yesterday could not load");
+            SilentProgressEdit(ui,"昨天草稿");
+            ui.Day.Value=DateTime.Today;
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="" && !ui.Editor.IsReadOnly,"Today could not load");
+            SilentProgressEdit(ui,"今天草稿");
+            int writes=fake.DailyWrites;
+            fake.FailNextHistory=true;
+            try {
+                if(await unsavedUpdateEditors.Last().Save())failures.Add("Multi-date save reported success despite a failed date read");
+            } catch(Exception) {failures.Add("A failed date read escaped the save-all/close callback");}
+            if(ui.Day.Value!=DateTime.Today || Plain(ui.Editor.Html)!="今天草稿" || fake.DailyWrites!=writes)
+                failures.Add("Failed multi-date save left another date selected with the previous draft");
+            {
+                SaveCheck(await unsavedUpdateEditors.Last().Save(),"Retry of multi-date save failed");
+                SaveCheck(SavedDay(fake,62,DateTime.Today)=="今天草稿" && SavedDay(fake,62,yesterday)=="昨天草稿",
+                    "Multi-date save crossed drafts after retry");
+            }
+        } catch(Exception error) {failures.Add(error.Message);}
+        await CloseSaveUi(ui);
+        var held=new TaskCompletionSource<bool>();
+        fake.Seed(66,"<h3>每日进展 · "+yesterday.ToString("yyyy-MM-dd")+"</h3><p>慢图片<img src=\"/api/v1/tasks/66/attachments/9801\"></p>");
+        ui=await OpenSaveUi(66);
+        try {
+            var popup=await OpenPopout(ui.Dialog);
+            var mirror=SaveControls(popup).OfType<ProgressHtmlEditor>().Single();
+            SilentProgressEdit(ui,"等待期间保留的今天草稿");
+            fake.HeldDownload=held;ui.Day.Value=yesterday;
+            await SaveUntil(()=>fake.HeldDownload==null,"The delayed image fixture did not start");
+            bool guarded=ui.Editor.IsReadOnly && mirror.IsReadOnly;
+            ui.Day.Value=DateTime.Today;
+            held.SetResult(true);
+            await SaveUntil(()=>!ui.Editor.IsReadOnly && !mirror.IsReadOnly,"A stale read left editors locked");
+            if(!guarded || Plain(ui.Editor.Html)!="等待期间保留的今天草稿" || Plain(mirror.Html)!=Plain(ui.Editor.Html))
+                failures.Add("A delayed image replaced another date or allowed input during the switch");
+        } catch(Exception error) {failures.Add(error.Message);held.TrySetResult(true);}
+        await CloseSaveUi(ui);
+        string untouched=DateTime.Today.AddDays(-5).ToString("yyyy-MM-dd");
+        WriteDraftCache("progress",63,untouched,new ProgressDraft{Html="<p>其他日期的草稿</p>"});
+        WriteDraftCache("progress",63,untouched,new ProgressDraft{Html="<p>先前恢复的草稿</p>"});
+        ui=await OpenSaveUi(63);
+        SilentProgressEdit(ui,"仅放弃今天的内容");
+        await CloseSaveUi(ui);
+        var recovered=ReadDraftCache<ProgressDraft>("progress",63,untouched);
+        if(recovered==null || !recovered.Html.Contains("先前恢复"))failures.Add("Discarding today removed an unrelated recovery draft");
+        SaveCheck(failures.Count==0,String.Join("\r\n",failures));
+        Console.WriteLine("PASS image positioning, missing-preview retention, pending paste and failed multi-date close/save recovery.");
+    }
+    async Task TestProtectedProgressUpdate(ProgressSaveHttp fake) {
+        var today=DateTime.Today;
+        string heading="<h3>每日进展 · "+today.ToString("yyyy-MM-dd")+"</h3>";
+        fake.Seed(65,heading+"<p>原进展</p>");
+        var ui=await OpenSaveUi(65);
+        Exception failure=null;
+        try {
+            SilentProgressEdit(ui,"悬浮窗的草稿");
+            ui.Day.Value=today.AddDays(-1);
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="" && !ui.Editor.IsReadOnly,"Could not switch away from today's draft");
+            fake.Notes(65).Single()["comment"]=heading+"<p>网页刚刚修改</p>";
+            ui.Day.Value=today;
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="悬浮窗的草稿" && !ui.Editor.IsReadOnly,"Returning to today lost the draft");
+            int writes=fake.DailyWrites;
+            ui.Save.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled,"The conflicting save did not return");
+            SaveCheck(ui.Feedback.Text.Contains("其他版本") && fake.DailyWrites==writes && SavedDay(fake,65,today)=="网页刚刚修改" &&
+                Plain(ui.Editor.Html)=="悬浮窗的草稿" && unsavedUpdateEditors.Last().IsDirty(),
+                "A restored progress draft overwrote the web edit or lost the local text: "+ui.Feedback.Text);
+            var review=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="核对最新进展");
+            review.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && review.Text=="查看历史进展","Review did not return to the editor");
+            SaveCheck(fake.DailyWrites==writes && Plain(ui.Editor.Html)=="悬浮窗的草稿","Review saved or discarded local text");
+            fake.Notes(65).Single()["comment"]=heading+"<p>核对后网页又有更新</p>";
+            ui.Save.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && review.Text=="核对最新进展","A new edit after review must require fresh confirmation");
+            SaveCheck(fake.DailyWrites==writes && SavedDay(fake,65,today)=="核对后网页又有更新","Review bypassed a newer change");
+            review.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && review.Text=="查看历史进展","Could not confirm the latest progress");
+            SilentProgressEdit(ui,"合并两边内容");
+            await PressSave(ui,fake,writes+1,"Saving after explicit review did not succeed");
+        } catch(Exception error){failure=error;}
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+        ui=await OpenSaveUi(65);
+        try {
+            SilentProgressEdit(ui,"已写入但响应丢失");
+            fake.LoseNextDailyReply=true;
+            await PressSave(ui,fake,fake.DailyWrites+1,"Could not confirm an interrupted guarded PUT");
+            SilentProgressEdit(ui,"确认后继续编辑");
+            await PressSave(ui,fake,fake.DailyWrites+1,"The saved version did not advance after recovery");
+            SaveCheck(fake.Notes(65).Count==1 && SavedDay(fake,65,today)=="确认后继续编辑","PUT retry duplicated or dropped progress");
+        } catch(Exception error){failure=error;}
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+        Console.WriteLine("PASS ordinary progress write precondition survives a date round trip and a lost PUT response.");
+    }
+    async Task TestGuardedProgressCreation(ProgressSaveHttp fake) {
+        string heading="<h3>每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3>";
+        foreach(int taskId in new[]{67,68}) {
+            bool shared=taskId==67;
+            if(shared)fake.Seed(taskId,heading+"<p>原来的进展</p>"+FloatingTeamMarkerHtml("original-team-entry",Environment.UserName));
+            if(shared){
+                fake.Seed(taskId,heading+"<p>其他成员的旧记录</p>");
+                fake.Notes(taskId).Last()["author"]=new Dictionary<string,object>{{"username","different-test-member"}};
+            }
+            var ui=await OpenSaveUi(taskId);
+            Exception failure=null;
+            try {
+                if(shared)SaveCheck(Plain(ui.Editor.Html)=="原来的进展","Legacy member text was mixed into the current author's saved version");
+                SilentProgressEdit(ui,"本机输入");
+                string other=heading+"<p>其他窗口新增</p>"+FloatingTeamMarkerHtml(shared?"other-team-entry":"local-progress-other",Environment.UserName);
+                fake.Seed(taskId,other);
+                int writes=fake.DailyWrites,posts=fake.DailyPosts;
+                ui.Save.PerformClick();
+                await SaveUntil(()=>ui.Save.Enabled,"First-save check did not finish");
+                var review=SaveControls(ui.Dialog).OfType<Button>().FirstOrDefault(button=>button.Text=="核对最新进展");
+                SaveCheck(review!=null && fake.DailyWrites==writes && Plain(ui.Editor.Html)=="本机输入" &&
+                    Convert.ToString(fake.Notes(taskId).Last()["comment"])==other,"First save or shared append lost an unseen revision: "+ui.Feedback.Text);
+                review.PerformClick();
+                await SaveUntil(()=>ui.Save.Enabled && review.Text=="查看历史进展","Failed to review the prior revision");
+                SilentProgressEdit(ui,"核对后合并");
+                await PressSave(ui,fake,writes+1,"Could not save reviewed progress");
+                SaveCheck(fake.DailyPosts==posts+(shared?1:0) && Plain(ProgressBody(Convert.ToString(fake.Notes(taskId).Last()["comment"]),taskId))=="核对后合并",
+                    "Incorrect update path after reviewing a concurrent first entry or shared revision");
+            } catch(Exception error){failure=error;}
+            await CloseSaveUi(ui);
+            if(failure!=null)throw failure;
+        }
+        Console.WriteLine("PASS guarded first entry and shared append preserve unseen revisions until explicitly reviewed.");
+    }
+    async Task TestListVersionConflict(ProgressSaveHttp fake) {
+        var native=new PendingItem{Id="native-1",Html="本机新增",Priority=7};
+        var web=new PendingItem{Id="web-1",Html="网页新增",Priority=5};
+        var list=ReadShared(fake.Notes(64));list.Items.Add(native);
+        fake.SimultaneousList=OutstandingListHtml(new[]{web})+"\r\n";
+        fake.ExpireList=true;
+        await WriteShared(64,list);
+        SaveCheck(fake.Notes(64).Count==1 && fake.GuardedPuts==2 && list.Items.Count==2,
+            "Two initial lists did not merge via 4097 or the session refresh lost the write precondition");
+        list.Items.Single(item=>item.Id==native.Id).Done=true;
+        web.NoteHtml="<p>网页刚刚填写的备注</p>";
+        fake.SimultaneousList=OutstandingListHtml(new[]{web,native});
+        await WriteShared(64,list);
+        var current=ReadShared(fake.Notes(64));
+        SaveCheck(fake.GuardedPuts==4 && current.Items.Single(item=>item.Id==native.Id).Done &&
+            current.Items.Single(item=>item.Id==web.Id).NoteHtml.Contains("网页刚刚填写的备注"),
+            "A concurrent update overwrote another item's note");
+        list.Items.Single(item=>item.Id==native.Id).Html="本地改名";
+        current.Items.Single(item=>item.Id==native.Id).Html="网页改名";
+        fake.SimultaneousList=OutstandingListHtml(current.Items);
+        bool rejected=false;
+        try{await WriteShared(64,list);}catch(Exception error){rejected=error.Message.Contains("其他窗口");}
+        SaveCheck(rejected && Convert.ToString(fake.Notes(64).Single()["comment"]).Contains("网页改名") &&
+            list.Items.Single(item=>item.Id==native.Id).Html=="本地改名","A genuine same-field conflict overwrote one user's changes");
+        Console.WriteLine("PASS concurrent initial and existing outstanding lists, exact version across login refresh, true conflict protects both edits.");
+    }
     internal static int RunProgressSaveFixture(string directory,bool baseline) {
         int code=0;Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         using(var fake=new ProgressSaveHttp())
@@ -780,6 +1059,10 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestWebOutstandingNotes(fake);
                     if(!baseline)await host.TestBoundedSaveRecovery(fake);
                     if(!baseline)await host.TestFirstProgressAttempt(fake);
+                    if(!baseline)await host.TestEditorContentSafety(fake);
+                    if(!baseline)await host.TestListVersionConflict(fake);
+                    if(!baseline)await host.TestProtectedProgressUpdate(fake);
+                    if(!baseline)await host.TestGuardedProgressCreation(fake);
                 }
                 catch(Exception error){code=1;Console.Error.WriteLine(error);}
                 finally{host.Close();}
@@ -809,6 +1092,13 @@ $displayPattern='            dialog.Show();'+[char]10+'            dialog.Activa
 if(!$windowText.Contains($displayPattern)){throw 'Hidden test dialog instrumentation could not find ShowEditorWindowAsync.'}
 $windowText=$windowText.Replace($displayPattern,'            dialog.Opacity=0;dialog.ShowInTaskbar=false;dialog.Show();')
 [IO.File]::WriteAllText($windowSource,$windowText,[Text.UTF8Encoding]::new($true))
+# Keep the review dialog off screen and confirm through its real button.
+$historySource=Join-Path $copiedSources 'FloatingProgressReferences.cs'
+$historyText=[IO.File]::ReadAllText($historySource)
+$reviewPattern='actions.Controls.Add(accept);layout.Controls.Add(actions,0,2);dialog.CancelButton=cancel;'
+$reviewHook=$reviewPattern+'dialog.Opacity=0;dialog.Shown+=delegate{dialog.BeginInvoke(new Action(accept.PerformClick));};'
+if(!$historyText.Contains($reviewPattern)){throw 'Could not find progress review dialog.'}
+[IO.File]::WriteAllText($historySource,$historyText.Replace($reviewPattern,$reviewHook),[Text.UTF8Encoding]::new($true))
 $popoutSource=Join-Path $copiedSources 'FloatingEditorPopout.cs'
 $popoutText=[IO.File]::ReadAllText($popoutSource)
 if(!$popoutText.Contains('        window.Show(owner);')){throw 'Hidden popout instrumentation could not find modeless Show.'}

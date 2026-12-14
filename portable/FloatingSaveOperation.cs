@@ -7,11 +7,12 @@ using System.Threading.Tasks;
 
 internal sealed partial class FloatingWindow {
     sealed class FloatingApiException : Exception {
-        internal readonly int Status;
+        internal readonly int Status,Code;
         internal readonly string Method,Path;
         internal readonly bool SessionRenewal;
-        internal FloatingApiException(int status, string method, string path, string message, bool sessionRenewal = false) : base(message) {
+        internal FloatingApiException(int status, string method, string path, string message, bool sessionRenewal = false, int code = 0) : base(message) {
             Status = status;
+            Code = code;
             Method = method;
             Path = path;
             SessionRenewal = sessionRenewal;

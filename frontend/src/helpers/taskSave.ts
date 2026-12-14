@@ -18,6 +18,15 @@ export async function withTaskSaveDeadline<T>(operation: (signal: AbortSignal) =
 	finally { clearTimeout(timer) }
 }
 
+// Hash the exact API string, including original whitespace, attribute order and
+// comments. Re-serializing the parsed list would produce a different digest.
+export async function commentWriteHeaders(headers: Record<string, string>, original?: string) {
+	if (original === undefined || !globalThis.crypto?.subtle) return headers
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(original))
+	const value = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+	return {...headers, 'X-TaskTrace-Comment-SHA256': value}
+}
+
 type SaveFailure = {status?: number, detail?: string, message?: string, response?: {status?: number, data?: {detail?: string, message?: string}}, reason?: {response?: {status?: number, data?: {detail?: string, message?: string}}}}
 export function taskSaveStatus(cause: unknown) {
 	const failure = cause as SaveFailure | null

@@ -1,5 +1,5 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
-import {taskCommentsCreate, taskCommentsList, taskCommentsUpdate} from '@/client/generated'
+import {taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate} from '@/client/generated'
 import {changeOutstanding, type OutstandingItem} from './sharedOutstanding'
 
 vi.mock('@/client/generated', () => ({taskCommentsList: vi.fn(), taskCommentsCreate: vi.fn(), taskCommentsUpdate: vi.fn(), taskCommentsDelete: vi.fn()}))
@@ -8,6 +8,7 @@ vi.mock('@/helpers/tasktraceUndo', () => ({undoGroupHeaders: () => ({'X-TaskTrac
 const list = vi.mocked(taskCommentsList)
 const create = vi.mocked(taskCommentsCreate)
 const update = vi.mocked(taskCommentsUpdate)
+const remove = vi.mocked(taskCommentsDelete)
 const added = {id: 'member-item', html: '<p>Member item</p>', note: '<p>Member note</p>', priority: 7}
 let history: Array<{id: number, comment: string}>
 const documentFor = (items: string) => `<h3 data-tasktrace-comment-type="outstanding">TaskTrace outstanding</h3><ul>${items}</ul>`
@@ -95,5 +96,87 @@ describe('shared outstanding save recovery', () => {
 		await expect(changeOutstanding(42, add)).rejects.toBe(failure)
 		expect(create).toHaveBeenCalledTimes(3)
 		expect(history).toEqual([])
+	})
+})
+
+describe('conditional outstanding changes', () => {
+	const changed = {status: 409, code: 4097, detail: 'List changed'}
+	const original = documentFor('<li data-id="original">原始事项 👋</li>')
+	const remote = documentFor('<li data-id="original">原始事项 👋</li><li data-id="remote">同事新增</li>')
+	const fingerprint = async (value: string) => {
+		const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+		return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+	}
+
+	it('switches a competing first-list POST to a conditional update without losing either addition', async () => {
+		create.mockImplementationOnce(async () => {
+			history = [{id: 180, comment: original}]
+			throw changed
+		})
+		const saved = await changeOutstanding(42, add)
+		expect(saved.map(item => item.id)).toEqual(['original', added.id])
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).toHaveBeenCalledOnce()
+		expect(update.mock.calls[0][0].headers).toEqual({
+			'X-TaskTrace-Undo-Group': 'same-save',
+			'X-TaskTrace-Comment-SHA256': await fingerprint(original),
+		})
+	})
+
+	it('recomputes the original UTF-8 checksum after a list conflict without replaying stale content', async () => {
+		history = [{id: 180, comment: original}]
+		update.mockImplementationOnce(async () => {
+			history[0].comment = remote
+			throw changed
+		})
+		const saved = await changeOutstanding(42, add)
+		expect(saved.map(item => item.id)).toEqual(['original', 'remote', added.id])
+		expect(update).toHaveBeenCalledTimes(2)
+		expect(update.mock.calls[0][0].headers).toMatchObject({'X-TaskTrace-Comment-SHA256': await fingerprint(original)})
+		expect(update.mock.calls[1][0].headers).toMatchObject({'X-TaskTrace-Comment-SHA256': await fingerprint(remote)})
+	})
+
+	it('preserves a concurrent addition when deleting the last item', async () => {
+		history = [{id: 180, comment: original}]
+		remove.mockImplementationOnce(async () => {
+			history[0].comment = remote
+			throw changed
+		})
+		const saved = await changeOutstanding(42, items => items.filter(item => item.id !== 'original'))
+		expect(saved.map(item => item.id)).toEqual(['remote'])
+		expect(remove).toHaveBeenCalledOnce()
+		expect(remove.mock.calls[0][0].headers).toMatchObject({'X-TaskTrace-Comment-SHA256': await fingerprint(original)})
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('同事新增')
+	})
+
+	it('recovers a 404 if another editor removed the old list before a new item was appended', async () => {
+		history = [{id: 180, comment: original}]
+		update.mockImplementationOnce(async () => {
+			history = []
+			throw {status: 404}
+		})
+		const saved = await changeOutstanding(42, add)
+		expect(saved.map(item => item.id)).toEqual([added.id])
+		expect(update).toHaveBeenCalledOnce()
+		expect(create).toHaveBeenCalledOnce()
+		expect(history).toHaveLength(1)
+	})
+
+	it('leaves legacy clients usable when Web Crypto is unavailable', async () => {
+		history = [{id: 180, comment: original}]
+		vi.stubGlobal('crypto', {})
+		try {
+			await changeOutstanding(42, add)
+			expect(update.mock.calls[0][0].headers).toEqual({'X-TaskTrace-Undo-Group': 'same-save'})
+		} finally { vi.unstubAllGlobals() }
+	})
+
+	it('does not swallow other 409 conflicts, even if the list was concurrently updated', async () => {
+		const failure = {status: 409, code: 4098}
+		create.mockRejectedValueOnce(failure)
+		await expect(changeOutstanding(42, add)).rejects.toBe(failure)
+		expect(list).toHaveBeenCalledOnce()
+		expect(create).toHaveBeenCalledOnce()
 	})
 })

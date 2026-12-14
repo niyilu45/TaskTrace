@@ -17,6 +17,7 @@
 package webtests
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -85,6 +86,181 @@ func TestTaskTraceUndoProgressReplay(t *testing.T) {
 	require.NoError(t, json.Unmarshal(replay.Body.Bytes(), &replayed))
 	require.Equal(t, saved.ID, replayed.ID)
 	require.Equal(t, status, undoStatus(t, e, token))
+	changed := strings.Replace(string(body), "Retried progress", "Different body", 1)
+	conflict := undoRequest(t, e, http.MethodPost, commentsPath, changed, token, uuid.NewString(), true)
+	require.Equal(t, http.StatusConflict, conflict.Code, conflict.Body.String())
+	require.Contains(t, conflict.Body.String(), `"code":4098`)
+	require.Equal(t, status, undoStatus(t, e, token))
+
+	// A new revision may replace the saved HTML only when its source is
+	// still current. A stale window may neither overwrite nor delete it.
+	path := fmt.Sprintf("%s/%d", commentsPath, saved.ID)
+	for i, method := range []string{http.MethodPut, http.MethodPut, http.MethodDelete} {
+		next := changed
+		switch i {
+		case 1:
+			next = string(body)
+		case 2:
+			next = ""
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(next))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-TaskTrace-Comment-SHA256", fmt.Sprintf("%x", sha256.Sum256([]byte(saved.Comment))))
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if i == 0 {
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			continue
+		}
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), `"code":4098`)
+	}
+	read := humaRequest(t, e, http.MethodGet, path, "", token, "")
+	require.Equal(t, http.StatusOK, read.Code)
+	require.Contains(t, read.Body.String(), "Different body")
+}
+
+func TestTaskTraceProgressConcurrentAppend(t *testing.T) {
+	e, err := setupTestEnv()
+	require.NoError(t, err)
+	token := humaTokenFor(t, &testuser1)
+	const path = "/api/v2/tasks/1/comments"
+	post := func(body, base string, status int) models.TaskComment {
+		t.Helper()
+		data, err := json.Marshal(map[string]string{"comment": body})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(data)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		if base != "no-header" {
+			req.Header.Set("X-TaskTrace-Comment-SHA256", fmt.Sprintf("%x", sha256.Sum256([]byte(base))))
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		require.Equal(t, status, rec.Code, rec.Body.String())
+		if status == http.StatusConflict {
+			require.Contains(t, rec.Body.String(), `"code":4098`)
+			return models.TaskComment{}
+		}
+		var saved models.TaskComment
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &saved))
+		return saved
+	}
+	note := func(day, author, id, previous string) string {
+		t.Helper()
+		data, err := json.Marshal(map[string]string{"author": author, "id": id, "editor": testuser1.Username})
+		require.NoError(t, err)
+		return fmt.Sprintf("<h3 data-tasktrace-team-merged=\"%s\">每日进展 · 2026-12-%s</h3><p>%s</p><!--tasktrace-team:%s-->", previous, day, id, base64.RawURLEncoding.EncodeToString(data)) //nolint:gosmopolitan
+	}
+
+	first := post(note("01", "alice", "first", ""), "", http.StatusCreated)
+	post(note("01", "ALICE@example.com", "second-window", ""), "", http.StatusConflict)
+	post(note("02", "alice", "tomorrow", ""), "", http.StatusCreated)
+	post(note("01", "bob", "other-author", ""), "", http.StatusCreated)
+	second := post(note("01", "DOMAIN\\alice", "second", "first"), first.Comment, http.StatusCreated)
+	post(note("01", "alice", "stale", "first"), first.Comment, http.StatusConflict)
+	replay := post(second.Comment, first.Comment, http.StatusCreated)
+	require.Equal(t, second.ID, replay.ID, "a lost response is replayed before checking the base")
+	post(note("01", "alice", "third", "second"), second.Comment, http.StatusCreated)
+
+	// An older shared revision can arrive later and have a newer local id.
+	latest := post(note("03", "alice", "newer", "older"), "", http.StatusCreated)
+	post(note("03", "alice", "older", ""), "no-header", http.StatusCreated)
+	post(note("03", "alice", "after-import", "newer"), latest.Comment, http.StatusCreated)
+
+	legacy := post("<h3>每日进展 · 2026-12-04</h3><p>Before markers</p>", "no-header", http.StatusCreated) //nolint:gosmopolitan
+	post(note("04", testuser1.Username, "wrong-base", ""), "", http.StatusConflict)
+	post(note("04", testuser1.Username, "first-marked", ""), legacy.Comment, http.StatusCreated)
+	post("<p>Ordinary comment</p>", "irrelevant", http.StatusCreated)
+}
+
+// Two windows can both read an empty list, or edit different items based on
+// the same revision. A losing write must be retried against the current list.
+func TestTaskTraceOutstandingConcurrentSaves(t *testing.T) {
+	e, err := setupTestEnv()
+	require.NoError(t, err)
+	token := humaTokenFor(t, &testuser1)
+	const path = "/api/v2/tasks/1/comments"
+	list := func(items string) string {
+		return "<h3 data-tasktrace-comment-type=\"outstanding\">Outstanding</h3>\r\n<ul>" + items + "</ul>"
+	}
+	const a = `<li data-id="a" data-priority="5">A &amp; B<aside data-tasktrace-outstanding-note="true" hidden>笔记<img src="/api/v2/tasks/1/attachments/23"></aside></li>` //nolint:gosmopolitan
+	const b = `<li data-id="b">Added by the second window</li>`
+	const c = `<li data-id="c">New after the second read</li>`
+	payload := func(comment string) string {
+		raw, marshalErr := json.Marshal(map[string]string{"comment": comment})
+		require.NoError(t, marshalErr)
+		return string(raw)
+	}
+	first := undoRequest(t, e, http.MethodPost, path, payload(list(a)), token, uuid.NewString(), true)
+	require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+	var saved models.TaskComment
+	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &saved))
+	itemPath := fmt.Sprintf("%s/%d", path, saved.ID)
+	original := undoStatus(t, e, token)
+	changed := undoRequest(t, e, http.MethodPost, path, payload(list(b)), token, uuid.NewString(), true)
+	require.Equal(t, http.StatusConflict, changed.Code, changed.Body.String())
+	require.Contains(t, changed.Body.String(), `"code":4097`)
+	require.Equal(t, original, undoStatus(t, e, token))
+
+	readCurrent := func() string {
+		t.Helper()
+		rec := humaRequest(t, e, http.MethodGet, path, "", token, "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		var history struct{ Items []models.TaskComment }
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &history))
+		for _, item := range history.Items {
+			if item.ID == saved.ID {
+				return item.Comment
+			}
+		}
+		t.Fatal("canonical checklist missing")
+		return ""
+	}
+	write := func(method, previous, body string, expected int) {
+		t.Helper()
+		req := httptest.NewRequest(method, itemPath, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-TaskTrace-Undo", "1")
+		req.Header.Set("X-TaskTrace-Undo-Group", uuid.NewString())
+		if previous != "" {
+			req.Header.Set("X-TaskTrace-Comment-SHA256", fmt.Sprintf("%x", sha256.Sum256([]byte(previous))))
+		}
+		res := httptest.NewRecorder()
+		e.ServeHTTP(res, req)
+		require.Equal(t, expected, res.Code, res.Body.String())
+		if expected == http.StatusConflict {
+			require.Contains(t, res.Body.String(), `"code":4097`)
+		}
+	}
+	before := readCurrent()
+	require.Equal(t, list(a), before)
+	write(http.MethodPut, before, payload(list(a+b)), http.StatusOK)
+	latest := undoStatus(t, e, token)
+	require.Equal(t, original.Count+1, latest.Count)
+	write(http.MethodPut, before, payload(list(a+b)), http.StatusOK) // Lost success receipt.
+	write(http.MethodPut, before, payload(list(a+c)), http.StatusConflict)
+	write(http.MethodDelete, before, "", http.StatusConflict)
+	require.Equal(t, latest, undoStatus(t, e, token))
+	require.Equal(t, list(a+b), readCurrent())
+	write(http.MethodPut, readCurrent(), payload(list(a+b+c)), http.StatusOK)
+	require.Equal(t, list(a+b+c), readCurrent())
+	write(http.MethodPut, "", payload(list(a+c)), http.StatusOK) // Legacy client.
+	require.Equal(t, list(a+c), readCurrent())
+	write(http.MethodDelete, readCurrent(), "", http.StatusNoContent)
+
+	// Old builds could leave invisible, empty lists. The first real addition
+	// must still be accepted, and superseded rows must not absorb new edits.
+	empty := undoRequest(t, e, http.MethodPost, path, payload(list("")), token, uuid.NewString(), true)
+	require.Equal(t, http.StatusCreated, empty.Code, empty.Body.String())
+	require.NoError(t, json.Unmarshal(empty.Body.Bytes(), &saved))
+	itemPath = fmt.Sprintf("%s/%d", path, saved.ID)
+	populated := undoRequest(t, e, http.MethodPost, path, payload(list(a)), token, uuid.NewString(), true)
+	require.Equal(t, http.StatusCreated, populated.Code, populated.Body.String())
+	write(http.MethodPut, list(""), payload(list(b)), http.StatusConflict)
+	write(http.MethodDelete, list(""), "", http.StatusConflict)
 }
 
 func TestTaskTraceUndoHTTPAtomicGroup(t *testing.T) {

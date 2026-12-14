@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"code.vikunja.io/api/pkg/db"
@@ -425,4 +426,38 @@ func TestAddCommentsToTasksLimit(t *testing.T) {
 	err := addCommentsToTasks(s, []int64{taskID}, taskMap)
 	require.NoError(t, err)
 	assert.Len(t, task.Comments, 50)
+}
+
+func TestTaskTraceProgressReplayWithEmbeddedMarker(t *testing.T) {
+	db.LoadAndAssertFixtures(t)
+	s := db.NewSession()
+	defer s.Close()
+	actor := &user.User{ID: 1, Username: "user1"}
+	create := func(body string) *TaskComment {
+		t.Helper()
+		c := &TaskComment{TaskID: 1, Comment: body}
+		can, err := c.CanCreate(s, actor)
+		require.NoError(t, err)
+		require.True(t, can)
+		require.NoError(t, c.Create(s, actor))
+		return c
+	}
+	const head = "<h3>每日进展 · 2026-12-10</h3><p>Some progress</p>" //nolint:gosmopolitan
+	first := create(taskTraceTeamAddMarker(head, "first", actor.Username))
+	revised := first.Comment + "<blockquote>New reference</blockquote>" + taskTraceTeamAddMarker("", "second", actor.Username)
+	second := create(revised)
+	require.NotEqual(t, first.ID, second.ID, "the quoted record did not save under its own marker")
+	require.Equal(t, taskTraceTeamAddMarker(head+"<blockquote>New reference</blockquote>", "second", actor.Username), second.Comment)
+	require.Equal(t, second.ID, create(revised).ID)
+
+	withImage := taskTraceTeamAddMarker(head+`<img src="/api/v1/tasks/1/attachments/17">`, "third", actor.Username)
+	third := create(withImage)
+	replayed := strings.Replace(withImage, "<h3>", `<h3 data-tasktrace-merged="1,2" data-tasktrace-team-merged="first,second">`, 1)
+	replayed = strings.Replace(replayed, "/api/v1/", "/api/v2/", 1)
+	require.Equal(t, third.ID, create(replayed).ID)
+	changed := &TaskComment{TaskID: 1, Comment: strings.Replace(replayed, "/attachments/17", "/attachments/18", 1)}
+	allowed, err := changed.CanCreate(s, actor)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	require.ErrorIs(t, changed.Create(s, actor), errTaskTraceCommentConflict{})
 }

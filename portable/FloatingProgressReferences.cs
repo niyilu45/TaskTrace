@@ -68,7 +68,7 @@ internal sealed partial class FloatingWindow {
     }
     static string ProgressTextHtml(string text) { string value=(text??"").Replace("\r\n","\n").Replace("\r","\n");return value==""?"":"<p>"+WebUtility.HtmlEncode(value).Replace("\n","<br>")+"</p>"; }
     static string ProgressDisplayBody(string html) { return Regex.Replace(Regex.Replace(html??"",@"^\s*<h3\b[^>]*>每日进展\s*[·:：]\s*[0-9]{4}-[0-9]{2}-[0-9]{2}</h3>","",RegexOptions.Singleline),@"<p>\s*<strong>遗留问题 / 下一步</strong>\s*</p>\s*<p>.*?</p>","",RegexOptions.Singleline); }
-    static string ProgressSnapshotHtml(string html,long taskId) {
+    static string ProgressSnapshotHtml(string html,long taskId,bool keepImagePositions=false) {
         html=SplitProgressReferences(html).Body;
         html=TaskDescriptionEditorHtml(html);
         var output=new StringBuilder();int cursor=0;var attachmentLinks=new Stack<bool>();
@@ -77,6 +77,7 @@ internal sealed partial class FloatingWindow {
             var tag=Regex.Match(token.Value,@"^<\s*(/?)\s*([a-z0-9]+)\b",RegexOptions.IgnoreCase);if(!tag.Success)continue;
             bool closing=tag.Groups[1].Value=="/";string name=tag.Groups[2].Value.ToLowerInvariant();
             if(name=="img" && !closing) {
+                if(keepImagePositions){output.Append("<img>");continue;}
                 string src=ReferenceAttribute(token.Value,"data-src")??ReferenceAttribute(token.Value,"src")??"";
                 var path=Regex.Match(src,@"^/api/v([12])/tasks/([1-9][0-9]*)/attachments/([1-9][0-9]*)$");long imageTask,imageId;
                 if(path.Success && Int64.TryParse(path.Groups[2].Value,out imageTask) && imageTask==taskId && Int64.TryParse(path.Groups[3].Value,out imageId) && imageId<=9007199254740991L)output.Append("<img src=\"").Append(WebUtility.HtmlEncode(src)).Append("\">");
@@ -157,11 +158,11 @@ internal sealed partial class FloatingWindow {
     List<ProgressHistoryRow> ProgressHistoryRows(long taskId,List<Dictionary<string,object>> history) {
         return DailyHistory(history).GroupBy(note=>DayOf(note)).OrderByDescending(group=>group.Key).Select(group=>{
             var ordered=group.OrderBy(note=>Convert.ToInt64(note["id"])).ToList();
-            bool hasTeamAuthors=ordered.Any(note=>ReadFloatingTeamMarker((string)note["comment"])!=null);
+            bool hasTeamAuthors=ordered.Count>1 || ordered.Any(note=>ReadFloatingTeamMarker((string)note["comment"])!=null);
             var html=new StringBuilder();var summaries=new List<string>();
             foreach(var note in ordered) {
                 string saved=(string)note["comment"],body=ProgressBody(saved,taskId);
-                var marker=ReadFloatingTeamMarker(saved);string author=hasTeamAuthors && marker!=null?marker.author:"";
+                string author=hasTeamAuthors?ProgressAuthor(note):"";
                 html.Append("<div>");
                 if(!String.IsNullOrWhiteSpace(author))html.Append("<p><strong>").Append(WebUtility.HtmlEncode(author)).Append("：</strong></p>");
                 // Keep each author's text, inline pictures and references together in saved order.
@@ -270,8 +271,9 @@ internal sealed partial class FloatingWindow {
             };
         };
     }
-    Task ShowProgressHistory(long taskId,string taskTitle,List<Dictionary<string,object>> history,Form owner,bool verify=false) {
+    Task<bool> ShowProgressHistory(long taskId,string taskTitle,List<Dictionary<string,object>> history,Form owner,bool verify=false,string reviewDate=null) {
         var rows=ProgressHistoryRows(taskId,history);
+        if(reviewDate!=null)rows=rows.Where(row=>row.Date==reviewDate).ToList();
         using(var dialog=DpiDialog(new Form{Text="所有进展 · "+taskTitle,Size=new Size(760,540),MinimumSize=new Size(480,330),Font=Font,TopMost=TopMost,StartPosition=FormStartPosition.CenterParent,ShowInTaskbar=false})) {
             var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=2};layout.RowStyles.Add(new RowStyle(SizeType.Absolute,40));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var heading=new Label{Text=rows.Count==0?"暂无每日进展。":"全部每日进展 · 日期越新越靠前",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft,AccessibleName="历史进展说明"};layout.Controls.Add(heading,0,0);
@@ -283,9 +285,17 @@ internal sealed partial class FloatingWindow {
             };
             layout.Controls.Add(table,0,1);dialog.Controls.Add(layout);
             if(verify)dialog.Shown+=delegate{if(rows.Count<3 || !rows.SequenceEqual(rows.OrderByDescending(item=>item.Date)) || table.Rows.Count!=rows.Count || !Convert.ToString(table.Rows[0].Cells[0].Value).StartsWith(rows[0].Date+"："))throw new Exception("All-progress history is missing, unordered, or not formatted as date: progress");using(var bitmap=new Bitmap(dialog.Width,dialog.Height)){dialog.DrawToBitmap(bitmap,new Rectangle(Point.Empty,dialog.Size));bitmap.Save(Path.Combine(data,"floating-progress-history-test.png"));}dialog.Close();};
-            dialog.ShowDialog(owner);
+            if(reviewDate!=null) {
+                dialog.Text="核对已保存的进展 · "+reviewDate;
+                heading.Text=rows.Count==0?"当前日期已没有已保存的进展。":"以下是最新保存的内容。核对后会保留你的输入，合并后请再点击保存。";
+                layout.RowCount=3;layout.RowStyles.Add(new RowStyle(SizeType.Absolute,46));
+                var actions=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.RightToLeft};
+                var cancel=new Button{Text="取消",AutoSize=true,DialogResult=DialogResult.Cancel};
+                var accept=new Button{Text="已核对，保留我的输入继续编辑",AutoSize=true,DialogResult=DialogResult.OK};
+                actions.Controls.Add(cancel);actions.Controls.Add(accept);layout.Controls.Add(actions,0,2);dialog.CancelButton=cancel;
+            }
+            return Task.FromResult(dialog.ShowDialog(owner)==DialogResult.OK);
         }
-        return Task.FromResult(0);
     }
     async Task ShowReferenceSnapshot(ProgressReference reference,Form owner,bool verify=false) {
         using(var dialog=DpiDialog(new Form {Text="引用快照 · "+reference.Date,Size=new Size(520,410),MinimumSize=new Size(390,280),Font=Font,TopMost=TopMost,StartPosition=FormStartPosition.CenterParent,ShowInTaskbar=false})) {

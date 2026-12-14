@@ -266,8 +266,8 @@ internal sealed partial class TaskTreeSurface : Panel {
         if(e.Control&&!e.Alt&&e.KeyCode==Keys.A){SelectAllItems();e.Handled=true;e.SuppressKeyPress=true;return;}
         var current=rows.FindIndex(row=>row.Node==model.SelectedNode);
         if(e.KeyCode==Keys.Up||e.KeyCode==Keys.Down){int next=Math.Max(0,Math.Min(rows.Count-1,current+(e.KeyCode==Keys.Up?-1:1)));if(rows.Count>0){SelectItem(rows[next].Node,e.Modifiers,MouseButtons.Left);EnsureVisible(rows[next]);}e.Handled=true;}
-        else if(e.KeyCode==Keys.Space&&model.SelectedNode!=null){if(CompletionClicked!=null)CompletionClicked(model.SelectedNode);e.Handled=true;}
-        else if(e.KeyCode==Keys.Enter&&model.SelectedNode!=null){if(NodeDoubleClicked!=null)NodeDoubleClicked(model.SelectedNode);e.Handled=true;}
+        else if(e.KeyCode==Keys.Space&&current>=0&&IsSelected(model.SelectedNode)){if(CompletionClicked!=null)CompletionClicked(model.SelectedNode);e.Handled=true;}
+        else if(e.KeyCode==Keys.Enter&&current>=0&&IsSelected(model.SelectedNode)){if(NodeDoubleClicked!=null)NodeDoubleClicked(model.SelectedNode);e.Handled=true;}
         else if(e.KeyCode==Keys.Left&&model.SelectedNode!=null){if(model.SelectedNode.IsExpanded)model.SelectedNode.Collapse();else if(model.SelectedNode.Parent!=null)model.SelectedNode=model.SelectedNode.Parent;Rebuild(true);e.Handled=true;}
         else if(e.KeyCode==Keys.Right&&model.SelectedNode!=null){if(model.SelectedNode.Nodes.Cast<TreeNode>().Any(Real))model.SelectedNode.Expand();Rebuild(true);e.Handled=true;}
         base.OnKeyDown(e);

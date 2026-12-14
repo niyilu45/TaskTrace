@@ -17,6 +17,9 @@
 package models
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
 	"strings"
 	"time"
 
@@ -25,8 +28,10 @@ import (
 	"code.vikunja.io/api/pkg/user"
 	"code.vikunja.io/api/pkg/web"
 
+	"golang.org/x/net/html"
 	"xorm.io/builder"
 	"xorm.io/xorm"
+	"xorm.io/xorm/schemas"
 )
 
 // TaskComment represents a task comment
@@ -40,6 +45,9 @@ type TaskComment struct {
 	Reactions ReactionMap `xorm:"-" json:"reactions" readOnly:"true" doc:"The reactions on this comment, keyed by reaction value. Managed through the reactions endpoints, not by writing here."`
 
 	OrderBy string `xorm:"-" json:"-" query:"order_by"`
+
+	// Optional digest of the unmodified HTML read before an edit or delete.
+	ExpectedCommentSHA256 string `xorm:"-" json:"-"`
 
 	// Set only by the request permission check, never by collaboration replay.
 	recordOutstandingActivity bool
@@ -55,6 +63,113 @@ type TaskComment struct {
 // TableName holds the table name for the task comments table
 func (tc *TaskComment) TableName() string {
 	return "task_comments"
+}
+
+type errTaskTraceCommentConflict struct {
+	outstanding bool
+}
+
+func (e errTaskTraceCommentConflict) Error() string {
+	if e.outstanding {
+		return "The outstanding list changed. Reload it and merge your changes."
+	}
+	return "A different version of this progress entry has been saved. Reload the entry before retrying."
+}
+
+func (e errTaskTraceCommentConflict) HTTPError() web.HTTPError {
+	code := 4098
+	if e.outstanding {
+		code = 4097
+	}
+	return web.HTTPError{HTTPCode: http.StatusConflict, Code: code, Message: e.Error()}
+}
+
+func (tc *TaskComment) matchesCommentDigest(saved string) bool {
+	digest := sha256.Sum256([]byte(saved))
+	return strings.EqualFold(tc.ExpectedCommentSHA256, hex.EncodeToString(digest[:]))
+}
+
+func (tc *TaskComment) checkCommentVersion(s *xorm.Session, saved string, replay bool) error {
+	if tc.ExpectedCommentSHA256 == "" {
+		return nil
+	}
+	outstanding := taskTraceTeamIsOutstanding(saved)
+	if outstanding {
+		// An older empty list can still have the expected digest after a
+		// different window appended the first populated list. Editing that
+		// old row would succeed without changing anything the user sees.
+		var newer []TaskComment
+		if err := lockingSession(s).Cols("comment").
+			Where("task_id = ? AND id > ? AND (comment LIKE ? OR comment LIKE ? OR comment LIKE ?)",
+				tc.TaskID, tc.ID, "%"+taskTraceOutstandingTypeAttribute+"%", "%"+taskTraceOutstandingHeading+"%", "%data-tasktrace-outstanding-note%").
+			Find(&newer); err != nil {
+			return err
+		}
+		for _, row := range newer {
+			if taskTraceTeamIsOutstanding(row.Comment) {
+				return errTaskTraceCommentConflict{outstanding: true}
+			}
+		}
+	}
+	if replay || tc.matchesCommentDigest(saved) {
+		return nil
+	}
+	return errTaskTraceCommentConflict{outstanding: outstanding}
+}
+
+// Some older editors retained the source marker in the HTML and then appended
+// the new revision marker after the references. Keep its complete JSON (which
+// may include a separate editor) and leave ordinary comments/imports alone.
+func normalizeDailyProgressMarker(body string) string {
+	if strings.Count(body, "<!--tasktrace-team:") < 2 {
+		return body
+	}
+	last := strings.LastIndex(body, "<!--tasktrace-team:")
+	suffix := strings.TrimSpace(body[last:])
+	if match := taskTraceTeamMarker.FindString(suffix); match != suffix {
+		return body
+	}
+	if _, ok := taskTraceTeamReadMarker(suffix); !ok {
+		return body
+	}
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return body
+	}
+	heading := taskTraceFirstHeading(doc)
+	if heading == nil || !taskTraceDailyHeading.MatchString(strings.TrimSpace(taskTraceText(heading))) {
+		return body
+	}
+	return taskTraceTeamMarker.ReplaceAllString(body[:last], "") + body[last:]
+}
+
+// Re-reading history can add ancestry metadata to the same revision between
+// retries. Preserve text, whitespace, references and attachment identities.
+func taskTraceProgressReplayContent(body string) string {
+	body = taskTraceTeamCommentContent(body)
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return body
+	}
+	heading := taskTraceFirstHeading(doc)
+	if heading == nil || !taskTraceDailyHeading.MatchString(strings.TrimSpace(taskTraceText(heading))) {
+		return body
+	}
+	attrs := heading.Attr[:0]
+	for _, attr := range heading.Attr {
+		if attr.Key != "data-tasktrace-merged" && attr.Key != "data-tasktrace-team-merged" {
+			attrs = append(attrs, attr)
+		}
+	}
+	heading.Attr = attrs
+	taskTraceWalk(doc, func(n *html.Node) {
+		for i, attr := range n.Attr {
+			if (attr.Key == "src" || attr.Key == "data-src" || attr.Key == "href") && taskTraceAttachmentPath.MatchString(attr.Val) {
+				n.Attr[i].Val = strings.Replace(attr.Val, "/api/v1/", "/api/v2/", 1)
+			}
+		}
+	})
+	return taskTraceInnerHTML(doc)
 }
 
 // Create creates a new task comment
@@ -75,6 +190,10 @@ func (tc *TaskComment) Create(s *xorm.Session, a web.Auth) (err error) {
 	tc.ID = 0
 	tc.Created = time.Time{}
 	tc.Updated = time.Time{}
+	tc.creationReplayed = false
+	if tc.recordOutstandingActivity {
+		tc.Comment = normalizeDailyProgressMarker(tc.Comment)
+	}
 
 	return tc.CreateWithTimestamps(s, a)
 }
@@ -98,10 +217,40 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 	// comment and another audit/activity event for the same save operation.
 	marker, marked := taskTraceTeamReadMarker(tc.Comment)
 	outstanding := strings.Contains(tc.Comment, taskTraceOutstandingTypeAttribute) && taskTraceTeamIsOutstanding(tc.Comment)
+	var outstandingBefore []taskTraceOutstandingItem
 	if marked || outstanding {
+		// SQLite already reserves a writer before permissions. On a row-locking
+		// database lock the parent too, including when it has no comments yet.
+		if tc.recordOutstandingActivity && db.Type() != schemas.SQLITE {
+			if _, err := GetTaskSimple(lockingSession(s), &Task{ID: tc.TaskID}); err != nil {
+				return err
+			}
+		}
 		var existing []*TaskComment
-		if err = s.Where("task_id = ?", tc.TaskID).Find(&existing); err != nil {
+		if err = lockingSession(s).Where("task_id = ?", tc.TaskID).Desc("id").Find(&existing); err != nil {
 			return err
+		}
+		if tc.recordOutstandingActivity && outstanding {
+			// A second editor may have observed an empty list before the first
+			// save committed. Never create a newer list hiding the first one, or
+			// acknowledge a match with a stale historical copy.
+			list, readErr := taskTraceParseOutstanding(existing)
+			if readErr != nil {
+				return readErr
+			}
+			if list.comment != nil {
+				switch {
+				case list.original == tc.Comment:
+					existing = []*TaskComment{list.comment}
+				case len(list.items) > 0:
+					return errTaskTraceCommentConflict{outstanding: true}
+				default:
+					// Older versions left empty, hidden lists. A first actual
+					// addition may replace them, never replay a historical row.
+					existing = nil
+				}
+			}
+			outstandingBefore = list.items
 		}
 		for _, candidate := range existing {
 			candidateMarker, candidateMarked := taskTraceTeamReadMarker(candidate.Comment)
@@ -110,20 +259,21 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 			if !sameMarkedWrite && !sameOutstandingWrite {
 				continue
 			}
+			if tc.recordOutstandingActivity && sameMarkedWrite && candidate.Comment != tc.Comment &&
+				(!taskTraceTeamMembersEqual(marker.Author, candidateMarker.Author) ||
+					taskTraceProgressReplayContent(candidate.Comment) != taskTraceProgressReplayContent(tc.Comment)) {
+				return errTaskTraceCommentConflict{}
+			}
 			candidate.Author = tc.Author
 			*tc = *candidate
 			tc.creationReplayed = true
 			return nil
 		}
-	}
-
-	var outstandingBefore []taskTraceOutstandingItem
-	if tc.recordOutstandingActivity && outstanding {
-		list, readErr := taskTraceReadOutstanding(s, tc.TaskID)
-		if readErr != nil {
-			return readErr
+		if tc.recordOutstandingActivity && tc.ExpectedCommentSHA256 != "" && marked && !outstanding {
+			if err := tc.checkDailyProgressBase(s, marker.Author, existing); err != nil {
+				return err
+			}
 		}
-		outstandingBefore = list.items
 	}
 
 	if !tc.Created.IsZero() && !tc.Updated.IsZero() {
@@ -166,8 +316,11 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 // @Failure 500 {object} models.Message "Internal error"
 // @Router /tasks/{taskID}/comments/{commentID} [delete]
 func (tc *TaskComment) Delete(s *xorm.Session, a web.Auth) error {
-	err := tc.ReadOne(s, a)
+	err := tc.ReadOne(lockingSession(s), a)
 	if err != nil {
+		return err
+	}
+	if err := tc.checkCommentVersion(s, tc.Comment, false); err != nil {
 		return err
 	}
 
@@ -221,7 +374,13 @@ func (tc *TaskComment) Delete(s *xorm.Session, a web.Auth) error {
 // @Router /tasks/{taskID}/comments/{commentID} [post]
 func (tc *TaskComment) Update(s *xorm.Session, a web.Auth) error {
 	saved := &TaskComment{ID: tc.ID, TaskID: tc.TaskID}
-	if err := getTaskCommentSimple(s, saved); err != nil {
+	if err := getTaskCommentSimple(lockingSession(s), saved); err != nil {
+		return err
+	}
+	if tc.recordOutstandingActivity {
+		tc.Comment = normalizeDailyProgressMarker(tc.Comment)
+	}
+	if err := tc.checkCommentVersion(s, saved.Comment, saved.Comment == tc.Comment); err != nil {
 		return err
 	}
 	if saved.Comment == tc.Comment {

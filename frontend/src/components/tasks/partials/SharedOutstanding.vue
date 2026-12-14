@@ -384,7 +384,7 @@ import {computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch} fr
 import {useTasktraceTaskChanges} from '@/composables/useTasktraceTaskChanges'
 import {useTasktraceUndoGuard, undoInProgress, undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {taskAttachmentsUpload, tasksRead, patchTasksRead, tasksPersonalPriorityUpdate} from '@/client/generated'
-import {sharedOutstanding, readTaskHistory, changeOutstanding, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
+import {sharedOutstanding, readTaskHistory, changeOutstanding, sameOutstandingItem, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
 import {dataUrlAsFile, deleteTaskTraceDraft, fileAsDataUrl, readTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
@@ -900,7 +900,10 @@ async function save() {
 			const html = `${textHtml(text)}${mergedImages.map(imageHtml).join('')}`
 			if (current) return existing.map(item => item.id === targetId ? {...item, html, note, priority} : item)
 			const added = {id: savedDraft.itemId, html, note, done: false, priority: savedDraft.priority}
-			return existing.some(item => item.id === added.id) ? existing.map(item => item.id === added.id ? added : item) : [...existing, added]
+			const previous = existing.find(item => item.id === added.id)
+			if (!previous) return [...existing, added]
+			if (!sameOutstandingItem(previous, added)) throw new Error('Outstanding edit conflict')
+			return existing
 		})
 		// The content write already includes the local priority. A second
 		// preference request could race team sync and report a saved item as failed.
@@ -937,7 +940,13 @@ async function remove(id: string) {
 	busy.value = true
 	error.value = ''
 	try {
-		const result = await changeOutstanding(taskId, existing => existing.filter(item => item.id !== id))
+		const selected = items.value.find(item => item.id === id)
+		if (!selected) return
+		const result = await changeOutstanding(taskId, existing => {
+			const latest = existing.find(item => item.id === id)
+			if (latest && !sameOutstandingItem(selected, latest)) throw new Error('这条遗留事项已被修改，请重新读取后确认是否移除。')
+			return existing.filter(item => item.id !== id)
+		})
 		clearCompletionTimer(id)
 		clearDraft(`${taskId}:${id}`)
 		void deleteTaskTraceDraft('outstanding', taskId, cacheKey(id)).catch(() => {})

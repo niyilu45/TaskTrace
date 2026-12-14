@@ -66,12 +66,7 @@ internal sealed partial class FloatingWindow {
 
     async void AutoRefreshTimerTick(object sender,EventArgs e) {
         if(selfTest)return;
-        try {
-            if(DateTime.UtcNow>=completedHideRefreshAfterUtc && Visible && !collapsed && !busy && !rendering && !dragging && !AutoRefreshInteractionActive())
-                await LoadTasks(true);
-
-            await ProcessAutoRefresh();
-        }
+        try {await ProcessAutoRefresh();}
         catch {DeferAutoRefreshFailure();}
     }
 
@@ -280,7 +275,10 @@ internal sealed partial class FloatingWindow {
     }
 
     bool AutoRefreshInteractionActive() {
-        if(Control.MouseButtons!=MouseButtons.None)return true;
+        // MouseButtons is desktop-wide. A drag in another application must not
+        // keep cancelling an in-flight refresh of the floating list.
+        if(!selfTest && Control.MouseButtons!=MouseButtons.None &&
+            (Capture || taskSurface.Capture || Bounds.Contains(Control.MousePosition)))return true;
         if(priorityFilterMenus.Any(menu=>!menu.IsDisposed && menu.Visible))return true;
         if(tasks.ContextMenuStrip!=null && tasks.ContextMenuStrip.Visible)return true;
         if(ContextMenuStrip!=null && ContextMenuStrip.Visible)return true;
@@ -292,15 +290,20 @@ internal sealed partial class FloatingWindow {
         if(closing || IsDisposed)return;
         EnsureAutoRefreshWatcher();PollAutoRefreshFiles();
         if(busy || rendering || dragging || !Visible || collapsed || AutoRefreshInteractionActive())return;
-        long revision;
+        long revision;bool refreshData;
         lock(autoRefreshGate) {
             var now=DateTime.UtcNow;
-            if(autoRefreshDisposed || autoRefreshDatabaseFailed || autoRefreshRunning || !autoRefreshDirty || now<autoRefreshRetryAfterUtc || (now-autoRefreshLastSignalUtc).TotalMilliseconds<600)return;
+            if(autoRefreshDisposed || autoRefreshRunning || now<autoRefreshRetryAfterUtc)return;
+            // Use one queue for data changes and completion deadlines. An expired
+            // deadline must not launch a second load that cancels a slow first one.
+            refreshData=autoRefreshDirty && !autoRefreshDatabaseFailed && (now-autoRefreshLastSignalUtc).TotalMilliseconds>=600;
+            if(!refreshData && now<completedHideRefreshAfterUtc)return;
             autoRefreshRunning=true;revision=autoRefreshRevision;autoRefreshReadCount++;
         }
         try {
-            bool loaded=await LoadTasks(true);
-            if(!loaded || closing || IsDisposed)return;
+            bool loaded=await LoadTasks(true,filterOnly:!refreshData);
+            // Refiltering a cached snapshot cannot acknowledge a newer database change.
+            if(!loaded || !refreshData || closing || IsDisposed)return;
             await RefreshUndo();
             lock(autoRefreshGate) {
                 if(autoRefreshDisposed)return;

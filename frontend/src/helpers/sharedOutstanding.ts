@@ -6,7 +6,7 @@ import {deduplicateHtmlImages} from './tasktraceImages'
 import {isOutstandingComment, outstandingHeading, outstandingType, outstandingTypeAttribute} from './tasktraceCommentTypes'
 import {TASKTRACE_DEFAULT_PRIORITY} from './tasktracePriority'
 import {getToken} from './auth'
-import {withTaskSaveDeadline, transientTaskSaveFailure, TaskSaveTimeoutError} from './taskSave'
+import {commentWriteHeaders, taskSaveStatus, withTaskSaveDeadline, transientTaskSaveFailure, TaskSaveTimeoutError} from './taskSave'
 
 export const sharedHeading = outstandingHeading
 export type OutstandingItem = {
@@ -137,9 +137,11 @@ export async function readTaskHistory(taskId: number, options: {fresh?: boolean}
 	finally { if (historyRequests.get(key) === request) historyRequests.delete(key) }
 }
 
-// Rebuild a retry from the latest list, never replay a stale whole-list payload.
-// The caller keeps item IDs and the undo group stable across all attempts.
-const transientOutstandingFailure = transientTaskSaveFailure
+function staleOutstandingList(cause: unknown) {
+	const failure = cause as {code?: number, response?: {data?: {code?: number}}, reason?: {response?: {data?: {code?: number}}}} | null
+	const code = failure?.code ?? failure?.response?.data?.code ?? failure?.reason?.response?.data?.code
+	return taskSaveStatus(cause) === 409 && code === 4097
+}
 
 function outstandingComment(items: OutstandingItem[]) {
 	return `<h3 ${outstandingTypeAttribute}="${outstandingType}">${sharedHeading}</h3><ul>${items.map(item => {
@@ -147,6 +149,10 @@ function outstandingComment(items: OutstandingItem[]) {
 		const reminderAt = item.reminderAt ? ` data-reminder="${attribute(item.reminderAt)}"` : ''
 		return `<li data-id="${item.id.replace(/[^a-zA-Z0-9-]/g, '')}" data-done="${item.done ? 'true' : 'false'}" data-priority="${priority(String(item.priority ?? TASKTRACE_DEFAULT_PRIORITY))}" data-progress="${manualCompletion(item.completion)}"${completedAt}${reminderAt}${item.repeatRule ? ` data-reminder-repeat="${attribute(item.repeatRule)}"` : ''}>${item.html}${serializeOutstandingNote(item.note)}</li>`
 	}).join('')}</ul>`
+}
+
+export function sameOutstandingItem(previous: OutstandingItem, current: OutstandingItem) {
+	return outstandingComment([previous]) === outstandingComment([current])
 }
 
 function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>, items: OutstandingItem[]) {
@@ -160,7 +166,7 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 		try {
 			history = await readTaskHistory(taskId, {fresh: true})
 		} catch (cause) {
-			if (attempt >= 2 || !transientOutstandingFailure(cause)) throw cause
+			if (attempt >= 2 || !transientTaskSaveFailure(cause)) throw cause
 			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
 			continue
 		}
@@ -168,18 +174,25 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 		const items = change(current.items)
 		if (outstandingChangeApplied(current, items)) return current.items
 		try {
-			if (!items.length) {
-				if (current.id) await withTaskSaveDeadline(signal => taskCommentsDelete({path: {task: taskId, commentid: current.id!}, headers, signal}))
-			} else {
-				const comment = outstandingComment(items)
-				if (current.id) await withTaskSaveDeadline(signal => taskCommentsUpdate({path: {task: taskId, commentid: current.id!}, body: {comment}, headers, signal}))
-				else await withTaskSaveDeadline(signal => taskCommentsCreate({path: {task: taskId}, body: {comment}, headers, signal}))
+			if (current.id) {
+				const path = {task: taskId, commentid: current.id}
+				const guarded = await commentWriteHeaders(headers, history.find(note => note.id === current.id)?.comment)
+				if (items.length) {
+					const body = {comment: outstandingComment(items)}
+					await withTaskSaveDeadline(signal => taskCommentsUpdate({path, body, headers: guarded, signal}))
+				} else await withTaskSaveDeadline(signal => taskCommentsDelete({path, headers: guarded, signal}))
+			} else if (items.length) {
+				const body = {comment: outstandingComment(items)}
+				await withTaskSaveDeadline(signal => taskCommentsCreate({path: {task: taskId}, body, headers, signal}))
 			}
 			invalidateTaskHistory(taskId)
 			return items
 		} catch (cause) {
-			// A denial or validation failure needs user action, not another write.
-			if (!transientOutstandingFailure(cause)) throw cause
+			// Only a rejected checklist version can be rebased. Repeat the
+			// original item-level change on a fresh list, with the same undo group.
+			if (staleOutstandingList(cause) && attempt < 2) continue
+			if (current.id && attempt === 0 && taskSaveStatus(cause) === 404) continue
+			if (!transientTaskSaveFailure(cause)) throw cause
 			let receipt: ReturnType<typeof sharedOutstanding> | undefined
 			try { receipt = sharedOutstanding(await readTaskHistory(taskId, {fresh: true})) } catch { /* Preserve the original write error. */ }
 			if (receipt && outstandingChangeApplied(receipt, change(receipt.items))) return receipt.items

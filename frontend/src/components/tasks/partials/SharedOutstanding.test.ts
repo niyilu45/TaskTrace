@@ -68,6 +68,9 @@ async function paste(...names: string[]) {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	// The save-helper suite checks actual Web Crypto digests. Make this UI
+	// suite's fake timers independent of the native crypto worker queue.
+	vi.spyOn(crypto.subtle, 'digest').mockResolvedValue(new ArrayBuffer(32))
 	vi.mocked(readTaskTraceDraft).mockResolvedValue(null)
 	history = []
 	attachmentId = 0
@@ -101,6 +104,7 @@ afterEach(() => {
 	root.remove()
 	vi.useRealTimers()
 	vi.unstubAllGlobals()
+	vi.restoreAllMocks()
 })
 
 describe('outstanding item images', () => {
@@ -375,6 +379,31 @@ describe('outstanding item images', () => {
 		await click('查看/编辑遗留事项备注')
 		const note = (wrapper.get('.mock-note-editor').element as HTMLTextAreaElement).value
 		expect(note.match(/<img /g)).toHaveLength(2)
+	})
+
+	it('does not delete a newly edited item when a stale removal has to be rebased', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first">Only item</li>')}]
+		await open()
+		removeComment.mockImplementationOnce(async () => {
+			history[0].comment = shared('<li data-id="first">Edited elsewhere</li>')
+			throw {status: 409, code: 4097}
+		})
+		await click('移除')
+		await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toContain('修改'))
+		expect(removeComment).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('Edited elsewhere')
+	})
+
+	it('does not overwrite a conflicting item with the same id as a restored new draft', async () => {
+		vi.mocked(readTaskTraceDraft).mockResolvedValueOnce({text: 'My version', images: [], itemId: 'same'})
+		history = [{id: 1, comment: shared('<li data-id="same">Other version</li>')}]
+		await open()
+		await startNew()
+		await click('添加遗留事项')
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toContain('Other version')
+		expect(wrapper.get('textarea').element.value).toBe('My version')
+		expect(wrapper.get('[role="alert"]').text()).toContain('同一内容已在其他窗口修改')
 	})
 
 	it('deletes the canonical list comment when its last item is removed', async () => {
