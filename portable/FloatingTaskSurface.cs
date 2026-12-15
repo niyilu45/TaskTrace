@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -8,7 +8,7 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
-internal sealed partial class TaskTreeSurface : Panel {
+internal sealed partial class TaskTreeSurface : Control {
     sealed class Row {
         internal TreeNode Node;
         internal Rectangle Bounds,Expand,Check,Prefix,Image,Reminder,Priority,Title,Ancestors;
@@ -28,8 +28,6 @@ internal sealed partial class TaskTreeSurface : Panel {
     Point pressedAt;
     int dropZone;
     bool dragging;
-    bool correctingScroll;
-    int verticalWheelRemainder,horizontalWheelRemainder;
     Size layoutClientSize;
     int layoutIndent,layoutItemHeight;
     bool layoutFlat,layoutWrap;
@@ -46,7 +44,7 @@ internal sealed partial class TaskTreeSurface : Panel {
     internal Action<Point> BlankDragRequested;
 
     internal TaskTreeSurface() {
-        AutoScroll=true;DoubleBuffered=true;TabStop=true;BackColor=Color.White;BorderStyle=BorderStyle.FixedSingle;AllowDrop=true;
+        DoubleBuffered=true;TabStop=true;BackColor=Color.White;AllowDrop=true;
         SetStyle(ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw|ControlStyles.UserPaint,true);
     }
     internal void Bind(TaskTreeView value) {
@@ -73,48 +71,6 @@ internal sealed partial class TaskTreeSurface : Panel {
     }
     protected override void OnResize(EventArgs e) {base.OnResize(e);QueueRebuild();}
     protected override void OnFontChanged(EventArgs e) {base.OnFontChanged(e);QueueRebuild();}
-    int VisibleHorizontalMaximum(int verticalOffset) {
-        int viewportBottom=verticalOffset+Math.Max(1,ClientSize.Height),right=ClientSize.Width;
-        foreach(var row in rows)if(row.Bounds.Bottom>verticalOffset && row.Bounds.Top<viewportBottom)right=Math.Max(right,row.Bounds.Right);
-        return Math.Max(0,right-ClientSize.Width);
-    }
-    int RowHorizontalOffset(Row row) {
-        int requested=-AutoScrollPosition.X,maximum=Math.Max(0,row.Bounds.Right-ClientSize.Width);
-        return -Math.Min(requested,maximum);
-    }
-    Point RowPaintOffset(Row row) {return new Point(RowHorizontalOffset(row),AutoScrollPosition.Y);}
-    void ClampHorizontalScrollToVisibleRows() {
-        if(correctingScroll || rows.Count==0)return;
-        int x=-AutoScrollPosition.X,y=-AutoScrollPosition.Y,maxX=VisibleHorizontalMaximum(y);
-        if(x<=maxX)return;
-        correctingScroll=true;
-        try {AutoScrollPosition=new Point(maxX,y);} finally {correctingScroll=false;}
-    }
-    void RepaintViewport() {Invalidate(ClientRectangle);Update();}
-    protected override void OnScroll(ScrollEventArgs e) {
-        base.OnScroll(e);ClampHorizontalScrollToVisibleRows();Invalidate(ClientRectangle);
-    }
-    protected override void WndProc(ref Message message) {
-        const int HorizontalScroll=0x114,VerticalScroll=0x115,MouseWheel=0x20A,MouseHorizontalWheel=0x20E;
-        bool scrolled=message.Msg==HorizontalScroll||message.Msg==VerticalScroll||message.Msg==MouseWheel||message.Msg==MouseHorizontalWheel;
-        base.WndProc(ref message);
-        if(scrolled&&!IsDisposed){ClampHorizontalScrollToVisibleRows();RepaintViewport();}
-    }
-    void SetScrollOffset(int x,int y) {
-        int maxX=Math.Max(0,AutoScrollMinSize.Width-ClientSize.Width),maxY=Math.Max(0,AutoScrollMinSize.Height-ClientSize.Height);
-        y=Math.Max(0,Math.Min(maxY,y));maxX=Math.Min(maxX,VisibleHorizontalMaximum(y));
-        x=Math.Max(0,Math.Min(maxX,x));
-        if(x==-AutoScrollPosition.X && y==-AutoScrollPosition.Y)return;
-        AutoScrollPosition=new Point(x,y);RepaintViewport();
-    }
-    void ScrollByWheel(int delta,bool horizontal) {
-        int remainder=(horizontal?horizontalWheelRemainder:verticalWheelRemainder)+delta;
-        int notches=remainder/SystemInformation.MouseWheelScrollDelta;if(notches==0){if(horizontal)horizontalWheelRemainder=remainder;else verticalWheelRemainder=remainder;return;}
-        remainder-=notches*SystemInformation.MouseWheelScrollDelta;if(horizontal)horizontalWheelRemainder=remainder;else verticalWheelRemainder=remainder;
-        int lines=SystemInformation.MouseWheelScrollLines;int units=lines<0?3:Math.Max(1,lines);int step=Math.Max(18,model==null?28:model.ItemHeight)*units;
-        int x=-AutoScrollPosition.X,y=-AutoScrollPosition.Y;if(horizontal)x-=notches*step;else y-=notches*step;SetScrollOffset(x,y);
-    }
-    protected override void OnMouseWheel(MouseEventArgs e) {ScrollByWheel(e.Delta,(ModifierKeys&Keys.Shift)==Keys.Shift||(!VScroll&&HScroll));}
     static bool Real(TreeNode node) {return node!=null && (node.Tag is long || node.Tag is FloatingWindow.OutstandingLeaf);}
     static IEnumerable<TreeNode> VisibleNodes(TreeNodeCollection nodes) {
         foreach(TreeNode node in nodes)if(Real(node)) {
@@ -138,12 +94,12 @@ internal sealed partial class TaskTreeSurface : Panel {
             if(row.SourceColor!=node.ForeColor){row.SourceColor=node.ForeColor;repaint=true;}
             string appearance=NodeAppearance(node);if(row.Appearance!=appearance){row.Appearance=appearance;repaint=true;}
         }
-        if(!preserveScroll && AutoScrollPosition!=Point.Empty){AutoScrollPosition=Point.Empty;repaint=true;}
+        if(!preserveScroll && ScrollOffset!=Point.Empty)SetViewport(Point.Empty,true);
         layoutSelection=model.SelectedNode;LayoutReuseCount++;
         if(repaint)Invalidate();
         return true;
     }
-    internal void Rebuild(bool preserveScroll) {
+    internal void Rebuild(bool preserveScroll,bool keepTopRow=false) {
         if(model==null || IsDisposed)return;
         var visible=VisibleNodes(model.Nodes).ToList();
         ReconcileSelection(visible);
@@ -151,9 +107,20 @@ internal sealed partial class TaskTreeSurface : Panel {
         // Reuse the measured rows unless content, geometry or display options actually changed.
         if(ReuseLayout(visible,preserveScroll))return;
         LayoutBuildCount++;
-        Point scroll=preserveScroll?new Point(-AutoScrollPosition.X,-AutoScrollPosition.Y):Point.Empty;
+        Point scroll=preserveScroll?ScrollOffset:Point.Empty;
+        // Preserve the first row and the clipped part of it when a remote edit
+        // changes row heights above us. A deliberate user sort keeps its pixel offset.
+        string anchorKey=null;
+        int clipped=0;
+        if(keepTopRow && scroll.Y>2 && layoutFlat==model.SingleLinePaths) {
+            int first=FirstRowAt(scroll.Y);
+            if(first<rows.Count) {
+                anchorKey=SelectionKey(rows[first].Node);
+                clipped=scroll.Y-rows[first].Bounds.Top;
+            }
+        }
         Size measuredClientSize=ClientSize;
-        rows.Clear();int y=2,maxRight=Math.Max(0,measuredClientSize.Width-2);bool flat=model.SingleLinePaths;
+        rows.Clear();int y=2,maxRight=0;bool flat=model.SingleLinePaths;
         int viewport=Math.Max(80,measuredClientSize.Width-(flat?4:SystemInformation.VerticalScrollBarWidth+6));
         foreach(var node in visible) {
             Font font=model.DisplayFont(node);string current=model.CurrentTaskText(node),ancestors=model.AncestorTaskText(node);var match=Parts.Match(current);
@@ -168,6 +135,10 @@ internal sealed partial class TaskTreeSurface : Panel {
             else titleWidth=Math.Max(1,Advance(title,font)+4);
             int textHeight=TextRenderer.MeasureText(title.Length==0?" ":title,font,new Size(titleWidth,Int32.MaxValue),TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix|(wrap?TextFormatFlags.WordBreak|TextFormatFlags.TextBoxControl:TextFormatFlags.SingleLine)).Height;
             int height=wrap?Math.Max(baseHeight,(stacked?baseHeight:0)+textHeight+(stacked?2:8)):baseHeight;
+            if(anchorKey!=null && SelectionKey(node)==anchorKey) {
+                scroll.Y=y+Math.Min(clipped,height-1);
+                anchorKey=null;
+            }
             var row=new Row{Node=node,SourceText=node.Text,CurrentText=current,Level=node.Level,SourceColor=node.ForeColor,Appearance=NodeAppearance(node),ImageAvailable=image,ReminderAvailable=reminder,Font=font,PrefixText=prefix,PriorityText=priority,TitleText=title,AncestorText=ancestors,HasChildren=node.Nodes.Cast<TreeNode>().Any(Real),Done=node.Tag is FloatingWindow.OutstandingLeaf?((FloatingWindow.OutstandingLeaf)node.Tag).Done:node.Checked,Wrap=wrap};
             row.Bounds=new Rectangle(0,y,Math.Max(viewport,titleLeft+titleWidth+6),height);row.AnchorY=y+baseHeight/2;
             row.Expand=new Rectangle(expandLeft,y+(baseHeight-12)/2,12,12);row.Check=new Rectangle(checkLeft,y+(baseHeight-16)/2,16,16);
@@ -184,8 +155,8 @@ internal sealed partial class TaskTreeSurface : Panel {
             int right=flat?(row.Ancestors.IsEmpty?row.Title.Left+titlePixels:row.Ancestors.Right)+8:viewport;
             row.Bounds.Width=Math.Max(viewport,right);maxRight=Math.Max(maxRight,right);rows.Add(row);y+=height;
         }
-        AutoScrollMinSize=new Size(flat?maxRight:0,y+2);
-        AutoScrollPosition=scroll;
+        ContentExtent=new Size(flat?maxRight:0,y+2);
+        SetViewport(scroll,true);
         layoutClientSize=measuredClientSize;layoutIndent=model.Indent;layoutItemHeight=model.ItemHeight;layoutFlat=model.SingleLinePaths;layoutWrap=model.WrapNodeText;layoutSelection=model.SelectedNode;
         Invalidate();
     }
@@ -199,10 +170,12 @@ internal sealed partial class TaskTreeSurface : Panel {
     static Rectangle OffsetRectangle(Rectangle value,Point offset) {value.Offset(offset);return value;}
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);if(model==null)return;
-        using(var linePen=new Pen(Color.FromArgb(185,192,201)))foreach(var row in rows) {
+        int bottom=ScrollOffset.Y+ClientSize.Height;
+        using(var linePen=new Pen(Color.FromArgb(185,192,201)))
+        for(int i=FirstRowAt(ScrollOffset.Y);i<rows.Count && rows[i].Bounds.Top<bottom;i++) {
+            var row=rows[i];
             var offset=RowPaintOffset(row);
             var bounds=OffsetRectangle(row.Bounds,offset);
-            if(bounds.Bottom<0 || bounds.Top>ClientSize.Height)continue;
             var expand=OffsetRectangle(row.Expand,offset);var check=OffsetRectangle(row.Check,offset);var prefix=OffsetRectangle(row.Prefix,offset);
             var image=OffsetRectangle(row.Image,offset);var reminder=OffsetRectangle(row.Reminder,offset);var priority=OffsetRectangle(row.Priority,offset);var title=OffsetRectangle(row.Title,offset);var ancestors=OffsetRectangle(row.Ancestors,offset);
             bool selected=IsSelected(row.Node);Color tint=FloatingWindow.AppearanceColor(row.Appearance);Color background=tint.IsEmpty?BackColor:tint;Color foreground=NodeColor(row.Node,ForeColor);
@@ -228,8 +201,8 @@ internal sealed partial class TaskTreeSurface : Panel {
             if(row.Node==dropNode){int y=dropZone<0?bounds.Top:dropZone>0?bounds.Bottom-2:bounds.Top+bounds.Height/2;using(var pen=new Pen(Color.FromArgb(36,94,210),2))e.Graphics.DrawLine(pen,Math.Max(2,bounds.Left+2),y,Math.Max(2,bounds.Right-4),y);}
         }
     }
-    Point ContentPoint(Row row,Point client) {return new Point(client.X-RowHorizontalOffset(row),client.Y-AutoScrollPosition.Y);}
-    Row RowAt(Point client) {int y=client.Y-AutoScrollPosition.Y;return rows.FirstOrDefault(row=>y>=row.Bounds.Top&&y<row.Bounds.Bottom);}
+    Point ContentPoint(Row row,Point client) {return new Point(client.X-RowHorizontalOffset(row),client.Y+ScrollOffset.Y);}
+    Row RowAt(Point client) {int y=client.Y+ScrollOffset.Y;int index=FirstRowAt(y);return index<rows.Count && y>=rows[index].Bounds.Top?rows[index]:null;}
     enum Part {None,Expand,Check,Priority,Image,Reminder,Title}
     static Part HitPart(Row row,Point point) {if(row==null)return Part.None;if(row.Expand.Contains(point)&&row.HasChildren)return Part.Expand;if(row.Check.Contains(point))return Part.Check;if(row.Priority.Contains(point))return Part.Priority;if(row.Image.Contains(point))return Part.Image;if(row.Reminder.Contains(point))return Part.Reminder;return row.Bounds.Contains(point)?Part.Title:Part.None;}
     protected override void OnMouseDown(MouseEventArgs e) {
@@ -259,7 +232,7 @@ internal sealed partial class TaskTreeSurface : Panel {
             if(BeginItemDrag==null||BeginItemDrag(candidate)){dragging=true;try{DoDragDrop(candidate,DragDropEffects.Move);}finally{dragging=false;dragNode=null;if(EndItemDrag!=null)EndItemDrag();}}
         }
     }
-    protected override void OnMouseLeave(EventArgs e) {base.OnMouseLeave(e);hoverNode=null;if(HoverChanged!=null)HoverChanged(null,Point.Empty);}
+    protected override void OnMouseLeave(EventArgs e) {base.OnMouseLeave(e);CancelHover();}
     protected override bool IsInputKey(Keys keyData) {if((keyData&Keys.KeyCode)==Keys.Up||(keyData&Keys.KeyCode)==Keys.Down||(keyData&Keys.KeyCode)==Keys.Left||(keyData&Keys.KeyCode)==Keys.Right)return true;return base.IsInputKey(keyData);}
     protected override void OnKeyDown(KeyEventArgs e) {
         if(model==null)return;
@@ -281,9 +254,9 @@ internal sealed partial class TaskTreeSurface : Panel {
         EnsureVisible(row);
     }
     void EnsureVisible(Row row) {
-        int top=-AutoScrollPosition.Y;
-        if(row.Bounds.Top<top || row.Bounds.Height>ClientSize.Height)SetScrollOffset(-AutoScrollPosition.X,row.Bounds.Top);
-        else if(row.Bounds.Bottom>top+ClientSize.Height)SetScrollOffset(-AutoScrollPosition.X,row.Bounds.Bottom-ClientSize.Height);
+        int top=ScrollOffset.Y;
+        if(row.Bounds.Top<top || row.Bounds.Height>ClientSize.Height)SetScrollOffset(ScrollOffset.X,row.Bounds.Top);
+        else if(row.Bounds.Bottom>top+ClientSize.Height)SetScrollOffset(ScrollOffset.X,row.Bounds.Bottom-ClientSize.Height);
         Invalidate();
     }
     protected override void OnDragEnter(DragEventArgs e) {base.OnDragEnter(e);e.Effect=e.Data.GetDataPresent(typeof(TreeNode))?DragDropEffects.Move:DragDropEffects.None;}
@@ -303,8 +276,6 @@ internal sealed partial class TaskTreeSurface : Panel {
     internal Rectangle ReminderBounds(TreeNode node){var row=rows.FirstOrDefault(item=>item.Node==node);return row==null?Rectangle.Empty:ClientBounds(row,row.Reminder);}
     internal Rectangle PriorityBounds(TreeNode node){var row=rows.FirstOrDefault(item=>item.Node==node);return row==null?Rectangle.Empty:ClientBounds(row,row.Priority);}
     internal Rectangle TitleBounds(TreeNode node){var row=rows.FirstOrDefault(item=>item.Node==node);return row==null?Rectangle.Empty:ClientBounds(row,row.Title);}
-    internal Size ContentExtent {get{return AutoScrollMinSize;}}
-    internal Point ScrollOffset {get{return new Point(-AutoScrollPosition.X,-AutoScrollPosition.Y);}}
     internal void TestWheel(int delta,bool horizontal){ScrollByWheel(delta,horizontal);}
     internal void TestScrollTo(int x,int y){SetScrollOffset(x,y);}
     internal TreeNode NodeAt(Point point){var row=RowAt(point);return row==null?null:row.Node;}
@@ -384,7 +355,7 @@ internal sealed partial class FloatingWindow {
             if(taskSurface.ContentExtent.Height<=taskSurface.ClientSize.Height)throw new Exception("Single-line mode did not calculate a vertical range from all visible items");
             var imageRow=taskSurface.NodeBounds(imageLeaf);var plainRow=taskSurface.NodeBounds(plainLeaf);
             if(imageRow.Width<=plainRow.Width || taskSurface.ContentExtent.Width<imageRow.Right)throw new Exception("The image button was omitted from longest-item width calculation");
-            taskSurface.AutoScrollPosition=Point.Empty;taskSurface.Update();
+            taskSurface.TestScrollTo(0,0);taskSurface.Update();
             var shortBefore=taskSurface.PriorityBounds(shortNode);var longBefore=taskSurface.PriorityBounds(longNode);
             int invalidations=0;InvalidateEventHandler invalidated=delegate{invalidations++;};taskSurface.Invalidated+=invalidated;
             taskSurface.TestWheel(-SystemInformation.MouseWheelScrollDelta,false);taskSurface.Update();var verticalOffset=taskSurface.ScrollOffset;

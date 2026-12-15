@@ -252,21 +252,21 @@ internal sealed partial class FloatingWindow {
         } finally {tasks.EndUpdate();rendering=wasRendering;}
         return true;
     }
-    void ApplyBackgroundOutstanding(Dictionary<long,SharedList> lists) {
-        if(closing || IsDisposed || lists==null)return;
+    bool ApplyBackgroundOutstanding(Dictionary<long,SharedList> lists) {
+        if(closing || IsDisposed || lists==null)return false;
         var updates=new List<KeyValuePair<TreeNode,SharedList>>();
         foreach(var node in SimpleTaskNodes(tasks.Nodes)) {
             SharedList shared;if(!lists.TryGetValue((long)node.Tag,out shared) || shared==null)continue;
             if(!SimpleOutstandingMatches(node,shared))updates.Add(new KeyValuePair<TreeNode,SharedList>(node,shared));
         }
-        if(updates.Count==0)return;
+        if(updates.Count==0)return false;
         var selection=CaptureOutstandingPosition(tasks.SelectedNode);var top=CaptureOutstandingPosition(tasks.TopNode);
         bool wasRendering=rendering;rendering=true;tasks.BeginUpdate();
         try {
             foreach(var update in updates)ApplySimpleOutstanding(update.Key,update.Value);
             RestoreOutstandingPositions(selection,top);
         } finally {tasks.EndUpdate();rendering=wasRendering;}
-        tasks.Invalidate();UpdateSimpleModeState();
+        tasks.Invalidate();UpdateSimpleModeState();return true;
     }
 
     async Task TestSimpleOutstandingDetails() {
@@ -287,8 +287,11 @@ internal sealed partial class FloatingWindow {
             var changedShared=new SharedList();changedShared.Items.Add(new PendingItem{Id="plain",Html="联系负责人：已更新"});changedShared.Items.Add(shared.Items[0]);changedShared.Items.Add(new PendingItem{Id="new",Html="新增事项"});
             Func<long,Task<SharedList>> read=delegate(long id){return Task.FromResult(id==900001L?shared:new SharedList());};
             await RefreshSimpleOutstandingWithReader(read);
-            if(parent.Nodes.Count!=3 || parent.Nodes[0]!=child || empty.Nodes.Count!=0 || child.Nodes.Count!=0)throw new Exception("Shared tree must use direct leaves and real child tasks without placeholders in full mode");
-            var image=parent.Nodes[1];var plain=parent.Nodes[2];
+            if(parent.Nodes.Count!=3 || child.Parent!=parent || empty.Nodes.Count!=0 || child.Nodes.Count!=0)throw new Exception("Shared tree must use direct leaves and real child tasks without placeholders in full mode");
+            // Priority sorting can interleave child tasks with outstanding rows.
+            var originalChildren=parent.Nodes.Cast<TreeNode>().ToArray();
+            var leaves=originalChildren.Where(n=>n.Tag is OutstandingLeaf).ToArray();
+            var image=leaves[0];var plain=leaves[1];
             if(!image.Text.StartsWith("1. ") || !plain.Text.StartsWith("2. "))throw new Exception("Direct outstanding numbering failed");
             tasks.SyncCompletionStates();
             if(parent.StateImageIndex!=1 || child.StateImageIndex!=1 || image.StateImageIndex!=1 || plain.StateImageIndex!=1)throw new Exception("Task and outstanding completion boxes are not visible");
@@ -304,7 +307,7 @@ internal sealed partial class FloatingWindow {
                     if(ApplySimpleOutstanding(parent,shared))throw new Exception("Identical shared items reported a mutation");
                     await RefreshSimpleOutstandingWithReader(read);
                     ApplyBackgroundOutstanding(new Dictionary<long,SharedList>{{900001L,shared},{900002L,new SharedList()},{900003L,new SharedList()}});
-                    if(invalidations!=0 || parent.Nodes[1]!=image || parent.Nodes[2]!=plain || tasks.SelectedNode!=image || tasks.TopNode!=stableTop)throw new Exception("Unchanged full/simple refresh invalidated or recreated the shared tree");
+                    if(invalidations!=0 || !originalChildren.SequenceEqual(parent.Nodes.Cast<TreeNode>()) || tasks.SelectedNode!=image || tasks.TopNode!=stableTop)throw new Exception("Unchanged full/simple refresh invalidated or recreated the shared tree");
                 } finally {tasks.Invalidated-=invalidated;}
                 taskSurface.Rebuild(true);Rectangle imageLink=taskSurface.ImageBounds(image);
                 if(imageLink.IsEmpty || !taskSurface.ImageBounds(plain).IsEmpty || !taskSurface.ImageBounds(child).IsEmpty)throw new Exception("Both layouts must expose image links only on image leaves");

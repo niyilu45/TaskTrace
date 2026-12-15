@@ -364,7 +364,7 @@ internal sealed partial class FloatingWindow {
             if(!background || treeChanged || projectChanged)UpdateSimpleModeState();
         }
         InvalidateSimpleOutstanding();
-        if(!singleLine.Checked)ApplyBackgroundOutstanding(sharedLists);
+        bool outstandingChanged=!singleLine.Checked && ApplyBackgroundOutstanding(sharedLists);
         tasks.RefreshWrappedLayout();
         if(background) {
             rendering=true;
@@ -391,6 +391,8 @@ internal sealed partial class FloatingWindow {
             if(selectedKey!="" && tasks.SelectedNode!=restoredSelection)tasks.SelectedNode=restoredSelection;
             var restoredTop=FindRefreshNode(topKey);if(restoredTop!=null && tasks.TopNode!=restoredTop)tasks.TopNode=restoredTop;
         }
+        if(background && !projectChanged && (treeChanged || outstandingChanged) && taskSurface.ScrollOffset.Y>2)
+            taskSurface.Rebuild(true,keepTopRow:true);
         completedHideRefreshAfterUtc=nextCompletionRefreshUtc;
         return version==taskLoadVersion;
     }

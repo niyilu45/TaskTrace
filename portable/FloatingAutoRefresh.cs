@@ -275,6 +275,7 @@ internal sealed partial class FloatingWindow {
     }
 
     bool AutoRefreshInteractionActive() {
+        if(!selfTest && taskSurface.Scrolling)return true;
         // MouseButtons is desktop-wide. A drag in another application must not
         // keep cancelling an in-flight refresh of the floating list.
         if(!selfTest && Control.MouseButtons!=MouseButtons.None &&
