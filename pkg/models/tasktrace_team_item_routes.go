@@ -25,9 +25,10 @@ import (
 // Forward only edits whose baseline contains the original ID: old lists may
 // reuse a short ID on unrelated tasks. Routes contain no text or file data.
 type taskTraceItemRoute struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-	Item string `json:"item"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Item     string `json:"item"`
+	Original string `json:"original,omitempty"`
 }
 
 func (r taskTraceItemRoute) field() string { return "outstanding:" + r.Item }
@@ -49,10 +50,10 @@ func (r taskTraceItemRoute) shiftBase(bases map[string]TaskTraceTeamBase) {
 // Serialize location changes under the share lock. Moving from a stale
 // source redirects earlier writers too, without forking their content.
 // Flatten chains so moving back never builds a cycle.
-func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, moves []taskTraceItemTransfer, pending map[string]bool) bool {
+func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, local *TaskTraceTeamSnapshot, moves []taskTraceItemTransfer, pending map[string]bool) bool {
 	changed := false
 	for _, m := range moves {
-		if pending[m.from] || pending[m.to] {
+		if pending[m.from] || pending[m.to] || m.from == m.to || m.deleted {
 			continue
 		}
 		key := taskTraceTeamPermissionKey(m.from, m.id)
@@ -66,9 +67,25 @@ func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, moves []taskTrace
 			key = taskTraceTeamPermissionKey(m.from, m.id)
 		}
 		r := taskTraceItemRoute{From: m.from, To: m.to, Item: m.id}
-		if taskTraceTeamBaseValue(manifest.Base[m.from], r.field()) == "" {
-			continue
+		source := manifest.Base[r.From]
+		original := taskTraceTeamBaseValue(source, r.field())
+		if original == "" {
+			// A concurrent delete may arrive before this device publishes its
+			// move. The source is then absent, but offline editors still have
+			// that exact baseline. Redirect their edits to the one surviving row.
+			if manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, r.From, r.Item)] != "removed" {
+				continue
+			}
+			original = taskTraceTeamBaseValue(local.Base[r.From], r.field())
+			if original == "" {
+				continue
+			}
+			old := taskTraceTeamTaskMap(*local)[r.From]
+			original = taskTraceTeamCanonicalAttachmentPaths(original, old.Attachments)
+			taskTraceTeamSetBaseValue(&source, r.field(), original)
+			manifest.Base[r.From] = source
 		}
+		r.Original = taskTraceTeamVersion(taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, r.field(), original))
 		if manifest.ItemRoutes == nil {
 			manifest.ItemRoutes = map[string]taskTraceItemRoute{}
 		}
@@ -89,6 +106,28 @@ func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, moves []taskTrace
 	return changed
 }
 
+// Some legacy clients keep an edited source and import an unchanged copy at
+// the destination. Compare both against that device's baselines. Never replace
+// a second independent edit or treat the imported copy as an edit by its user.
+func (r taskTraceItemRoute) reconcileCopies(snapshot *TaskTraceTeamSnapshot, source, target *TaskTraceTeamTask, value, copyValue string) (useSource, removeSource bool) {
+	field := r.field()
+	current := taskTraceTeamCanonicalFieldValue(*source, field, value)
+	old := taskTraceTeamCanonicalFieldValue(*source, field, taskTraceTeamBaseValue(snapshot.Base[r.From], field))
+	other := taskTraceTeamCanonicalFieldValue(*target, field, copyValue)
+	if current == old || current == other {
+		return false, true
+	}
+	base := snapshot.Base[r.To]
+	if other != taskTraceTeamCanonicalFieldValue(*target, field, taskTraceTeamBaseValue(base, field)) {
+		return false, false
+	}
+	// The source edit was made against its original baseline. Keep it for
+	// three-way merge even when a newer destination was already downloaded.
+	taskTraceTeamSetBaseValue(&base, field, "")
+	snapshot.Base[r.To] = base
+	return true, true
+}
+
 // Only the destination receives attachments referenced by the moved item.
 // Canonicalize each local URL against its original task before combining
 // metadata. Numeric attachment IDs are not portable between replicas.
@@ -97,11 +136,21 @@ func (r taskTraceItemRoute) project(snapshot *TaskTraceTeamSnapshot, manifest *T
 	if source == nil || r.From == r.To || r.Item == "" {
 		return
 	}
-	if taskTraceTeamBaseValue(snapshot.Base[r.From], r.field()) == "" {
-		return
-	}
 	items, order := taskTraceTeamOutstandingItems(source.Outstanding)
 	value, exists := items[r.Item]
+	if taskTraceTeamBaseValue(snapshot.Base[r.From], r.field()) == "" {
+		// A delete was undone offline after it had been acknowledged. Only
+		// discard an exact replay at the retired source while the item still
+		// exists at the destination. A reused ID alone is not evidence.
+		if exists && r.Original != "" &&
+			manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, r.From, r.Item)] == "removed" &&
+			taskTraceTeamBaseValue(manifest.Base[r.To], r.field()) != "" &&
+			r.Original == taskTraceTeamVersion(taskTraceTeamCanonicalFieldValue(*source, r.field(), value)) {
+			delete(items, r.Item)
+			source.Outstanding = taskTraceTeamOutstandingHTML(items, order)
+		}
+		return
+	}
 	if exists {
 		if !taskTraceTeamCan(manifest, r.To, "", snapshot.Actor, false) || !taskTraceTeamCan(manifest, r.To, r.Item, snapshot.Actor, true) {
 			// This stale snapshot cannot contribute to the new location.
@@ -124,8 +173,16 @@ func (r taskTraceItemRoute) project(snapshot *TaskTraceTeamSnapshot, manifest *T
 			tasks[r.To] = target
 		}
 		other, nextOrder := taskTraceTeamOutstandingItems(target.Outstanding)
-		if _, duplicate := other[r.Item]; duplicate {
-			return
+		if duplicate, found := other[r.Item]; found {
+			useSource, remove := r.reconcileCopies(snapshot, source, target, value, duplicate)
+			if !useSource {
+				if remove {
+					delete(items, r.Item)
+					source.Outstanding = taskTraceTeamOutstandingHTML(items, order)
+					r.shiftBase(snapshot.Base)
+				}
+				return
+			}
 		}
 		delete(items, r.Item)
 		source.Outstanding = taskTraceTeamOutstandingHTML(items, order)
@@ -193,6 +250,38 @@ func taskTraceHoldMovedEdits(local TaskTraceTeamSnapshot, manifest *TaskTraceTea
 		}
 	}
 	return held
+}
+
+// Older senders cannot follow a route. Once a source edit is present at its
+// destination, acknowledge that exact original transition too. On the next
+// pull the sender can retire its stale row without an edit-vs-empty prompt.
+// Never acknowledge an unresolved option or an edit that was only observed.
+func taskTraceAcknowledgeRoutedEdits(manifest *TaskTraceTeamManifest, observed []TaskTraceTeamSnapshot, merged map[string]TaskTraceTeamBase, unresolved map[string]map[string]string, excluded map[string]bool) bool {
+	changed := false
+	for _, r := range manifest.ItemRoutes {
+		field := r.field()
+		_, conflict := unresolved[r.To][field]
+		if conflict || excluded[r.From] || excluded[r.To] || taskTraceTeamBaseValue(merged[r.From], field) != "" {
+			continue
+		}
+		final := taskTraceTeamBaseValue(merged[r.To], field)
+		if final == "" {
+			continue
+		}
+		var edits []TaskTraceTeamSnapshot
+		for _, snapshot := range observed {
+			if taskTraceTeamBaseValue(snapshot.Base[r.From], field) == "" ||
+				!taskTraceTeamCan(manifest, r.From, r.Item, snapshot.Actor, true) ||
+				!taskTraceTeamCan(manifest, r.To, r.Item, snapshot.Actor, true) {
+				continue
+			}
+			edits = append(edits, snapshot)
+		}
+		if len(edits) > 0 && taskTraceTeamRememberAcceptedField(manifest, edits, r.From, field, taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, final)) {
+			changed = true
+		}
+	}
+	return changed
 }
 
 // Personal priority travels only inside this device's binding. The remote

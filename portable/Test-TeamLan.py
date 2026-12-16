@@ -5,6 +5,9 @@ From the source root, pass the local server executable from a trusted build:
 
     python portable/Test-TeamLan.py .local-build/my-build/TaskTrace-server.exe
 
+Append --legacy-server PATH to exercise both choices of a moved-item
+conflict with a second trusted build from before item routing was added.
+
 No installation, desktop app, real accounts or Windows shares are needed. The
 tests launch two or three instances of that executable on ephemeral loopback
 ports. Each gets its own temporary profile, configuration, SQLite database,
@@ -1686,6 +1689,402 @@ def task_entries(peer, task):
             for entry in re.findall(r'<li [^>]*data-id="entry"[^>]*>.*?</li>', row["comment"], re.S)]
 
 
+def test_legacy_uncommitted_upload(server):
+    """An old read-only peer may publish its draft even with no write grant."""
+    with clients(server, "readonly", "carol") as (owner, old, writer):
+        image, regular = pixel((3, 8, 51)), pixel((70, 60, 81))
+        writer.upload(regular)
+        writer.sync()
+        digest = hashlib.sha256(image).hexdigest()
+        legacy = owner.folder / "actors" / old.name / (old.state["device_id"] + ".json")
+        snapshot = read_json(legacy)
+        root, = [task for task in snapshot["tasks"] if task["node_id"] == "root"]
+        root["attachments"] = [dict(id=digest, name="draft.png", mime="image/png", size=len(image),
+                                    source_task_id=old.task_id, source_attachment_id=7)]
+        root["description"] = f'<img src="/api/v1/tasks/{old.task_id}/attachments/7">'
+        (owner.folder / "attachments" / digest).write_bytes(image)
+        write_json(legacy, snapshot)
+        owner.sync()
+        writer.sync()
+        owner.stop()
+        owner.start()
+        owner.sync()
+        for peer in (owner, writer):
+            task = peer.request("GET", f"/tasks/{peer.task_id}")
+            file, = task["attachments"]
+            check(peer.request("GET", f'/tasks/{peer.task_id}/attachments/{file["id"]}') == regular,
+                  "a legacy draft displaced an authorized standalone file")
+            check(not task["description"], "read-only description was imported")
+            path = owner.folder / "actors" / peer.name / (peer.state["device_id"] + ".json")
+            check(digest not in path.read_text(encoding="utf-8"), "uncommitted draft was republished")
+        check((owner.folder / "attachments" / digest).read_bytes() == image, "deleted another peer's file")
+
+
+def test_published_standalone_file(server):
+    """A legitimate upload has no HTML reference when the author loses access."""
+    for keep_read in (False, True):
+        with clients(server, "bob", "carol") as (owner, writer, reader):
+            image = pixel((77, 148, 206))
+            writer.upload(image)
+            writer.sync()
+            owner.request("PUT", "/tasktrace/team/permissions", {
+                "task_id": owner.task_id, "share_id": owner.share,
+                "permissions": [{"username": writer.name, "read": False, "write": False}],
+            })
+            if keep_read:
+                change_access(owner, writer, "root", False)
+            reader.sync()
+            owner.sync()
+            for peer in (owner, reader):
+                task = peer.request("GET", f"/tasks/{peer.task_id}")
+                file, = task.get("attachments") or []
+                check(peer.request("GET", f'/tasks/{peer.task_id}/attachments/{file["id"]}') == image,
+                      "authorized attachment missing after permission change")
+
+
+def test_move_while_deleted_and_edited(server):
+    """A concurrent delete of the old location must not strand an offline edit there."""
+    for delete_first in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            mover, remover, editor = peers
+            mover.post(checklist(item("entry", "Review", "Before"), item("keep", "Untouched")))
+            exchange(*peers)
+            transfer(mover, mover.task_id, node_id(mover, "child"))
+            remove_item(remover, "entry")
+            image = pixel((120, 67, 128))
+            editor.replace_list("Before", "After " + editor.upload(image))
+            for peer in ((remover, mover) if delete_first else (mover, remover)):
+                peer.sync()
+            editor.sync()
+            exchange(*peers)
+            for peer in peers:
+                check(not task_entries(peer, peer.task_id), "obsolete source copy came back")
+                check("Untouched" in peer.current_list()["comment"], "neighbor lost")
+                peer.task_id = node_id(peer, "child")
+                entry, = task_entries(peer, peer.task_id)
+                check("After" in entry and "Before" not in entry, "lost concurrent note")
+                peer.check_image(entry, image)
+
+
+def test_move_undo_edited(server):
+    """An unobserved edit follows a published move back, in either sync order."""
+    for edit_first in (True, False):
+        with clients(server, "bob", "carol") as peers:
+            owner, editor, late = peers
+            owner.post(checklist(item("entry", "Move", "Original"), item("keep", "Keep")))
+            exchange(*peers)
+            transfer(owner, owner.task_id, node_id(owner, "child"), undo=True)
+            exchange(*peers)
+            editor.task_id = node_id(editor, "child")
+            editor.replace_list("Original", "Edited by member")
+            if edit_first:
+                editor.sync()
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            owner.sync()
+            exchange(editor, owner, late)
+            for peer in peers:
+                entry, = task_entries(peer, node_id(peer, "root"))
+                check("Edited by member" in entry, "undo overwrote a concurrent edit")
+                check(not task_entries(peer, node_id(peer, "child")), "undo left a duplicate")
+
+
+def test_move_undo_superseded(server):
+    """An old undo cannot overwrite a newer move or restore a deleted copy."""
+    for mode in ("move", "delete", "remove_before_move", "remove_after_move"):
+        with clients(server, "bob") as peers:
+            owner, writer = peers
+            owner.post(checklist(item("entry", "Move", "Original"), item("keep", "Other")))
+            exchange(*peers)
+            transfer(owner, owner.task_id, node_id(owner, "child"), undo=True)
+            if mode.startswith("remove"):
+                remove_item(writer, "entry", undo=True)
+                if mode == "remove_before_move":
+                    writer.sync()
+                owner.sync()
+                writer.sync()
+                undoer, expected = writer, "child"
+            else:
+                owner.sync()
+                writer.sync()
+                writer.task_id = node_id(writer, "child")
+                if mode == "delete":
+                    remove_item(writer, "entry")
+                    expected = None
+                else:
+                    transfer(writer, writer.task_id, node_id(writer, "root"))
+                    expected = "root"
+                writer.sync()
+                undoer = owner
+            step = undoer.request("GET", "/tasktrace/undo")["id"]
+            undoer.request("POST", "/tasktrace/undo", {"id": step}, status=409)
+            exchange(*peers)
+            for peer in peers:
+                for node in ("root", "child"):
+                    entries = task_entries(peer, node_id(peer, node))
+                    check(len(entries) == int(node == expected), f"{mode}: stale undo changed {node}")
+
+
+def test_multi_hop_move_permissions(server):
+    """An unsynced stop still holds the activity snapshot, note and photo."""
+    for back in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, limited = peers
+            image = pixel((32, 77, 23))
+            owner.task("Second child", owner.task_id)
+            owner.post(checklist(item("entry", "Private title", "Private note" + owner.upload(image)),
+                                 item("keep", "Keep this")))
+            owner.sync()
+            change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+            exchange(*peers)
+            other, = set(owner.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+            destination = "root" if back else other
+            nodes = ("root", "child", other)
+
+            def check_hidden():
+                for node in nodes:
+                    task = node_id(limited, node)
+                    check(not task_entries(limited, task), "private item visible")
+                    check(not limited.request("GET", f"/tasks/{task}").get("attachments"),
+                          "photo exposed through a previous task")
+                    rows = limited.request("GET", f"/tasks/{task}/comments?per_page=100")["items"]
+                    check(not any("Private title" in r["comment"] or "Private note" in r["comment"] or
+                                  'data-item-id="entry"' in r["comment"] for r in rows),
+                          "private item activity exposed through an intermediate task")
+
+            check_hidden()
+            transfer(writer, writer.task_id, node_id(writer, "child"))
+            transfer(writer, node_id(writer, "child"), node_id(writer, destination))
+            writer.stop()
+            writer.start()
+            owner.replace_list("Private note", "Concurrent note")
+            if not back:
+                change_access(owner, writer, "child", False)
+                writer.sync(pending=True)
+                limited.sync()
+                owner.sync()
+                check_hidden()
+                check(len(task_entries(owner, owner.task_id)) == 1, "source published without middle grant")
+                check(not task_entries(owner, node_id(owner, other)), "target published without middle grant")
+                change_access(owner, writer, "child", True)
+            writer.sync()
+            limited.sync()
+            check_hidden()
+            exchange(*peers)
+            check_hidden()
+            for peer in (owner, writer):
+                entries = [(node, entry) for node in nodes for entry in task_entries(peer, node_id(peer, node))]
+                check(len(entries) == 1 and entries[0][0] == destination, "lost or duplicated transferred item")
+                check("Concurrent note" in entries[0][1], "concurrent change lost in transit")
+                peer.task_id = node_id(peer, destination)
+                peer.check_image(entries[0][1], image)
+                peer.task_id = node_id(peer, "child")
+                actions = [row for row in peer.history() if 'data-item-id="entry"' in row]
+                check(len(actions) == 2, "intermediate history lost or duplicated for authorized member")
+
+
+def test_move_delete_before_sync(server):
+    """A moved-and-removed item must not publish a readable history on the target."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, limited = peers
+        image = pixel((40, 50, 60))
+        owner.post(checklist(item("entry", "Private title", "Private note" + owner.upload(image))))
+        owner.sync()
+        change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+        exchange(*peers)
+        transfer(writer, writer.task_id, node_id(writer, "child"))
+        writer.task_id = node_id(writer, "child")
+        writer.replace_list(task_entries(writer, writer.task_id)[0], "")
+        writer.sync()
+        exchange(*peers)
+        for peer in peers:
+            for node in ("root", "child"):
+                check(not task_entries(peer, node_id(peer, node)), "removed item restored by move")
+            peer.task_id = node_id(peer, "child")
+            actions = [row for row in peer.history() if 'data-item-id="entry"' in row]
+            if peer is limited:
+                check(not actions, "private history of a deleted item became visible")
+                check(not peer.request("GET", f"/tasks/{peer.task_id}").get("attachments"), "hidden photo")
+            else:
+                check(len(actions) == 2, "deleted item history lost")
+
+
+def test_undo_item_access(server):
+    """Check the restored item, not every protected item in the same list."""
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        owner.post(checklist(item("entry", "First"), item("keep", "Unrelated")))
+        exchange(*peers)
+        change_access(owner, writer, "root/outstanding/keep", False)
+        for writable in (True, False):
+            change_access(owner, writer, "root", writable)
+            writer.replace_list("First", "Temporary", undo=True)
+            step = writer.request("GET", "/tasktrace/undo")["id"]
+            writer.request("POST", "/tasktrace/undo", {"id": step})
+            check("First" in writer.current_list()["comment"], "a read-only sibling blocked undo")
+
+        change_access(owner, writer, "root", True)
+        change_access(owner, writer, "root/outstanding/keep", True)
+        remove_item(writer, "entry", undo=True)
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        change_access(owner, writer, "root/outstanding/entry", False)
+        writer.request("POST", "/tasktrace/undo", {"id": step}, status=403)
+        check(not task_entries(writer, writer.task_id), "undo ignored a revoked grant")
+        change_access(owner, writer, "root/outstanding/entry", True)
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        for peer in peers:
+            check(len(task_entries(peer, peer.task_id)) == 1, "re-granted undo lost the item")
+
+
+def test_legacy_move_projection(server):
+    """Legacy sync rewrites the manifest and can retain both copies after a drag."""
+    for legacy_edit in (False, True):
+        with clients(server, "bob", "carol") as (owner, legacy, other):
+            owner.post(checklist(item("entry", "Entry", "Original"), item("keep", "Neighbor")))
+            exchange(owner, legacy, other)
+            path = owner.folder / "actors" / legacy.name / (legacy.state["device_id"] + ".json")
+            old = read_json(path)
+            transfer(owner, owner.task_id, node_id(owner, "child"))
+            owner.sync()
+
+            def rewrite_manifest():
+                manifest = read_json(owner.folder / "manifest.json")
+                manifest.pop("item_routes", None)
+                write_json(owner.folder / "manifest.json", manifest)
+                return manifest
+
+            manifest = rewrite_manifest()
+            if legacy_edit:
+                # Old peer edited before seeing the move. Its unchanged destination
+                # was imported in the same round as its source-vs-empty conflict.
+                rows = {row["node_id"]: row for row in old["tasks"]}
+                rows["root"]["outstanding"] = rows["root"]["outstanding"].replace("Original", "Legacy edit")
+                copied = manifest["base"]["child"]["outstanding"]
+                rows["child"]["outstanding"] = copied
+                old["base"]["child"]["outstanding"] = copied
+                write_json(path, old)
+                expected = "Legacy edit"
+            else:
+                other.replace_list("Original", "Offline edit")
+                expected = "Offline edit"
+            other.sync()
+            rewrite_manifest()
+            owner.sync()
+            other.sync()
+            for peer in (owner, other):
+                check(not task_entries(peer, peer.task_id), "legacy sync recreated a source entry")
+                row, = task_entries(peer, node_id(peer, "child"))
+                check(expected in row and "Original" not in row, "stale destination overwrote an edit")
+                check("Neighbor" in peer.current_list()["comment"], "legacy projection changed another item")
+
+
+def test_undo_move_images(server):
+    """Undo never publishes a loose image and never deletes an existing or reused one."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, limited = peers
+        image = pixel((80, 90, 100))
+        owner.post(checklist(item("entry", "Private title", "Private note" + owner.upload(image))))
+        owner.sync()
+        change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+        exchange(*peers)
+        target = node_id(writer, "child")
+        transfer(writer, writer.task_id, target, undo=True)
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        check(not writer.request("GET", f"/tasks/{target}").get("attachments"), "unpublished copy retained")
+        owner.replace_list("Private note", "Concurrent edit")
+        exchange(*peers)
+        for peer in peers:
+            check(not peer.request("GET", f'/tasks/{node_id(peer, "child")}').get("attachments"),
+                  "undo published a loose image")
+            if peer is not limited:
+                entry, = task_entries(peer, peer.task_id)
+                check("Concurrent edit" in entry, "edit lost after undo")
+                peer.check_image(entry, image)
+        check(not task_entries(limited, limited.task_id), "undo published a private entry")
+
+    with clients(server, "bob") as (owner, writer):
+        first, second = pixel((81, 91, 101)), pixel((82, 92, 102))
+        root = writer.task_id
+        writer.post(checklist(item("entry", "With photos", writer.upload(first) + writer.upload(second))))
+        exchange(owner, writer)
+        target = node_id(writer, "child")
+        writer.task_id = target
+        existing = writer.upload(first)
+        transfer(writer, root, target, undo=True)
+        moved, = task_entries(writer, target)
+        first_image, second_image = re.findall(r"<img[^>]+>", moved)
+        check(writer.check_image(first_image, first) == writer.check_image(existing, first), "duplicate upload")
+        writer.request("PATCH", f"/tasks/{target}", {"description": second_image})
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        writer.check_image(existing, first)
+        writer.check_image(writer.request("GET", f"/tasks/{target}")["description"], second)
+        exchange(owner, writer)
+        owner.task_id = node_id(owner, "child")
+        owner.check_image(owner.request("GET", f"/tasks/{owner.task_id}")["description"], second)
+
+
+def test_legacy_comment_after_downgrade(server):
+    """Legacy manifest rewrites cannot withdraw already-published progress."""
+    with clients(server, "bob", "carol") as (owner, author, reader):
+        image = pixel((110, 87, 212))
+        author.post(progress(author.name, "Accepted before downgrade " + author.upload(image)))
+        author.sync()
+        owner.request("PUT", "/tasktrace/team/permissions", {
+            "task_id": owner.task_id, "share_id": owner.share,
+            "permissions": [{"username": author.name, "read": False, "write": False}],
+        })
+        path = owner.folder / "manifest.json"
+        manifest = read_json(path)
+        check(manifest.pop("accepted_comments", None), "test requires an accepted progress event")
+        write_json(path, manifest)
+        reader.sync()
+        owner.sync()
+        for peer in (reader, owner):
+            row, = [row for row in peer.history() if "Accepted before downgrade" in row]
+            peer.check_image(row, image)
+
+
+def test_undo_last_move_and_unsaved_image(server):
+    for synced in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, limited = peers
+            image = pixel((30, 50, 94))
+            owner.post(checklist(item("entry", "Private", "Note" + owner.upload(image))))
+            owner.sync()
+            change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+            exchange(*peers)
+            child = node_id(writer, "child")
+            transfer(writer, writer.task_id, child, undo=True)
+            step = writer.request("GET", "/tasktrace/undo")["id"]
+            if synced:
+                # Compaction removes the now-empty checklist on the source.
+                exchange(*peers)
+            else:
+                draft = writer.root / ".cache" / "tasktrace-drafts" / "draft.json"
+                draft.parent.mkdir(parents=True, exist_ok=True)
+                body = task_entries(writer, child)[0]
+                write_json(draft, {"draft": body})
+                error = writer.request("POST", "/tasktrace/undo", {"id": step}, status=409)
+                check("草稿" in error.get("detail", ""), "missing draft conflict message")
+                check(task_entries(writer, child) == [body], "draft reference lost")
+                draft.unlink()
+            writer.request("POST", "/tasktrace/undo", {"id": step})
+            exchange(*peers)
+            for peer in peers:
+                check(not task_entries(peer, node_id(peer, "child")), "unexpected row after undo")
+                if peer is limited:
+                    for node in ("root", "child"):
+                        task = peer.request("GET", f"/tasks/{node_id(peer, node)}")
+                        check(not task.get("attachments"), f"private photo visible after undo at {node}")
+                        check(not task_entries(peer, node_id(peer, node)), "private entry after undo")
+                else:
+                    entry, = task_entries(peer, peer.task_id)
+                    peer.check_image(entry, image)
+
+
 def test_move_scope_change(server):
     with clients(server, "bob") as (owner, writer):
         shared = writer.task_id
@@ -2775,11 +3174,47 @@ def test_removal_after_writer_downgrade(server):
             check(html.count("<li ") == 1 and "Unrelated" in html, f"{peer.name}: late edit resurfaced")
 
 
+def test_mixed_move_resolution(server, legacy):
+    """A decision in the new location must retire either old-device option."""
+    for selected in ("Earlier client", "Current client"):
+        with clients(server, "bob", "carol") as peers:
+            owner, older, newer = peers
+            older.stop()
+            older.server = legacy
+            older.start()
+            owner.post(checklist(item("entry", "Review", "Initial"), item("keep", "Keep")))
+            exchange(*peers)
+            older.replace_list("Initial", "Earlier client")
+            newer.replace_list("Initial", "Current client")
+            transfer(owner, owner.task_id, node_id(owner, "child"))
+            owner.sync()
+            # A client without item routes can still report a local conflict
+            # here. It must retire it after receiving the user's decision.
+            status = older.request("POST", SYNC)
+            check(not status["bindings"][0].get("last_error"), "old client could not sync")
+            newer.sync(conflicts=1)
+            conflict, = owner.sync(conflicts=1)["conflicts"]
+            check(conflict["node_id"] == "child" and conflict["field"] == "outstanding:entry",
+                  "mixed-version review appeared at the obsolete location")
+            options = [option["value"] for option in conflict["options"]]
+            check(len(options) == 2 and all(options), "old client created an empty option")
+            value, = [option for option in options if selected in option]
+            owner.request("POST", RESOLVE, dict(
+                share_id=owner.share, resolutions=[dict(conflict_id=conflict["id"], value=value)]
+            ))
+            for peer in (owner, newer, older, newer, owner, older, newer, owner):
+                peer.sync()
+                check(not task_entries(peer, peer.task_id), "old location came back after review")
+                row, = task_entries(peer, node_id(peer, "child"))
+                check(selected in row, "the losing version came back after review")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("server", type=Path, help="Path to the local TaskTrace-server.exe")
+    parser.add_argument("--legacy-server", type=Path, help="Optional older local TaskTrace-server.exe")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("This test uses the Windows portable server.")
@@ -2788,12 +3223,18 @@ def main():
         if path.drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:
             parser.error("The server and test folder must be on a local fixed disk.")
 
-    for path in (args.server, BUILD):
+    def local_server(path):
         require_local(path.absolute())
-        require_local(path.resolve())
-    server = args.server.resolve()
-    if server.name.lower() != "tasktrace-server.exe" or not server.is_file():
-        parser.error("Supply an existing TaskTrace-server.exe.")
+        path = path.resolve()
+        require_local(path)
+        if path.name.lower() != "tasktrace-server.exe" or not path.is_file():
+            parser.error("Supply an existing TaskTrace-server.exe.")
+        return path
+
+    server = local_server(args.server)
+    legacy = local_server(args.legacy_server) if args.legacy_server else None
+    require_local(BUILD.absolute())
+    require_local(BUILD.resolve())
     if BUILD.resolve() != BUILD:
         parser.error("The test output directory must not redirect outside the source tree.")
     BUILD.mkdir(exist_ok=True)
@@ -2827,6 +3268,18 @@ def main():
         test_reattached_image,
         test_referenced_again,
         test_concurrent_daily_revisions,
+        test_legacy_uncommitted_upload,
+        test_published_standalone_file,
+        test_move_while_deleted_and_edited,
+        test_move_undo_edited,
+        test_move_undo_superseded,
+        test_multi_hop_move_permissions,
+        test_move_delete_before_sync,
+        test_undo_item_access,
+        test_legacy_move_projection,
+        test_undo_move_images,
+        test_legacy_comment_after_downgrade,
+        test_undo_last_move_and_unsaved_image,
         test_move_scope_change,
         test_move_permissions,
         test_move_and_edit,
@@ -2863,6 +3316,10 @@ def main():
         test_removal_and_undo,
         test_removal_after_writer_downgrade,
     )
+    if legacy:
+        print("Running test_mixed_move_resolution", flush=True)
+        test_mixed_move_resolution(server, legacy)
+        print("PASS test_mixed_move_resolution", flush=True)
     for test in tests:
         print("Running", test.__name__, flush=True)
         test(server)

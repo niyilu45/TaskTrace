@@ -179,3 +179,77 @@ func TestTaskTraceTeamAttachmentAccessRevokedBeforeSync(t *testing.T) {
 		require.Len(t, files, 2)
 	})
 }
+
+func TestTaskTraceFileReceipts(t *testing.T) {
+	file := TaskTraceTeamAttachment{ID: "saved", Name: "record.png", Size: 25, Mime: "image/png", SourceTaskID: 6, SourceAttachmentID: 1}
+	task := TaskTraceTeamTask{NodeID: "node", Attachments: []TaskTraceTeamAttachment{file, {ID: "draft"}}}
+	manifest := TaskTraceTeamManifest{ShareID: "share", AcceptedFields: map[string]string{"unrelated": "keep"}}
+	snapshot := TaskTraceTeamSnapshot{ShareID: "share", Actor: "bob", DeviceID: "pc"}
+	group := taskTraceCommentGrant(snapshot.ShareID, snapshot.Actor, task.NodeID)
+	taskTraceAcceptFiles(&manifest, group, snapshot.DeviceID, []TaskTraceTeamAttachment{file})
+	accepted := func(s TaskTraceTeamSnapshot, row TaskTraceTeamTask) []TaskTraceTeamAttachment {
+		taskTraceFilterPublishedFiles(&manifest, &s, &row, nil)
+		return row.Attachments
+	}
+	require.Equal(t, []TaskTraceTeamAttachment{file}, accepted(snapshot, task))
+	require.Len(t, task.Attachments, 2)
+	task.Attachments[0].SourceAttachmentID++
+	require.Len(t, accepted(snapshot, task), 1, "a local URL renumbering keeps the receipt")
+	for _, change := range []func(*TaskTraceTeamSnapshot){
+		func(s *TaskTraceTeamSnapshot) { s.Actor = "eve" },
+		func(s *TaskTraceTeamSnapshot) { s.DeviceID = "other" },
+		func(s *TaskTraceTeamSnapshot) { s.ShareID = "other" },
+	} {
+		other := snapshot
+		change(&other)
+		require.Empty(t, accepted(other, task))
+	}
+	other := task
+	other.NodeID = "child"
+	require.Empty(t, accepted(snapshot, other))
+	for _, change := range []func(*TaskTraceTeamAttachment){
+		func(a *TaskTraceTeamAttachment) { a.ID = "substitute" },
+		func(a *TaskTraceTeamAttachment) { a.Name = "other.png" },
+		func(a *TaskTraceTeamAttachment) { a.Size++ },
+		func(a *TaskTraceTeamAttachment) { a.Mime = "text/plain" },
+	} {
+		other := file
+		change(&other)
+		require.Empty(t, accepted(snapshot, TaskTraceTeamTask{NodeID: task.NodeID, Attachments: []TaskTraceTeamAttachment{other}}))
+	}
+	taskTraceResetFileReceipts(&manifest, map[string]bool{group: false})
+	require.Empty(t, accepted(snapshot, task))
+	require.Equal(t, map[string]string{"unrelated": "keep"}, manifest.AcceptedFields)
+}
+
+func TestTaskTracePublishedFilesUseApprovedReferences(t *testing.T) {
+	snapshot := TaskTraceTeamSnapshot{Actor: "editor", DeviceID: "desktop", ShareID: "team"}
+	manifest := TaskTraceTeamManifest{
+		ShareID: "team",
+		Permissions: map[string][]TaskTraceTeamMemberPermission{
+			"root":                  {{Username: "editor", Read: true}},
+			"root/outstanding/mine": {{Username: "editor", Read: true, Write: true}},
+		},
+	}
+	items := map[string]string{"mine": "<img src='/api/v1/tasks/5/attachments/11'>", "other": "<img src='/api/v1/tasks/5/attachments/1'>"}
+	row := TaskTraceTeamTask{
+		NodeID:      "root",
+		Description: "<img src='tasktrace-team-attachment:shared'>",
+		Outstanding: taskTraceTeamOutstandingHTML(items, nil),
+		Comments: []TaskTraceTeamComment{
+			{Body: "<img src='/api/v2/tasks/5/attachments/12'>"},
+			{Body: "<img src='/api/v1/tasks/5/attachments/13'>", Deleted: true},
+		},
+		Attachments: []TaskTraceTeamAttachment{
+			{ID: "shared"},
+			{ID: "allowed", SourceTaskID: 5, SourceAttachmentID: 11},
+			{ID: "approved-comment", SourceTaskID: 5, SourceAttachmentID: 12},
+			{ID: "removed", SourceTaskID: 5, SourceAttachmentID: 13},
+			{ID: "same-number", SourceTaskID: 5, SourceAttachmentID: 1},
+			{ID: "uncommitted"},
+		},
+	}
+	files := row.Attachments
+	taskTraceFilterPublishedFiles(&manifest, &snapshot, &row, items)
+	require.Equal(t, files[:3], row.Attachments)
+}

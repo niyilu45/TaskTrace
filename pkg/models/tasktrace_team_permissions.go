@@ -510,7 +510,7 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 		tasks := make([]TaskTraceTeamTask, 0, len(snapshot.Tasks))
 		for _, task := range snapshot.Tasks {
 			readable := taskTraceTeamCan(manifest, task.NodeID, "", snapshot.Actor, false)
-			if !readable && (len(manifest.AcceptedComments) == 0 || binding.NodeTasks[task.NodeID] == 0) {
+			if !readable && binding.NodeTasks[task.NodeID] == 0 {
 				continue
 			}
 			base, hasBase := manifest.Base[task.NodeID]
@@ -522,10 +522,14 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 				// committed events on a known task. Never import their current
 				// task fields, hierarchy, removals or unrelated attachments.
 				approved := taskTraceAcceptedComments(manifest, snapshot, task)
-				if !hasBase || len(approved) == 0 {
+				if !hasBase || (len(approved) == 0 && len(task.Attachments) == 0) {
 					continue
 				}
 				task = taskTracePublishedCommentProjection(task, base, approved)
+				taskTraceFilterPublishedFiles(manifest, &snapshot, &task, nil)
+				if len(approved) == 0 && len(task.Attachments) == 0 {
+					continue
+				}
 				snapshot.Base[task.NodeID] = base
 				tasks = append(tasks, task)
 				continue
@@ -534,7 +538,8 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 			if !hasAcknowledged {
 				acknowledged = base
 			}
-			if !taskTraceTeamCan(manifest, task.NodeID, "", snapshot.Actor, true) {
+			writable := taskTraceTeamCan(manifest, task.NodeID, "", snapshot.Actor, true)
+			if !writable {
 				if !hasBase {
 					continue
 				}
@@ -583,6 +588,9 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 			order = append(order, baseOrder...)
 			ackOrder = append(ackOrder, baseOrder...)
 			task.Outstanding = taskTraceTeamOutstandingHTML(items, order)
+			if !writable {
+				taskTraceFilterPublishedFiles(manifest, &snapshot, &task, items)
+			}
 			acknowledged.Outstanding = taskTraceTeamOutstandingHTML(ackItems, ackOrder)
 			snapshot.Base[task.NodeID] = acknowledged
 			tasks = append(tasks, task)

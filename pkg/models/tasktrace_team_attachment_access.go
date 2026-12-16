@@ -16,7 +16,11 @@
 
 package models
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // A user can have write access to a single item on a task they can only read.
 // Uploads are staged first, before the editor submits the item. A standalone
@@ -86,6 +90,77 @@ func taskTraceKnownAttachments(previous *TaskTraceTeamSnapshot, visible []TaskTr
 		add(&visible[i])
 	}
 	return approved
+}
+
+// A legacy read-only client can publish its entire attachment table, including
+// files pasted into an unsaved draft. Trust its filtered content, not its file
+// list. A real standalone upload made before downgrade has no body reference:
+// record it under the same lock as the existing comment receipts. Store the
+// namespaced keys in accepted_fields so older peers round-trip the receipts.
+const taskTraceFileReceiptPrefix = "published-file:"
+
+func taskTraceFileReceipt(group, device string, file TaskTraceTeamAttachment) string {
+	// Local attachment numbers can change on a reinstall. The digest, name,
+	// type and size must still match on this particular device and task.
+	return taskTraceFileReceiptPrefix + group + ":" + taskTraceTeamVersion(fmt.Sprintf("%q/%q/%q/%q/%d",
+		device, file.ID, file.Name, file.Mime, file.Size))
+}
+
+func taskTraceResetFileReceipts(manifest *TaskTraceTeamManifest, changed map[string]bool) {
+	for key := range manifest.AcceptedFields {
+		if suffix, ok := strings.CutPrefix(key, taskTraceFileReceiptPrefix); ok {
+			group, _, _ := strings.Cut(suffix, ":")
+			if _, reset := changed[group]; reset {
+				delete(manifest.AcceptedFields, key)
+			}
+		}
+	}
+}
+
+func taskTraceAcceptFiles(manifest *TaskTraceTeamManifest, group, device string, files []TaskTraceTeamAttachment) {
+	for _, file := range files {
+		if file.ID == "" {
+			continue
+		}
+		if manifest.AcceptedFields == nil {
+			manifest.AcceptedFields = map[string]string{}
+		}
+		manifest.AcceptedFields[taskTraceFileReceipt(group, device, file)] = "ok"
+	}
+}
+
+// Call only after task fields, individual items and comments have been
+// projected onto their readable/accepted values. A numeric URL from the
+// shared base must never be resolved against an unrelated device's local IDs.
+func taskTraceFilterPublishedFiles(manifest *TaskTraceTeamManifest, snapshot *TaskTraceTeamSnapshot, task *TaskTraceTeamTask, items map[string]string) {
+	if len(task.Attachments) == 0 {
+		return
+	}
+	node := task.NodeID
+	refs := taskTraceRestrictedFiles{}
+	refs.record(node, task.Description)
+	refs.record(node, task.Outstanding)
+	for id, value := range items {
+		if strings.Contains(value, "/attachments/") && taskTraceTeamCan(manifest, node, id, snapshot.Actor, true) {
+			refs.record(node, taskTraceTeamCanonicalAttachmentPaths(value, task.Attachments))
+		}
+	}
+	for _, comment := range task.Comments {
+		if !comment.Deleted && taskTraceActivityItem(comment.Body) == "" {
+			refs.record(node, taskTraceTeamCanonicalAttachmentPaths(comment.Body, task.Attachments))
+		}
+	}
+	group := ""
+	if snapshot.DeviceID != "" && snapshot.ShareID != "" && snapshot.ShareID == manifest.ShareID {
+		group = taskTraceCommentGrant(snapshot.ShareID, snapshot.Actor, node)
+	}
+	allowed := make([]TaskTraceTeamAttachment, 0, len(task.Attachments))
+	for _, file := range task.Attachments {
+		if refs[node][file.ID] || (group != "" && manifest.AcceptedFields[taskTraceFileReceipt(group, snapshot.DeviceID, file)] == "ok") {
+			allowed = append(allowed, file)
+		}
+	}
+	task.Attachments = allowed
 }
 
 // Removing a task from this device may compact its local data. An attachment

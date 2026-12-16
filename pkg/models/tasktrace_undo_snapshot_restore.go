@@ -36,7 +36,7 @@ import (
 	"xorm.io/xorm"
 )
 
-func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string) ([]int64, error) {
+func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ...taskTraceUndoMoveFiles) ([]int64, error) {
 	snap := &taskTraceUndoCapture{}
 	if err := json.Unmarshal([]byte(payload), snap); err != nil {
 		return nil, err
@@ -51,28 +51,22 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string) ([]int64,
 		return nil, ErrTaskTraceUndoConflict{snap.Barrier}
 	}
 	if snap.Kind == "priority" {
-		value := &TaskTracePersonalPriority{TaskID: snap.TaskID, OutstandingID: snap.OutstandingID}
-		can, err := value.CanUpdate(s, a)
-		if err = taskTraceUndoRequire(can, err); err != nil {
-			return nil, err
-		}
-		current, err := taskTracePersonalPriorityValue(s, snap.TaskID, snap.OutstandingID)
-		if err != nil {
-			return nil, err
-		}
-		if current != taskTraceUndoInt(snap.After.Task, "Priority") {
-			return nil, taskTraceUndoConflict()
-		}
-		value.Priority = taskTraceUndoInt(snap.Before.Task, "Priority")
-		if err := value.Update(s, a); err != nil {
-			return nil, err
-		}
-		return []int64{snap.TaskID}, nil
+		return snap.restorePriority(s, a)
 	}
 	if snap.Kind == "hide" {
 		return snap.restoreLocalView(s, a)
 	}
-	if err := snap.checkPermissions(s, a); err != nil {
+	var reverse *TaskTraceOutstandingMove
+	if snap.Kind == "outstanding" && snap.OutstandingID != "" {
+		reverse = &TaskTraceOutstandingMove{TaskID: snap.OtherTaskID, TargetTaskID: snap.TaskID, ItemID: snap.OutstandingID, ConfirmShare: true}
+		allowed, err := reverse.CanCreate(s, a)
+		if err := taskTraceUndoRequire(allowed, err); err != nil {
+			return nil, err
+		}
+	} else if err := snap.checkPermissions(s, a); err != nil {
+		return nil, err
+	}
+	if err := snap.checkItemLocations(a, reverse); err != nil {
 		return nil, err
 	}
 	if err := snap.lockScope(s); err != nil {
@@ -82,51 +76,15 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string) ([]int64,
 	if err != nil {
 		return nil, err
 	}
-	if snap.Kind == "task" {
-		if snap.Method == "update" {
-			if current.Task == nil {
-				return nil, taskTraceUndoConflict()
-			}
-			for _, field := range snap.Fields {
-				if !bytes.Equal(current.Task[field], snap.After.Task[field]) {
-					return nil, taskTraceUndoConflict()
-				}
-			}
-		} else if !taskTraceUndoSame("task", []taskTraceUndoRow{current.Task}, []taskTraceUndoRow{snap.After.Task}) {
-			return nil, taskTraceUndoConflict()
-		}
-		current.Parts["positions"] = taskTraceUndoFilterViews(current.Parts["positions"], snap.ViewIDs)
-	}
-	for _, name := range append(append([]string{}, snap.Parts...), snap.Guards...) {
-		if !taskTraceUndoSame(name, current.Parts[name], snap.After.Parts[name]) {
-			return nil, taskTraceUndoConflict()
-		}
+	if err := snap.validateCurrent(current, reverse); err != nil {
+		return nil, err
 	}
 	if err := snap.validateRestoreReferences(s, a); err != nil {
 		return nil, err
 	}
 	if snap.Kind == "task" {
-		switch snap.Method {
-		case "create":
-			// Delete only the live task. Attachments, comments and other dependencies
-			// remain in the existing trash retention period, never hard-deleted here.
-			task := &Task{ID: snap.TaskID}
-			if err := task.Delete(s, a); err != nil {
-				return nil, err
-			}
-		case "delete":
-			if err := taskTraceUndoUpdateTask(s, snap.TaskID, taskTraceUndoRow{"DeletedAt": snap.Before.Task["DeletedAt"]}); err != nil {
-				return nil, err
-			}
-			for _, row := range snap.Before.Parts["subtree_tasks"] {
-				if err := taskTraceUndoUpdateTask(s, taskTraceUndoInt(row, "ID"), taskTraceUndoRow{"DeletedAt": row["DeletedAt"]}); err != nil {
-					return nil, err
-				}
-			}
-		case "update":
-			if err := taskTraceUndoUpdateTask(s, snap.TaskID, snap.Before.Task); err != nil {
-				return nil, err
-			}
+		if err := snap.restoreTaskFields(s, a); err != nil {
+			return nil, err
 		}
 	}
 	// Restore all recorded parts within this transaction. Hierarchy validation
@@ -136,6 +94,108 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string) ([]int64,
 			return nil, err
 		}
 	}
+	if reverse != nil && reverse.TaskID != reverse.TargetTaskID {
+		// Restoring the lists alone looks like an independent deletion and
+		// insertion. Reverse the route in this transaction so pending moves
+		// cancel and concurrent edits follow an already-published move back.
+		if err := taskTraceQueueItemRemovals(s, reverse.TaskID, []string{reverse.ItemID}); err != nil {
+			return nil, err
+		}
+		if len(copies) > 0 {
+			for _, fileID := range snap.MoveFileIDs {
+				copies[0][fileID] = snap.OtherTaskID
+			}
+		}
+		if err := reverse.queueReverseMove(s); err != nil {
+			return nil, err
+		}
+	}
+	return snap.finishRestore(s, a)
+}
+
+func (snap *taskTraceUndoCapture) restorePriority(s *xorm.Session, a web.Auth) ([]int64, error) {
+	value := &TaskTracePersonalPriority{TaskID: snap.TaskID, OutstandingID: snap.OutstandingID}
+	can, err := value.CanUpdate(s, a)
+	if err = taskTraceUndoRequire(can, err); err != nil {
+		return nil, err
+	}
+	current, err := taskTracePersonalPriorityValue(s, snap.TaskID, snap.OutstandingID)
+	if err != nil {
+		return nil, err
+	}
+	if current != taskTraceUndoInt(snap.After.Task, "Priority") {
+		return nil, taskTraceUndoConflict()
+	}
+	value.Priority = taskTraceUndoInt(snap.Before.Task, "Priority")
+	if err := value.Update(s, a); err != nil {
+		return nil, err
+	}
+	return []int64{snap.TaskID}, nil
+}
+
+func (snap *taskTraceUndoCapture) validateCurrent(current taskTraceUndoState, reverse *TaskTraceOutstandingMove) error {
+	if snap.Kind == "task" {
+		if snap.Method == "update" {
+			if current.Task == nil {
+				return taskTraceUndoConflict()
+			}
+			for _, field := range snap.Fields {
+				if !bytes.Equal(current.Task[field], snap.After.Task[field]) {
+					return taskTraceUndoConflict()
+				}
+			}
+		} else if !taskTraceUndoSame("task", []taskTraceUndoRow{current.Task}, []taskTraceUndoRow{snap.After.Task}) {
+			return taskTraceUndoConflict()
+		}
+		current.Parts["positions"] = taskTraceUndoFilterViews(current.Parts["positions"], snap.ViewIDs)
+	}
+	// Sync compacts the empty source checklist after its last item moves.
+	// Accept only that exact missing placeholder. All nonempty rows, added
+	// comments, task IDs and destination changes must still compare exactly.
+	if reverse != nil && reverse.TaskID != reverse.TargetTaskID {
+		expected := snap.After.Parts["comments"]
+		if len(expected) == len(current.Parts["comments"])+1 {
+			empty := (&taskTraceOutstandingList{}).render()
+			snap.After.Parts["comments"] = slices.DeleteFunc(expected, func(row taskTraceUndoRow) bool {
+				return taskTraceUndoInt(row, "TaskID") == snap.TaskID && taskTraceUndoString(row, "Comment") == empty
+			})
+		}
+	}
+	for _, name := range append(append([]string{}, snap.Parts...), snap.Guards...) {
+		if !taskTraceUndoSame(name, current.Parts[name], snap.After.Parts[name]) {
+			return taskTraceUndoConflict()
+		}
+	}
+	return nil
+}
+
+func (snap *taskTraceUndoCapture) restoreTaskFields(s *xorm.Session, a web.Auth) error {
+	switch snap.Method {
+	case "create":
+		// Delete only the live task. Attachments, comments and other dependencies
+		// remain in the existing trash retention period, never hard-deleted here.
+		task := &Task{ID: snap.TaskID}
+		if err := task.Delete(s, a); err != nil {
+			return err
+		}
+	case "delete":
+		if err := taskTraceUndoUpdateTask(s, snap.TaskID, taskTraceUndoRow{"DeletedAt": snap.Before.Task["DeletedAt"]}); err != nil {
+			return err
+		}
+		for _, row := range snap.Before.Parts["subtree_tasks"] {
+			if err := taskTraceUndoUpdateTask(s, taskTraceUndoInt(row, "ID"), taskTraceUndoRow{"DeletedAt": row["DeletedAt"]}); err != nil {
+				return err
+			}
+		}
+	case "update":
+		if err := taskTraceUndoUpdateTask(s, snap.TaskID, snap.Before.Task); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (snap *taskTraceUndoCapture) finishRestore(s *xorm.Session, a web.Auth) ([]int64, error) {
 	if snap.Kind == "move" || snap.Kind == "relation" || (snap.Kind == "task" && snap.Method == "delete") {
 		ids := snap.scopeTaskIDs()
 		if snap.OtherTaskID > 0 {
@@ -172,7 +232,7 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string) ([]int64,
 		positions := []*TaskPosition{}
 		for _, row := range snap.Before.Parts[name] {
 			position := &TaskPosition{}
-			if err = taskTraceUndoSetBean(row, position); err != nil {
+			if err := taskTraceUndoSetBean(row, position); err != nil {
 				return nil, err
 			}
 			positions = append(positions, position)
@@ -181,6 +241,77 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string) ([]int64,
 	}
 	return ids, nil
 }
+
+// A removal can be undone only at the same location. Restoring the old
+// checklist after a peer has already moved its item would create a duplicate.
+func (snap *taskTraceUndoCapture) restoredItemIDs() []string {
+	if snap.Kind != "comment" || len(snap.Before.Parts["comments"]) != 1 {
+		return nil
+	}
+	body := taskTraceUndoString(snap.Before.Parts["comments"][0], "Comment")
+	if !strings.Contains(body, taskTraceOutstandingHeading) && !strings.Contains(body, taskTraceOutstandingTypeAttribute) {
+		return nil
+	}
+	_, ids := taskTraceTeamOutstandingItems(body)
+	if len(snap.After.Parts["comments"]) == 1 {
+		remaining, _ := taskTraceTeamOutstandingItems(taskTraceUndoString(snap.After.Parts["comments"][0], "Comment"))
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			_, kept := remaining[id]
+			return kept
+		})
+	}
+	return ids
+}
+
+// Check only the affected routes. A concurrent note edit is safe: the reverse
+// transfer will carry it back. A newer move or deletion must not be overwritten.
+func (snap *taskTraceUndoCapture) checkItemLocations(a web.Auth, reverse *TaskTraceOutstandingMove) error {
+	if !taskTraceTeamEnabled() {
+		return nil
+	}
+	taskID, items := snap.TaskID, snap.restoredItemIDs()
+	if reverse != nil && reverse.TaskID != reverse.TargetTaskID {
+		taskID, items = reverse.TaskID, []string{reverse.ItemID}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	state, err := taskTraceTeamLoadState()
+	if err != nil {
+		return err
+	}
+	actor, err := user.GetFromAuth(a)
+	if err != nil {
+		return err
+	}
+	for i := range state.Bindings {
+		binding := &state.Bindings[i]
+		node := taskTraceTeamNodeForTask(binding, taskID)
+		if node == "" {
+			continue
+		}
+		var manifest TaskTraceTeamManifest
+		// Permission has already been checked. Do not prevent an offline
+		// owner from undoing a local action when the share is unreachable.
+		if taskTraceTeamReadBindingManifest(binding, actor.Username, &manifest) != nil {
+			continue
+		}
+		for _, id := range items {
+			if reverse != nil && taskTraceTeamBaseValue(binding.Base[node], "outstanding:"+id) == "" {
+				// The initial move has not been published yet.
+				continue
+			}
+			if _, moved := manifest.ItemRoutes[taskTraceTeamPermissionKey(node, id)]; moved {
+				return taskTraceUndoConflict()
+			}
+			if reverse != nil && manifest.AcceptedFields[taskTraceRemovalCheckpoint(binding.ShareID, node, id)] == "removed" {
+				return taskTraceUndoConflict()
+			}
+		}
+	}
+	return nil
+}
+
 func taskTraceUndoRequire(can bool, err error) error {
 	if err != nil {
 		return err
@@ -221,26 +352,29 @@ func (snap *taskTraceUndoCapture) checkPermissions(s *xorm.Session, a web.Auth) 
 			return err
 		}
 	case "comment":
-		if err := taskTraceUndoTaskWrite(s, a, snap.TaskID); err != nil {
-			return err
+		// Authorize the actual inverse operation. Checking an update with
+		// an empty body would treat every protected sibling as deleted and
+		// miss a revoked grant on the very item being restored.
+		comment := &TaskComment{ID: snap.CommentID, TaskID: snap.TaskID}
+		if snap.Method == "create" {
+			can, err := comment.CanDelete(s, a)
+			return taskTraceUndoRequire(can, err)
 		}
+		if len(snap.Before.Parts["comments"]) != 1 {
+			return taskTraceUndoConflict()
+		}
+		row := snap.Before.Parts["comments"][0]
+		comment.Comment = taskTraceUndoString(row, "Comment")
 		if snap.Method == "delete" {
-			if len(snap.Before.Parts["comments"]) != 1 || taskTraceUndoInt(snap.Before.Parts["comments"][0], "AuthorID") != a.GetID() {
+			if taskTraceUndoInt(row, "AuthorID") != a.GetID() {
 				return ErrGenericForbidden{}
 			}
-		} else {
-			comment := &TaskComment{ID: snap.CommentID, TaskID: snap.TaskID}
-			can, err := comment.CanUpdate(s, a)
-			if err = taskTraceUndoRequire(can, err); err != nil {
-				return err
-			}
+			can, err := comment.CanCreate(s, a)
+			return taskTraceUndoRequire(can, err)
 		}
+		can, err := comment.CanUpdate(s, a)
+		return taskTraceUndoRequire(can, err)
 	case "outstanding":
-		if snap.OutstandingID != "" {
-			reverse := &TaskTraceOutstandingMove{TaskID: snap.OtherTaskID, TargetTaskID: snap.TaskID, ItemID: snap.OutstandingID, ConfirmShare: true}
-			allowed, err := reverse.CanCreate(s, a)
-			return taskTraceUndoRequire(allowed, err)
-		}
 		if err := taskTraceUndoTaskWrite(s, a, snap.TaskID); err != nil {
 			return err
 		}

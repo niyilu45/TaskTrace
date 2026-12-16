@@ -75,7 +75,7 @@ func taskTraceChangedCommentGrants(previous, next *TaskTraceTeamManifest) (map[s
 // Called under the repository lock, before replacing the previous ACL. Only
 // changes to task write grants require work; ordinary saves and changes to an
 // individual checklist entry do not scan the snapshot directory.
-func taskTraceRecordPublishedComments(path string, previous, next *TaskTraceTeamManifest) error {
+func taskTraceRecordPublications(path string, previous, next *TaskTraceTeamManifest) error {
 	if previous.ShareID == "" || previous.ShareID != next.ShareID {
 		return nil
 	}
@@ -85,6 +85,7 @@ func taskTraceRecordPublishedComments(path string, previous, next *TaskTraceTeam
 	}
 	// Regranting and subsequent downgrades replace previous receipts; the
 	// history of permission changes never accumulates in the manifest.
+	taskTraceResetFileReceipts(next, changed)
 	receipts := maps.Clone(previous.AcceptedComments)
 	for key := range receipts {
 		group, _, _ := strings.Cut(key, ":")
@@ -123,6 +124,7 @@ func taskTraceRecordPublishedComments(path string, previous, next *TaskTraceTeam
 				if !changed[group] {
 					continue
 				}
+				taskTraceAcceptFiles(next, group, snapshot.DeviceID, task.Attachments)
 				for _, comment := range task.Comments {
 					digest := taskTracePublishedCommentDigest(comment, task.Attachments)
 					if comment.ID == "" || digest == "" {
@@ -137,7 +139,7 @@ func taskTraceRecordPublishedComments(path string, previous, next *TaskTraceTeam
 			return nil
 		})
 		if err != nil {
-			return fmt.Errorf("preserve published comments before changing access: %w", err)
+			return fmt.Errorf("preserve published comments and attachments before changing access: %w", err)
 		}
 	}
 	if len(receipts) == 0 {
@@ -170,14 +172,6 @@ func taskTracePublishedCommentProjection(task TaskTraceTeamTask, base TaskTraceT
 	if base.CompletionKnown {
 		result.PercentDone = taskTraceCompletionPointer(base.PercentDone)
 	}
-	referenced := taskTraceRestrictedFiles{}
-	for _, comment := range accepted {
-		referenced.record(task.NodeID, taskTraceTeamCanonicalAttachmentPaths(comment.Body, task.Attachments))
-	}
-	for _, attachment := range task.Attachments {
-		if referenced[task.NodeID][attachment.ID] {
-			result.Attachments = append(result.Attachments, attachment)
-		}
-	}
+	result.Attachments = task.Attachments
 	return result
 }

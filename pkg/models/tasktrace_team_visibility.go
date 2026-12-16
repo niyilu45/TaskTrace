@@ -202,6 +202,7 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 			})
 		}
 	}
+	taskTraceHideMovedCopies(manifest, actor, hidden)
 	for node := range restricted {
 		items, _ := taskTraceTeamOutstandingItems(manifest.Base[node].Outstanding)
 		for id, body := range items {

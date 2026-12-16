@@ -141,8 +141,12 @@ func taskTraceOutstandingCompletionAttribute(value string) (int, bool) {
 	})
 	return result, found
 }
+
 func taskTraceTeamReadManifest(path string, manifest *TaskTraceTeamManifest) error {
 	if err := taskTraceTeamReadJSON(path, manifest); err != nil {
+		return err
+	}
+	if err := taskTraceRestoreCompatReceipts(manifest); err != nil {
 		return err
 	}
 	state, err := taskTraceReadCompletionState(path, manifest)
@@ -218,11 +222,17 @@ func taskTraceTeamWriteManifest(path string, manifest *TaskTraceTeamManifest) er
 			return nil
 		}
 		if !reflect.DeepEqual(previous.Permissions, manifest.Permissions) {
-			if err := taskTraceRecordPublishedComments(path, &previous, manifest); err != nil {
+			if err := taskTraceRestoreCompatReceipts(&previous); err != nil {
+				return err
+			}
+			if err := taskTraceRecordPublications(path, &previous, manifest); err != nil {
 				return err
 			}
 		}
 	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := taskTraceSaveCompatReceipts(manifest); err != nil {
 		return err
 	}
 	return taskTraceTeamWriteJSON(path, manifest)

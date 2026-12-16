@@ -245,8 +245,9 @@ func (u *TaskTraceUndo) Create(s *xorm.Session, a web.Auth) error {
 		return ErrTaskTraceUndo{"请先读取最新撤销记录。"}
 	}
 	affected := map[int64]bool{}
+	copies := taskTraceUndoMoveFiles{}
 	for _, entry := range u.group {
-		ids, err := restoreTaskTraceUndo(s, a, entry.Payload)
+		ids, err := restoreTaskTraceUndo(s, a, entry.Payload, copies)
 		if err != nil {
 			return err
 		}
@@ -257,6 +258,9 @@ func (u *TaskTraceUndo) Create(s *xorm.Session, a web.Auth) error {
 	oldest := u.group[len(u.group)-1].ID
 	newest := u.group[0].ID
 	if _, err := s.Where("user_id = ? AND id >= ? AND id <= ?", u.userID, oldest, newest).Delete(&TaskTraceUndoEntry{}); err != nil {
+		return err
+	}
+	if err := copies.detach(s, u.userID); err != nil {
 		return err
 	}
 	u.AffectedTaskIDs = []int64{}

@@ -68,8 +68,44 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 			return errTaskTraceStaleResolution{}
 		}
 		record.rememberReviewedDevices(previous[key], current)
+		record.rememberRoutedSources(manifest, snapshots, current)
 	}
 	return nil
+}
+
+// An older sender may still be editing the pre-move list. Once the user
+// resolves that edit at its destination, the old sender must also retire
+// the exact transition that was reviewed, even if its option lost. Never
+// acknowledge a later edit, a different device, or a field merely mirrored
+// in the working copy. Raw and projected snapshots retain the same order.
+func (record *taskTraceTeamResolutionRecord) rememberRoutedSources(manifest *TaskTraceTeamManifest, raw, projected []TaskTraceTeamSnapshot) {
+	for _, route := range manifest.ItemRoutes {
+		if route.To != record.NodeID || route.field() != record.Field {
+			continue
+		}
+		for i, snapshot := range raw {
+			before := taskTraceTeamBaseValue(snapshot.Base[route.From], record.Field)
+			if before == "" || !taskTraceTeamCan(manifest, route.From, route.Item, snapshot.Actor, true) ||
+				!taskTraceTeamCan(manifest, route.To, route.Item, snapshot.Actor, true) {
+				continue
+			}
+			source := taskTraceTeamTaskMap(snapshot)[route.From]
+			value := taskTraceTeamCanonicalFieldValue(source, record.Field, taskTraceTeamFieldValue(source, record.Field))
+			if value == "" || value == taskTraceTeamCanonicalFieldValue(source, record.Field, before) {
+				continue
+			}
+			target := taskTraceTeamTaskMap(projected[i])[route.To]
+			if value != taskTraceTeamCanonicalFieldValue(target, record.Field, taskTraceTeamFieldValue(target, record.Field)) ||
+				!record.reviewed(projected[i], target, value) || !slices.Contains(record.Compared, taskTraceTeamVersion(value)) {
+				continue
+			}
+			key, fingerprint := taskTraceTeamFieldReceipt(snapshot, source, record.Field)
+			if record.reviewedSources == nil {
+				record.reviewedSources = map[string]string{}
+			}
+			record.reviewedSources[key] = fingerprint
+		}
+	}
 }
 
 // Bind a reviewed change to its author, device, before/after values and the

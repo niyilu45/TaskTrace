@@ -189,6 +189,7 @@ type TaskTraceTeamBinding struct {
 }
 
 type taskTraceTeamResolutionRecord struct {
+	reviewedSources map[string]string
 	ReviewedDevices map[string]string `json:"reviewed_devices"`
 	Compared        []string          `json:"compared,omitempty"`
 	ID              string            `json:"id"`
@@ -2826,7 +2827,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		manifestBaseChanged = true
 	}
 	snapshots = taskTraceTeamFilterSnapshotsPermissions(snapshots, binding, &manifest)
-	if taskTraceCommitLocations(&manifest, moves, retainPending) {
+	if taskTraceCommitLocations(&manifest, &beforeProtection, moves, retainPending) {
 		manifestBaseChanged = true
 	}
 	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, &manifest, snapshots)
@@ -3100,6 +3101,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			}
 		}
 		mergedBase[node] = merged
+	}
+	if taskTraceAcknowledgeRoutedEdits(&manifest, observedSnapshots, mergedBase, unresolvedBases, excluded) {
+		manifestBaseChanged = true
 	}
 	previousBase := binding.Base
 	binding.Base = taskTraceTeamCopyBase(mergedBase)
@@ -3802,7 +3806,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 		return nil, err
 	}
 	for _, move := range moves {
-		pending[move.from], pending[move.to] = true, true
+		move.hold(pending)
 	}
 	if len(pending) > 0 {
 		snapshot = *taskTraceKeepRemoteViewRows(pending, &snapshot, previous)
@@ -3811,6 +3815,23 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	taskTraceTeamKeepSuspendedDeletes(&snapshot, previous, &manifest, nil)
 	if err := taskTraceTeamWriteResolutions(binding, records); err != nil {
 		return nil, err
+	}
+	// Write acknowledgements only after the decision is durable.
+	changed := false
+	for _, record := range planned {
+		for key, value := range record.reviewedSources {
+			if manifest.AcceptedFields == nil {
+				manifest.AcceptedFields = map[string]string{}
+			}
+			manifest.AcceptedFields[key] = value
+			changed = true
+		}
+	}
+	if changed {
+		path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
+		if err := taskTraceTeamWriteManifest(path, &manifest); err != nil {
+			return nil, err
+		}
 	}
 	taskTraceTeamProtectAttachments(&snapshot, &manifest, previous)
 	if err := taskTraceTeamWriteSnapshot(binding, snapshot); err != nil {
