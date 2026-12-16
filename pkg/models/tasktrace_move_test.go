@@ -482,3 +482,51 @@ func TestTaskTracePositions(t *testing.T) {
 		}
 	})
 }
+
+// A member can put a sibling under a shared task without changing the owner's
+// hierarchy. Removing that parent elsewhere must not strand the live sibling.
+func TestTaskTraceMoveAfterRemoteParentDeletion(t *testing.T) {
+	peers := taskTraceLifecyclePeers(t)
+	owner, member := peers[0], peers[1]
+	sibling := &Task{Title: "Sibling", ProjectID: owner.binding.ProjectID, ParentTaskID: owner.binding.RootTaskID}
+	owner.edit(t, func(s *xorm.Session) {
+		require.NoError(t, sibling.Create(s, owner.actor))
+	})
+	owner.sync(t)
+	member.sync(t)
+	id := member.binding.NodeTasks[taskTraceTeamNodeForTask(&owner.binding, sibling.ID)]
+	require.NotZero(t, id)
+	formerParent := member.binding.NodeTasks["child"]
+	member.edit(t, func(s *xorm.Session) {
+		taskTraceMoveForDepthTest(t, s, member, id, formerParent)
+	})
+	owner.edit(t, func(s *xorm.Session) {
+		require.NoError(t, (&Task{ID: owner.binding.NodeTasks["child"]}).Delete(s, owner.actor))
+	})
+	owner.sync(t)
+	member.sync(t)
+	member.edit(t, func(s *xorm.Session) {
+		views, err := getViewsForProject(s, member.binding.ProjectID)
+		require.NoError(t, err)
+		require.NotEmpty(t, views)
+		require.Equal(t, []int64{formerParent}, taskTraceParentIDs(t, s, id))
+		for _, move := range []*TaskTraceMove{
+			{TaskID: formerParent, ProjectViewID: views[0].ID},
+			{TaskID: id, ParentID: formerParent, ProjectViewID: views[0].ID},
+		} {
+			allowed, err := move.CanCreate(s, member.actor)
+			require.False(t, allowed)
+			require.ErrorAs(t, err, &ErrTaskDoesNotExist{})
+		}
+		taskTraceMoveForDepthTest(t, s, member, id, 0)
+		require.Empty(t, taskTraceParentIDs(t, s, id))
+		remaining, err := s.Where("task_id = ? AND other_task_id = ? AND relation_kind = ?", formerParent, id, RelationKindSubtask).Exist(&TaskRelation{})
+		require.NoError(t, err)
+		require.False(t, remaining)
+	})
+	member.sync(t)
+	owner.sync(t)
+	owner.edit(t, func(s *xorm.Session) {
+		require.Equal(t, []int64{owner.binding.RootTaskID}, taskTraceParentIDs(t, s, sibling.ID))
+	})
+}

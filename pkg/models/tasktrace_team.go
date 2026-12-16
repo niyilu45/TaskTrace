@@ -2284,21 +2284,61 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 	return nil
 }
 
+// Project an accepted snapshot, not a local edit. The shared fields carry
+// neither the local reminders, assignees and favorites nor an instruction to
+// advance a local recurring task when another device has marked it done.
 func taskTraceTeamApplyTaskFields(s *xorm.Session, a web.Auth, taskID int64, title, description string, done bool, status TaskStatus, percentDone ...float64) error {
-	stored, err := GetTaskByIDSimple(s, taskID)
+	if taskID < 1 {
+		return ErrTaskDoesNotExist{ID: taskID}
+	}
+	stored, err := GetTaskSimple(lockingSession(s), &Task{ID: taskID})
 	if err != nil {
 		return err
 	}
+	wasDone := stored.Done
 	stored.Title = title
 	stored.Description = description
 	stored.Done = done
 	stored.Status = status
+	if err := normalizeTaskStatus(&stored, TaskStatusTodo); err != nil {
+		return err
+	}
 	fields := []string{"title", "description", "done", "status"}
 	if len(percentDone) > 0 {
 		stored.PercentDone = percentDone[0]
 		fields = append(fields, "percent_done")
 	}
-	return stored.updateSingleTask(s, a, fields)
+
+	var views []*ProjectView
+	if stored.Done != wasDone {
+		stored.DoneAt = time.Time{}
+		if stored.Done {
+			stored.DoneAt = time.Now()
+		}
+		fields = append(fields, "done_at")
+		if stored.TaskTraceHiddenBy == 0 {
+			views, err = lockProjectViewsForPositionUpdate(s, stored.ProjectID)
+			if err != nil {
+				return err
+			}
+			views = slices.DeleteFunc(views, func(view *ProjectView) bool {
+				return view.ViewKind != ProjectViewKindKanban || view.BucketConfigurationMode != BucketConfigurationModeManual
+			})
+		}
+	}
+
+	// The board reads the task back. Persist its state first so moving it
+	// into a done bucket cannot trigger another completion or reset its dates.
+	if _, err := s.ID(taskID).Cols(fields...).Update(&stored); err != nil {
+		return err
+	}
+	if err := stored.moveTaskToDoneBuckets(s, a, views); err != nil {
+		return err
+	}
+	if err := triggerTaskUpdatedEventForTaskID(s, a, taskID); err != nil {
+		return err
+	}
+	return updateProjectLastUpdated(s, &Project{ID: stored.ProjectID})
 }
 
 func taskTraceTeamDeleteSyncedComment(s *xorm.Session, a web.Auth, comment *TaskComment) error {

@@ -56,6 +56,10 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ..
 	if snap.Kind == "hide" {
 		return snap.restoreLocalView(s, a)
 	}
+	removed, err := snap.prepareChecklistUndo(s)
+	if err != nil {
+		return nil, err
+	}
 	var reverse *TaskTraceOutstandingMove
 	if snap.Kind == "outstanding" && snap.OutstandingID != "" {
 		reverse = &TaskTraceOutstandingMove{TaskID: snap.OtherTaskID, TargetTaskID: snap.TaskID, ItemID: snap.OutstandingID, ConfirmShare: true}
@@ -80,6 +84,11 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ..
 		return nil, err
 	}
 	if err := snap.validateRestoreReferences(s, a); err != nil {
+		return nil, err
+	}
+	// Sync must distinguish undo of a published addition from a stale client
+	// that simply has not seen it yet.
+	if err := taskTraceQueueItemRemovals(s, snap.TaskID, removed); err != nil {
 		return nil, err
 	}
 	if snap.Kind == "task" {
@@ -140,14 +149,29 @@ func (snap *taskTraceUndoCapture) validateCurrent(current taskTraceUndoState, re
 				return taskTraceUndoConflict()
 			}
 			for _, field := range snap.Fields {
-				if !bytes.Equal(current.Task[field], snap.After.Task[field]) {
+				if bytes.Equal(current.Task[field], snap.After.Task[field]) {
+					continue
+				}
+				if field != "Description" {
 					return taskTraceUndoConflict()
 				}
+				merged, ok := taskTraceUndoText(taskTraceUndoString(snap.Before.Task, field),
+					taskTraceUndoString(snap.After.Task, field), taskTraceUndoString(current.Task, field), false)
+				if !ok {
+					return taskTraceUndoConflict()
+				}
+				raw, err := json.Marshal(merged)
+				if err != nil {
+					return err
+				}
+				snap.Before.Task[field] = raw
 			}
 		} else if !taskTraceUndoSame("task", []taskTraceUndoRow{current.Task}, []taskTraceUndoRow{snap.After.Task}) {
 			return taskTraceUndoConflict()
 		}
-		current.Parts["positions"] = taskTraceUndoFilterViews(current.Parts["positions"], snap.ViewIDs)
+	}
+	if slices.Contains(snap.Parts, "positions") {
+		snap.limitPositions(&current)
 	}
 	// Sync compacts the empty source checklist after its last item moves.
 	// Accept only that exact missing placeholder. All nonempty rows, added

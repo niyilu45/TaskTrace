@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -539,32 +540,8 @@ func finishTaskTraceUndo(s *xorm.Session, a web.Auth, method string, model any, 
 		}
 	}
 	sort.Strings(snap.Parts)
-	if snap.Kind == "task" {
-		changed := map[int64]bool{}
-		oldPos := map[string]taskTraceUndoRow{}
-		newPos := map[string]taskTraceUndoRow{}
-		for _, row := range snap.Before.Parts["positions"] {
-			oldPos[taskTraceUndoRowKey("positions", row)] = row
-		}
-		for _, row := range snap.After.Parts["positions"] {
-			newPos[taskTraceUndoRowKey("positions", row)] = row
-		}
-		for key, row := range oldPos {
-			if !taskTraceUndoSame("positions", []taskTraceUndoRow{row}, []taskTraceUndoRow{newPos[key]}) {
-				changed[taskTraceUndoInt(row, "ProjectViewID")] = true
-			}
-		}
-		for key, row := range newPos {
-			if !taskTraceUndoSame("positions", []taskTraceUndoRow{row}, []taskTraceUndoRow{oldPos[key]}) {
-				changed[taskTraceUndoInt(row, "ProjectViewID")] = true
-			}
-		}
-		for id := range changed {
-			snap.ViewIDs = append(snap.ViewIDs, id)
-		}
-		sort.Slice(snap.ViewIDs, func(i, j int) bool { return snap.ViewIDs[i] < snap.ViewIDs[j] })
-		snap.Before.Parts["positions"] = taskTraceUndoFilterViews(snap.Before.Parts["positions"], snap.ViewIDs)
-		snap.After.Parts["positions"] = taskTraceUndoFilterViews(snap.After.Parts["positions"], snap.ViewIDs)
+	if slices.Contains(snap.Parts, "positions") {
+		snap.limitPositions(nil)
 	}
 	changed := len(snap.Parts) > 0 || len(snap.Fields) > 0
 	if snap.Kind == "hide" {
@@ -616,19 +593,45 @@ func finishTaskTraceUndo(s *xorm.Session, a web.Auth, method string, model any, 
 	raw, err := json.Marshal(snap)
 	return string(raw), label, ids, true, err
 }
-func taskTraceUndoFilterViews(rows []taskTraceUndoRow, ids []int64) []taskTraceUndoRow {
-	keep := map[int64]bool{}
-	for _, id := range ids {
-		keep[id] = true
+
+// Snapshots from older builds contain all positions in a changed view. Use
+// the same task/view keys for comparison and restore, including when an
+// unrelated task arrived after the original operation.
+func (snap *taskTraceUndoCapture) limitPositions(current *taskTraceUndoState) {
+	const kind = "positions"
+	changes := make(map[string]taskTraceUndoRow)
+	for _, row := range snap.Before.Parts[kind] {
+		changes[taskTraceUndoRowKey(kind, row)] = row
 	}
-	result := []taskTraceUndoRow{}
-	for _, row := range rows {
-		if keep[taskTraceUndoInt(row, "ProjectViewID")] {
-			result = append(result, row)
+	for _, row := range snap.After.Parts[kind] {
+		key := taskTraceUndoRowKey(kind, row)
+		if old, exists := changes[key]; exists && bytes.Equal(old["Position"], row["Position"]) {
+			delete(changes, key)
+			continue
+		}
+		changes[key] = row
+	}
+	for _, state := range []*taskTraceUndoState{&snap.Before, &snap.After, current} {
+		if state != nil {
+			state.Parts[kind] = slices.DeleteFunc(state.Parts[kind], func(row taskTraceUndoRow) bool {
+				_, changed := changes[taskTraceUndoRowKey(kind, row)]
+				return !changed
+			})
 		}
 	}
-	return result
+	if current == nil && snap.Kind == "task" {
+		// Older builds still use view_ids to check task undo entries.
+		views := map[int64]bool{}
+		for _, row := range changes {
+			views[taskTraceUndoInt(row, "ProjectViewID")] = true
+		}
+		for id := range views {
+			snap.ViewIDs = append(snap.ViewIDs, id)
+		}
+		slices.Sort(snap.ViewIDs)
+	}
 }
+
 func taskTraceUndoRowKey(kind string, row taskTraceUndoRow) string {
 	switch kind {
 	case "positions", "buckets":

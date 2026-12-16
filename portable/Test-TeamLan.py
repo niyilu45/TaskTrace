@@ -2540,6 +2540,19 @@ def test_undo_item_access(server):
             check("First" in writer.current_list()["comment"], "a read-only sibling blocked undo")
 
         change_access(owner, writer, "root", True)
+        writer.replace_list("First", "Pending", undo=True)
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        owner.replace_list("Unrelated", "Peer edit")
+        exchange(*peers)
+        change_access(owner, writer, "root/outstanding/entry", False)
+        writer.request("POST", "/tasktrace/undo", {"id": step}, status=403)
+        change_access(owner, writer, "root/outstanding/entry", True)
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        for peer in peers:
+            text = peer.current_list()["comment"]
+            check("First" in text and "Peer edit" in text, "undo overwrote a protected sibling")
+
         change_access(owner, writer, "root/outstanding/keep", True)
         remove_item(writer, "entry", undo=True)
         step = writer.request("GET", "/tasktrace/undo")["id"]
@@ -4530,6 +4543,203 @@ def test_item_parallel_fields(server):
                 peer.check_image(note, note_png)
 
 
+def test_undo_task_paragraphs(server):
+    """Reverting one paragraph must not reset a later edit to another paragraph."""
+    base = "<p>Intro</p><p>Middle</p><p>End</p>"
+    with clients(server, "bob") as peers:
+        for writer, other in (peers, peers[::-1]):
+            change_task(writer, description=base)
+            exchange(*peers)
+            path = f"/tasks/{writer.task_id}"
+            writer.request("PATCH", path, {"description": base.replace("Intro", "Draft")}, undo=True)
+            step = writer.request("GET", "/tasktrace/undo")["id"]
+            revised = base.replace("End", "Revised end")
+            change_task(other, description=revised)
+            exchange(*peers)
+            writer.request("POST", "/tasktrace/undo", {"id": step})
+            exchange(*peers)
+            for peer in peers:
+                check(peer.request("GET", f"/tasks/{peer.task_id}")["description"] == revised,
+                      f"{peer.name}: reversing a paragraph lost a different edit")
+
+            writer.request("PATCH", path, {"description": revised.replace("Intro", "Local")}, undo=True)
+            step = writer.request("GET", "/tasktrace/undo")["id"]
+            exchange(*peers)
+            competing = revised.replace("Intro", "Peer")
+            change_task(other, description=competing)
+            exchange(*peers)
+            writer.request("POST", "/tasktrace/undo", {"id": step}, status=409)
+            check(writer.request("GET", path)["description"] == competing, "undo overwrote a competing edit")
+
+
+def test_offline_edit_after_addition_undo(server):
+    """A peer who edited an addition before seeing its undo can recover the edit."""
+    for member_first in (False, True):
+        with clients(server, "bob") as peers:
+            owner, writer = peers
+            owner.post(checklist(item("a", "Kept")))
+            exchange(*peers)
+            owner.replace_list("</ul>", item("b", "New", "Original note") + "</ul>", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            exchange(*peers)
+            writer.replace_list("Original note", "Offline edit")
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            first, second = reversed(peers) if member_first else peers
+            first.sync()
+            for peer in (second, first, second):
+                conflict, = peer.sync(conflicts=1)["conflicts"]
+                check(conflict["field"] == "outstanding:b", "unrelated row marked disputed")
+                check(any("Offline edit" in opt["value"] for opt in conflict["options"]),
+                      f"{peer.name}: missing offline edit in undo conflict")
+                check(peer.current_list()["comment"].count("Kept") == 1, "lost independent entry")
+
+
+def test_undo_shared_checklist(server):
+    """Undo only the affected entries, even when sync compacted or rebuilt the list."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        photo = pixel((11, 54, 208))
+        owner.request("POST", owner.comments, {"comment": checklist(item("a", "Initial"))}, undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        writer.replace_list("</ul>", item("b", "Other") + "</ul>")
+        exchange(*peers)
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                body = peer.current_list()["comment"]
+                check('data-id="a"' not in body and body.count("Other") == 1, "undo lost a sibling or revived an item")
+
+        writer.replace_list("</ul>", item("c", "First", "Note") + "</ul>")
+        exchange(*peers)
+        writer.replace_list("First", "Draft", undo=True)
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        reviewer.replace_list("Note", "Peer note" + reviewer.upload(photo))
+        owner.replace_list("Other", "Revised")
+        exchange(*peers)
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        for peer in peers:
+            text = peer.current_list()["comment"]
+            check("Revised" in text and "First" in text and "Peer note" in text and "Draft" not in text,
+                  f"{peer.name}: undo lost an independent edit")
+            peer.check_image(text, photo)
+
+        owner.replace_list("</ul>", item("d", "New") + "</ul>", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        writer.replace_list("New", "Newer")
+        exchange(*peers)
+        owner.request("POST", "/tasktrace/undo", {"id": step}, status=409)
+        check("Newer" in owner.current_list()["comment"], "undo removed a peer's newer edit")
+
+        # A checklist emptied by an update is removed by sync. A later add
+        # has a different comment ID. The inverse must not create a second list.
+        writer.replace_list(writer.current_list()["comment"], checklist(), undo=True)
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        reviewer.post(checklist(item("fresh", "Fresh")))
+        exchange(*peers)
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        for peer in peers:
+            text = peer.current_list()["comment"]
+            check(all(text.count(f'data-id="{key}"') == 1 for key in ("b", "c", "d", "fresh")),
+                  f"{peer.name}: missing or duplicate item after restoring a compacted list")
+            peer.check_image(text, photo)
+
+
+def test_move_after_remote_parent_deletion(server):
+    """A personal move under a sibling must stay editable if its remote parent is deleted."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, reviewer = peers
+        sibling = owner.task("Sibling", owner.task_id)
+        owner.sync()
+        member.sync()
+        reviewer.sync()
+        mapping = owner.state["bindings"][0]["node_tasks"]
+        node, = [key for key, value in mapping.items() if value == sibling]
+        local = node_id(member, node)
+        old_parent = node_id(member, "child")
+        move_tree(member, local, old_parent)
+        exchange(*peers)
+        owner.request("DELETE", f'/tasks/{node_id(owner, "child")}', undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        leaf = member.task("Offline leaf", local)
+        member.request("PATCH", f"/tasks/{local}", {"title": "Offline rename"})
+        owner.sync()
+        member.sync()
+        exchange(*peers)
+        member.request("GET", f"/tasks/{old_parent}", status=404)
+        member.request("GET", f"/tasks/{leaf}")
+        move_tree(member, local, old_parent, status=404)
+        move_tree(member, local, 0)
+        target = member.request("POST", "/projects", {"title": "Another project"})["id"]
+        move_tree(member, local, 0, project=target)
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        for peer in peers:
+            parent = node_id(peer, node)
+            row = peer.request("GET", f"/tasks/{parent}")
+            check(row["title"] == "Offline rename", "rename lost on local move")
+            check(row["project_id"] == (target if peer is member else peer.project), "project changed")
+            with closing(sqlite3.connect(peer.database.as_uri() + "?mode=ro", uri=True)) as db:
+                rows = db.execute("SELECT other_task_id FROM task_relations WHERE task_id = ? "
+                                  "AND relation_kind = 'parenttask'", (parent,)).fetchall()
+                check(rows == ([] if peer is member else [(peer.task_id,)]), "personal parent leaked")
+                leaves = db.execute("SELECT t.id FROM tasks t JOIN task_relations r ON r.task_id = t.id "
+                                    "WHERE t.title = 'Offline leaf' AND t.deleted_at IS NULL AND t.project_id = ? "
+                                    "AND r.relation_kind = 'parenttask' AND r.other_task_id = ?",
+                                    (row["project_id"], parent)).fetchall()
+                check(len(leaves) == 1, "offline child lost, duplicated or detached")
+
+
+def test_incoming_task_preserves_local_schedule(server):
+    """Project shared state without treating it as a local completion or clearing personal fields."""
+    with clients(server, "bob") as (owner, member):
+        def read(peer):
+            return peer.request("GET", f"/tasks/{peer.task_id}")
+
+        def patch(peer, **fields):
+            peer.request("PATCH", f"/tasks/{peer.task_id}", fields)
+
+        def personal(task):
+            return {k: task[k] for k in ("reminders", "due_date", "start_date", "end_date", "repeat_mode",
+                                         "repeat_after", "priority", "hex_color", "is_favorite")} | {
+                "assignees": [user["id"] for user in task["assignees"] or []],
+            }
+
+        original = {}
+        for index, peer in enumerate((owner, member)):
+            day = f"2030-01-0{index + 3}"
+            rule = dict(weekdays=[1, 4], startDate=day, endDate="2030-01-31", time="09:00", times={"4": "16:00"})
+            patch(peer, start_date=day + "T11:00:00Z", end_date=day + "T13:00:00Z", due_date=day + "T12:00:00Z",
+                  repeat_mode=1 if peer is owner else 0, is_favorite=True, hex_color=("be3344", "46ac48")[index],
+                  assignees=[dict(id=read(peer)["created_by"]["id"])],
+                  reminders=[dict(reminder=day + "T01:00:00Z", repeat_rule=json.dumps(rule)),
+                             dict(reminder=day + "T11:00:00Z", relative_period=-3600, relative_to="due_date")])
+            state = personal(read(peer))
+            check(state["assignees"] and len(state["reminders"]) == 2 and state["is_favorite"], "local setup failed")
+            original[peer] = state
+
+        patch(member, title="Team edit")
+        patch(owner, description="Owner edit")
+        exchange(owner, member)
+        for status in ("to-do", "done", "hold"):
+            if status != "to-do":
+                patch(member, status=status)
+                member.sync()
+                owner.sync()
+                member.sync()
+            for peer in (owner, member):
+                task = read(peer)
+                check(task["title"] == "Team edit" and task["description"] == "Owner edit", "lost shared fields")
+                check(task["status"] == status and task["done"] == (status == "done"),
+                      f"{peer.name}: incoming state retriggered a local recurrence")
+                check(personal(task) == original[peer], f"{peer.name}: sync overwrote personal data at {status}")
+
+
 def test_parallel_task_patches(server):
     """The test and update of a task must see the same revision, including within one second."""
     with clients(server, "bob") as peers, ThreadPoolExecutor(max_workers=2) as pool:
@@ -5199,6 +5409,11 @@ def main():
         test_shared_note_photo_edits,
         test_shared_gallery_rounds,
         test_item_parallel_fields,
+        test_undo_task_paragraphs,
+        test_offline_edit_after_addition_undo,
+        test_undo_shared_checklist,
+        test_move_after_remote_parent_deletion,
+        test_incoming_task_preserves_local_schedule,
         test_parallel_task_patches,
         test_task_patch_during_incoming_sync,
         test_shared_editor_preconditions,

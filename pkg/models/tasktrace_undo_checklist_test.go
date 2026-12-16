@@ -1,0 +1,101 @@
+// Vikunja is a to-do list application to facilitate your life.
+// Copyright 2018-present Vikunja and contributors. All rights reserved.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package models
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestTaskTraceUndoChecklist(t *testing.T) {
+	const prefix = `<h3 data-tasktrace-comment-type="outstanding">TaskTrace outstanding</h3><ul>`
+	const first = `<li data-id="one" data-priority="1">First</li>`
+	const second = `<li data-id="two">Second</li>`
+	const third = `<li data-id="three">Third</li>`
+	const fourth = `<li data-id="four">Fourth</li>`
+	const renamed = `<li data-id="two">Edited</li>`
+	const later = `<li data-id="two">Newer</li>`
+	const progress = `<li data-id="two" data-progress="40" data-priority="2">Edited</li>`
+	list := func(body string) taskTraceUndoList {
+		t.Helper()
+		v, ok := taskTraceUndoListOf(prefix + body + "</ul>")
+		require.True(t, ok)
+		return v
+	}
+
+	t.Run("preserve new rows local priorities and simultaneous progress", func(t *testing.T) {
+		current := list(fourth + progress + third)
+		removed, err := current.reverse(list(first+second), list(renamed+third))
+		require.NoError(t, err)
+		require.Equal(t, []string{"three"}, removed)
+		require.Equal(t, []string{"four", "one", "two"}, current.order)
+		require.Equal(t, "1", current.priorities["one"])
+		require.Equal(t, "2", current.priorities["two"])
+		require.Contains(t, current.items["two"], "Second")
+		require.Contains(t, current.items["two"], `data-progress="40"`)
+	})
+	t.Run("protect later edits removals reuse and reordering", func(t *testing.T) {
+		for _, edits := range [][3]string{
+			{second, renamed, later},
+			{second, renamed, third},
+			{"", second, progress},
+			{second, "", later},
+			{first + second, second + first, second + first + third},
+		} {
+			current := list(edits[2])
+			_, err := current.reverse(list(edits[0]), list(edits[1]))
+			require.ErrorAs(t, err, new(ErrTaskTraceUndoConflict))
+		}
+	})
+	t.Run("keep ambiguous or mixed records on strict path", func(t *testing.T) {
+		for _, body := range []string{
+			prefix + first + first + "</ul>",
+			prefix + first + "</ul><p>Additional text</p>",
+			prefix + `<li data-id="two">Title<ul>` + second + "</ul></li></ul>",
+			prefix + "<li>Missing ID</li></ul>",
+			"<p>Progress</p>",
+		} {
+			_, ok := taskTraceUndoListOf(body)
+			require.False(t, ok)
+		}
+	})
+}
+
+func TestTaskTraceUndoIndependentText(t *testing.T) {
+	const picture = `<img src="/api/v1/tasks/7/attachments/3"/>`
+	const note = `<aside data-tasktrace-outstanding-note="true" hidden=""><p>One</p><p>Two</p></aside>`
+	const draft = `<aside data-tasktrace-outstanding-note="true" hidden=""><p>Draft</p><p>Two</p></aside>`
+	const other = `<aside data-tasktrace-outstanding-note="true" hidden=""><p>Draft</p><p>Revised</p></aside>`
+
+	got, ok := taskTraceUndoText("<p>One</p>", "<p>Draft</p>", "<p>Draft</p>"+picture, false)
+	require.True(t, ok)
+	require.Equal(t, "<p>One</p>"+picture, got)
+	got, ok = taskTraceUndoItemValue("Body"+note, "Body"+draft, "Body"+picture+other)
+	require.True(t, ok)
+	require.Contains(t, got, "Body"+picture)
+	require.Contains(t, got, "<p>One</p><p>Revised</p>")
+	got, ok = taskTraceUndoItemValue("Body", "Revised", "Revised"+picture)
+	require.True(t, ok)
+	require.Contains(t, got, "Body"+picture)
+	_, ok = taskTraceUndoText("<p>First</p>", "<p>Draft</p>", "<p>Other</p>", false)
+	require.False(t, ok)
+	_, ok = taskTraceUndoText("<p>First</p>", "<p>Draft</p>", "<p>Draft</p><p>tasktrace-team-attachment:test</p>", false)
+	require.False(t, ok)
+	_, ok = taskTraceUndoItemValue("Body"+note, "Body"+draft, "Body"+note)
+	require.False(t, ok)
+}

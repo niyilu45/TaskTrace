@@ -145,6 +145,12 @@ func (m *TaskTraceMove) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
 	}
 	for _, rel := range m.parents {
 		parent, err := GetTaskByIDSimple(s, rel.OtherTaskID)
+		// The owner may have deleted a task used as a parent only in this
+		// member's layout. Check write access to its local project before
+		// removing the stale link. A source or destination must still be live.
+		if IsErrTaskDoesNotExist(err) && m.localPlacement != nil && m.task.TaskTraceSharedParentID != nil {
+			parent, err = GetTaskSimple(s.Unscoped().Cols("id", "project_id"), &Task{ID: rel.OtherTaskID})
+		}
 		if err != nil {
 			return false, err
 		}
