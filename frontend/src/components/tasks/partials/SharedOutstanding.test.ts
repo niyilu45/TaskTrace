@@ -58,6 +58,15 @@ async function click(label: string) {
 	await flushPromises()
 }
 
+async function refreshItem() {
+	vi.useFakeTimers()
+	vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+	publishTasktraceTaskChanges([{task_id: 42, project_id: 0}])
+	await vi.advanceTimersByTimeAsync(400)
+	vi.useRealTimers()
+	await flushPromises()
+}
+
 async function startNew() {
 	await click('新增遗留事项')
 }
@@ -424,6 +433,100 @@ describe('outstanding item images', () => {
 		expect(history[0].comment.match(/<img /g)).toHaveLength(2)
 	})
 
+	it.each(['sync', 'cache'])('keeps my title and accepts a newer note, photo and priority after %s', async source => {
+		autoSaveSettings.enabled = source === 'cache'
+		history = [{id: 1, comment: shared('<li data-id="first"><p>Title</p><aside data-tasktrace-outstanding-note="true" hidden><p>Old</p></aside></li>')}]
+		await open()
+		await click('编辑')
+		await wrapper.get('textarea').setValue('My title')
+		history[0].comment = shared('<li data-id="first" data-priority="2"><p>Title</p><img src="/api/v1/tasks/42/attachments/9"><aside data-tasktrace-outstanding-note="true" hidden><p>From Bob</p></aside></li>')
+		if (source === 'cache') {
+			wrapper.unmount()
+			await flushPromises()
+			vi.mocked(readTaskTraceDraft).mockResolvedValueOnce(vi.mocked(writeTaskTraceDraft).mock.calls[0][3])
+			await open()
+			await click('编辑')
+		} else {
+			await refreshItem()
+		}
+		await click('查看/编辑遗留事项备注')
+		expect(wrapper.get('textarea').element.value).toBe('My title')
+		expect(wrapper.get<HTMLTextAreaElement>('.mock-note-editor').element.value).toBe('<p>From Bob</p>')
+		expect(wrapper.get<HTMLSelectElement>('.outstanding-priority-select').element.value).toBe('2')
+		expect(wrapper.get('.outstanding-images img').attributes('src')).toBe('blob:attachment-9')
+		await wrapper.get('.mock-note-editor').setValue('<p>From Bob and me</p>')
+		await click('保存修改')
+		expect(history[0].comment).toContain('My title')
+		expect(history[0].comment).toContain('From Bob and me')
+		expect(history[0].comment).toContain('attachments/9')
+	})
+
+	it('keeps the old baseline for a disputed note as other fields refresh', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first"><p>Title</p><aside data-tasktrace-outstanding-note="true" hidden><p>Old</p></aside></li>')}]
+		await open()
+		await click('编辑')
+		await click('查看/编辑遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>My note</p>')
+		history[0].comment = shared('<li data-id="first"><p>Bob title</p><aside data-tasktrace-outstanding-note="true" hidden><p>Bob note</p></aside></li>')
+		await refreshItem()
+		expect(wrapper.get('textarea').element.value).toBe('Bob title')
+		expect(wrapper.get<HTMLTextAreaElement>('.mock-note-editor').element.value).toBe('<p>My note</p>')
+		await click('保存修改')
+		expect(update).not.toHaveBeenCalled()
+		expect(wrapper.get('[role="alert"]').text()).toContain('同一内容')
+		expect(history[0].comment).toContain('Bob note')
+	})
+
+	it('does not rewrite untouched native line breaks or image positions on a no-op or note-only save', async () => {
+		const body = '<p><br>前<img src="/api/v1/tasks/42/attachments/8" alt="示意图">后<br></p>'
+		history = [{id: 1, comment: shared('<li data-id="first">' + body + '</li>')}]
+		await open()
+		await click('编辑')
+		await click('保存修改')
+		expect(update).not.toHaveBeenCalled()
+		await click('编辑')
+		await click('添加遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>New note</p>')
+		await click('保存修改')
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain(body)
+		expect(history[0].comment).toContain('New note')
+	})
+
+	it('retains unsaved picture edits while a sync replaces the untouched title and note', async () => {
+		const oldPicture = '<p><img src="/api/v1/tasks/42/attachments/7"></p>'
+		const keep = '<img src="/api/v1/tasks/42/attachments/8" alt="位置不变">'
+		history = [{id: 1, comment: shared(`<li data-id="first"><p>Original${keep}</p>${oldPicture}</li>`)}]
+		await open()
+		await click('编辑')
+		await click('移除图片 2')
+		await paste('new.png')
+		const title = `<p><br>Updated${keep}title<br></p>`
+		history[0].comment = shared(`<li data-id="first">${title}${oldPicture}<aside data-tasktrace-outstanding-note="true" hidden><p>Other note</p></aside></li>`)
+		await refreshItem()
+		expect(wrapper.get('textarea').element.value).toBe('Updatedtitle')
+		expect(wrapper.findAll('.outstanding-images img').map(image => image.attributes('src'))).toEqual(['blob:attachment-8', 'blob:new.png'])
+		await click('保存修改')
+		expect(upload).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain(title)
+		expect(history[0].comment).not.toContain('attachments/7')
+		expect(history[0].comment).toContain('attachments/1')
+		expect(history[0].comment).toContain('Other note')
+	})
+
+	it('preserves a competing title exactly when I save only a note before the refresh arrives', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first">Initial</li>')}]
+		await open()
+		await click('编辑')
+		await click('添加遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>My note</p>')
+		const body = '<p><br>New<br><br>Title<br></p><img src="/api/v1/tasks/42/attachments/9">'
+		history[0].comment = shared('<li data-id="first">' + body + '</li>')
+		await click('保存修改')
+		expect(history[0].comment).toContain(body)
+		expect(history[0].comment).toContain('My note')
+	})
+
 	it('merges non-overlapping changes to the same item from another window', async () => {
 		history = [{id: 1, comment: shared('<li data-id="first" data-priority="5"><p>Original</p><aside data-tasktrace-outstanding-note="true" hidden><p>Old note</p></aside></li>')}]
 		await open()
@@ -568,6 +671,40 @@ describe('outstanding item images', () => {
 		await click('添加遗留事项')
 		expect(upload).toHaveBeenCalledTimes(1)
 		expect(history[0].comment).toContain('attachments/1')
+		expect(history[0].comment).not.toContain('data-id="first"')
+		expect(history[0].comment).toMatch(/data-id="[a-zA-Z0-9-]+"/)
+	})
+
+	it('keeps an unverified legacy note out of the current shared item until reviewed', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first"><p>Current</p><aside data-tasktrace-outstanding-note="true" hidden><p>Team note</p></aside></li>')}]
+		await open()
+		vi.mocked(readTaskTraceDraft).mockResolvedValueOnce({text: 'Cached', note: '<p>Old note</p>', images: [], itemId: 'first'})
+		await click('编辑')
+		await wrapper.get('textarea').setValue('My newer title')
+		await click('保存修改')
+		expect(update).not.toHaveBeenCalled()
+		expect(wrapper.get('[role="alert"]').text()).toContain('缺少编辑前的记录')
+		await click('另存为新遗留事项')
+		await click('添加遗留事项')
+		const html = history[0].comment
+		expect(html.match(/data-id="first"/g)).toHaveLength(1)
+		expect(html.match(/<li /g)).toHaveLength(2)
+		expect(html).toContain('Team note')
+		expect(html).toContain('Old note')
+		expect(html).toContain('My newer title')
+	})
+
+	it('does not bypass a newer edit when confirming an old draft', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first">Original</li>')}]
+		await open()
+		vi.mocked(readTaskTraceDraft).mockResolvedValueOnce({text: 'Cached', images: [], itemId: 'first'})
+		await click('编辑')
+		await click('已核对，允许保存')
+		history[0].comment = shared('<li data-id="first">Changed during review</li>')
+		await click('保存修改')
+		expect(update).not.toHaveBeenCalled()
+		expect(wrapper.get('[role="alert"]').text()).toContain('同一内容')
+		expect(wrapper.get('textarea').element.value).toBe('Cached')
 	})
 
 	it('does not leak a disabled image paste to the parent form', async () => {

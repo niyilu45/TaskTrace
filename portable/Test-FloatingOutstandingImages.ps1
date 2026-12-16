@@ -26,7 +26,59 @@ internal sealed partial class FloatingWindow {
     static string Picture(Color color){using(var bitmap=new Bitmap(8,8)){using(var graphics=Graphics.FromImage(bitmap))graphics.Clear(color);using(var stream=new MemoryStream()){bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);return "data:image/png;base64,"+Convert.ToBase64String(stream.ToArray());}}}
     List<GalleryImage> Images(string body,string note=null){var images=new List<GalleryImage>();CollectImages(images,body,"正文");CollectImages(images,note,"备注");return images;}
     void Row(TreeNode node,int count,string message){Require(node.Text.Contains("遗留事项正文")&&!node.Text.Contains("仅在编辑窗可见的备注"),message+": note text leaked into the floating row");Require(count==0?!Regex.IsMatch(node.Text,@"\d+ 张图片"):node.Text.Contains(count+" 张图片"),message+": wrong picture count in row: "+node.Text.Trim());Require(tasks.SimpleImageAvailable(node)==(count>0),message+": picture link availability disagreed with count");var state=(OutstandingLeaf)node.Tag;Require(node.Text.Contains("(注)")==HasOutstandingNote(state.NoteHtml),message+": note indicator was missing or stale");Require(OutstandingImageCount(state)==count && Images(OutstandingImageHtml(state)).Count==count,message+": clicked gallery payload disagreed with the row count");node.EnsureVisible();tasks.Refresh();Require(tasks.SimpleImageBounds(node).IsEmpty==(count==0),message+": picture link bounds were missing/stale");}
+    void OutstandingConcurrencyCases(){
+        const string img="<img src='/api/v1/tasks/42/attachments/3'>";
+        var basis=new PendingItem{Id="mine",Html="<p>A</p>",NoteHtml="<p>first</p><p>second</p>",Priority=7,Completion=20,RepeatRule="mo"};
+        var mine=basis.Copy();mine.Html="<p>B</p>";
+        var other=basis.Copy();other.Html+=img;other.NoteHtml+=img;other.Priority=3;other.Completion=70;other.Done=true;other.CompletedAt="2026-12-17";other.RepeatRule="tu";
+        Func<PendingItem,PendingItem,PendingItem> merge=(a,b)=>MergeOutstandingEdits(new List<PendingItem>{basis},new List<PendingItem>{a},new List<PendingItem>{b}).Single();
+        foreach(var saved in new[]{merge(mine,other),merge(other,mine)}){
+            Require(saved.Html=="<p>B</p>"+img && saved.NoteHtml==other.NoteHtml && saved.Done && saved.CompletedAt==other.CompletedAt &&
+                saved.Priority==3 && saved.Completion==70 && saved.RepeatRule=="tu","Title edit replaced an independent field or a picture");
+        }
+        var wrapped=basis.Copy();wrapped.Html+="<p>"+img+"</p>";
+        Require(OutstandingEditorText(wrapped.Html)=="A" && OutstandingImagesHtml(wrapped.Html)=="<p>"+img+"</p>" &&
+            merge(mine,wrapped).Html=="<p>B</p><p>"+img+"</p>","Native image-only paragraphs were mistaken for a title edit");
+        var committed=merge(mine,wrapped);
+        Require(SameOutstandingItem(merge(mine,committed),committed) && SameOutstandingItem(merge(wrapped,committed),committed),
+            "Retry after committed title/picture merge conflicted or duplicated a field");
+        var mineNote=basis.Copy();mineNote.NoteHtml="<p>mine</p><p>second</p>";
+        Require(merge(mineNote,other).NoteHtml==mineNote.NoteHtml+img,"Appending an image and editing text conflicted");
+        var otherNote=basis.Copy();otherNote.NoteHtml="<p>first</p><p>theirs</p>";
+        Require(merge(mineNote,otherNote).NoteHtml=="<p>mine</p><p>theirs</p>","Independent note paragraphs did not merge");
+        otherNote.NoteHtml="<p>first"+img+"</p><p>second</p>";
+        Require(merge(mineNote,otherNote).NoteHtml=="<p>mine"+img+"</p><p>second</p>","Inline paragraph edge image was lost");
+        foreach(string ambiguous in new[]{"<p>other</p><p>second</p>","<p>fi"+img+"rst</p><p>second</p>","<p>second</p><p>first</p>"}){
+            otherNote.NoteHtml=ambiguous;bool blocked=false;
+            try{merge(mineNote,otherNote);}catch(Exception){blocked=true;}
+            Require(blocked,"Ambiguous overlap was silently resolved");
+        }
+        foreach(bool completion in new[]{true,false}){
+            var updated=basis.Copy();if(completion)updated.Completion=80;else updated.RepeatRule="fr";
+            bool first=false,second=false;
+            try{CheckOutstandingDeletion(basis,updated);}catch(Exception){first=true;}
+            try{MergeOutstandingEdits(new List<PendingItem>{basis},new List<PendingItem>(),new List<PendingItem>{updated});}catch(Exception){second=true;}
+            Require(first && second,"Deleting a modified completion or repeat rule did not conflict on both reads");
+        }
+        Console.WriteLine("PASS concurrent titles, pictures, per-paragraph notes, completion, priority, reminders and cautious deletion on both reads.");
+        var cached=new OutstandingDraftCache{Text="B",NoteHtml=basis.NoteHtml,Original=basis,Priority=7,Appearance="",OriginalAppearance=""};
+        WriteDraftCache("outstanding",42,"mine",cached);
+        var restored=ReadDraftCache<OutstandingDraftCache>("outstanding",42,"mine");
+        Require(restored!=null && RebaseOutstandingDraft(restored,other,other.NoteHtml,"blue") && restored.Text=="B" &&
+            restored.NoteHtml==other.NoteHtml && restored.Priority==3 && restored.Appearance=="blue","Restoring title-only draft replaced a new note image or local setting");
+        var noteOnly=new OutstandingDraftCache{Original=basis,Text="A",Priority=7,NoteChanged=true,NoteHtml=mineNote.NoteHtml};
+        Require(RebaseOutstandingDraft(noteOnly,mine,mine.NoteHtml,null) && noteOnly.Text=="B" && noteOnly.NoteHtml==mineNote.NoteHtml,"Restoring note-only draft replaced a changed title");
+        Require(!RebaseOutstandingDraft(new OutstandingDraftCache{Text="stale"},other,other.NoteHtml,""),"Legacy cache without a baseline overwrote a saved item");
+        Require(!RebaseOutstandingDraft(new OutstandingDraftCache{Original=basis,Text="A",Priority=7,NoteChanged=true,NoteHtml=mineNote.NoteHtml},other,other.NoteHtml,null),"Concurrent note edits in a cached draft were ignored");
+        Require(!RebaseOutstandingDraft(new OutstandingDraftCache{Original=basis,Text="A",Priority=7,RemoveExistingImages=true},other,other.NoteHtml,null),"Cached picture removal was applied to new pictures");
+        Console.WriteLine("PASS persisted outstanding drafts retain live values of unchanged fields and protect stale or overlapping changes.");
+    }
     internal async Task OutstandingImageCases(OutstandingImageHandler handler){
+        OutstandingConcurrencyCases();
+        var retryPictures=new List<PastedImage>{new PastedImage{Id=3}};
+        string firstUpload=await UploadOutstandingPictures(42,retryPictures);
+        Require(firstUpload.Contains("attachments/3") && await UploadOutstandingPictures(42,retryPictures,firstUpload)=="",
+            "Retry appended an already committed gallery picture");
         string first=Picture(Color.Red),second=Picture(Color.Blue);
         var rootNode=new TreeNode("任务"){Tag=42L};tasks.Nodes.Add(rootNode);rootNode.Expand();
         var item=new PendingItem{Id="notes",Html="<p>遗留事项正文</p>",NoteHtml="<p>仅在编辑窗可见的备注</p><img src='"+first+"'><img src='"+second+"'>",Priority=7};

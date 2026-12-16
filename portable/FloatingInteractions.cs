@@ -419,16 +419,25 @@ internal sealed partial class FloatingWindow {
         }catch(Exception e){Error(e);}finally{SetBusy(false);timer.Start();}
     }
 
-    async Task<string> UploadOutstandingPictures(long id,List<PastedImage> pictures){
+    async Task<string> UploadOutstandingPictures(long id,List<PastedImage> pictures,string existingBody=null){
+        if(pictures.Count==0)return "";
+        var retained=new HashSet<string>(ProgressEditorImageKeys(existingBody).Select(AttachmentPath),StringComparer.Ordinal);
         var tags=new List<string>();
         foreach(var picture in pictures){
             if(picture.Id==0)
                 picture.Id=await UploadEditorFile(id,picture.Bytes,"outstanding-"+Guid.NewGuid().ToString("N")+".png","image/png");
+            if(!retained.Add("/api/v2/tasks/"+id+"/attachments/"+picture.Id))continue;
             tags.Add("<p><img src=\"/api/v1/tasks/"+id+"/attachments/"+picture.Id+"\" alt=\"遗留事项图片\"></p>");
         }
         return String.Join("",tags);
     }
-    sealed class OutstandingDraftCache {public string Text,NoteHtml,DraftId,Appearance;public int Priority;public bool RemoveExistingImages;public List<PastedImage> Pictures;}
+    sealed class OutstandingDraftCache {
+        public string Text,NoteHtml,DraftId,Appearance,OriginalAppearance;
+        public int Priority;
+        public bool RemoveExistingImages,NoteChanged;
+        public List<PastedImage> Pictures;
+        public PendingItem Original;
+    }
     static List<string> ProgressEditorImageKeys(string html) {
         return Regex.Matches(html??"",@"<img\b[^>]*>",RegexOptions.IgnoreCase).Cast<Match>().Select(match=>ReferenceAttribute(match.Value,"data-tasktrace-src")??ReferenceAttribute(match.Value,"data-src")??ReferenceAttribute(match.Value,"src")??"").ToList();
     }
@@ -449,7 +458,7 @@ internal sealed partial class FloatingWindow {
         return SameProgressEditorContent(normalizeEmpty(left),normalizeEmpty(right));
     }
     static string OutstandingEditorText(string html) {
-        string source=Regex.Replace(html??"",@"<img\b[^>]*>","",RegexOptions.IgnoreCase);
+        string source=OutstandingGalleryTag.Replace(html??"","");
         var paragraph=Regex.Match(source,@"^\s*<p(?:\s[^>]*)?>(?<body>[\s\S]*)</p\s*>\s*$",RegexOptions.IgnoreCase);
         if(paragraph.Success && !Regex.IsMatch(paragraph.Groups["body"].Value,@"</?p\b",RegexOptions.IgnoreCase))source=paragraph.Groups["body"].Value;
         else return Plain(source);
@@ -462,7 +471,7 @@ internal sealed partial class FloatingWindow {
         return text==""?"":"<p>"+WebUtility.HtmlEncode(text).Replace("\n","<br>")+"</p>";
     }
     static string OutstandingImagesHtml(string html) {
-        return String.Join("",Regex.Matches(html??"",@"<img\b[^>]*>",RegexOptions.IgnoreCase).Cast<Match>().Select(match=>match.Value));
+        return String.Join("",OutstandingGalleryTag.Matches(html??"").Cast<Match>().Select(match=>match.Value));
     }
     async void ShowOutstanding(long id,bool nested=false){ await EditOutstanding(id,nested,false); }
     async void ShowOutstandingItem(long id,string itemId){ await EditOutstanding(id,false,false,itemId); }
@@ -494,8 +503,10 @@ internal sealed partial class FloatingWindow {
                 var modeRow=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Margin=Padding.Empty};modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));modeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,112));modeRow.RowStyles.Add(new RowStyle(SizeType.Percent,100));modeRow.Controls.Add(mode,0,0);modeRow.Controls.Add(bulk,1,0);
                 layout.Controls.Add(list);layout.Controls.Add(modeRow);layout.Controls.Add(input);layout.Controls.Add(priorityRow);layout.Controls.Add(notePopout.CreateHeader("遗留事项备注 · 支持粘贴图片、双击查看大图。"));layout.Controls.Add(noteEditor);layout.Controls.Add(previews);layout.Controls.Add(buttons);layout.Controls.Add(feedback);dialog.Controls.Add(layout);
                 var uploadedNoteFiles=new Dictionary<string,long>();
-                string lastSubmittedNote=null;
-                var pictures=new List<PastedImage>();string editingId=null,originalText="",originalHtml="",originalNoteHtml="",originalNoteEditorHtml="",originalCompletedAt=null,originalReminderAt=null,originalAppearance="",draftId=Guid.NewGuid().ToString(),lastCached="";int originalPriority=defaultPriority,originalNoteVersion=0,editorRevision=0;bool originalDone=false,writing=false,loading=false,removeExistingImages=false,noteDraftRestored=false,updateDiscarded=false;
+                PendingItem openedItem=null;
+                bool unverifiedDraft=false;
+                const string draftWarning="无法确认草稿与最新记录是否冲突。输入已保留，请另存为新事项，或放弃草稿后重新编辑。";
+                var pictures=new List<PastedImage>();string editingId=null,originalText="",originalHtml="",originalNoteHtml="",originalNoteEditorHtml="",originalAppearance="",draftId=Guid.NewGuid().ToString(),lastCached="";int originalPriority=defaultPriority,originalNoteVersion=0,editorRevision=0;bool writing=false,loading=false,removeExistingImages=false,noteDraftRestored=false,updateDiscarded=false;
                 Action disposePreviews=delegate{ClearImageThumbnails(previews);};
                 Action renderPreviews=null;renderPreviews=delegate{
                     disposePreviews();
@@ -512,7 +523,11 @@ internal sealed partial class FloatingWindow {
                 Func<bool> dirty=delegate{return !updateDiscarded && (input.Text!=originalText || noteDirty() || priority.SelectedIndex!=originalPriority || SelectedAppearance(appearance)!=originalAppearance || pictures.Count>0 || removeExistingImages);};
                 Func<string> draftKey=delegate{return editingId??"new";};
                 Func<string> draftSnapshot=delegate{return json.Serialize(new{text=input.Text,note=noteEditor.Html,priority=priority.SelectedIndex,appearance=SelectedAppearance(appearance),pictures=pictures.Count,remove=removeExistingImages,draft=draftId});};
-                Action cacheOutstanding=delegate{if(!dirty())return;string current=draftSnapshot();if(current==lastCached)return;WriteDraftCache("outstanding",id,draftKey(),new OutstandingDraftCache{Text=input.Text,NoteHtml=noteEditor.Html,DraftId=draftId,Priority=priority.SelectedIndex,Appearance=SelectedAppearance(appearance),RemoveExistingImages=removeExistingImages,Pictures=new List<PastedImage>(pictures)});lastCached=current;feedback.Text="草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。";};
+                Action cacheOutstanding=delegate{if(!dirty())return;string current=draftSnapshot();if(current==lastCached)return;WriteDraftCache("outstanding",id,draftKey(),new OutstandingDraftCache{
+                    Text=input.Text,NoteHtml=noteEditor.Html,DraftId=draftId,Priority=priority.SelectedIndex,
+                    Appearance=SelectedAppearance(appearance),RemoveExistingImages=removeExistingImages,Pictures=new List<PastedImage>(pictures),
+                    Original=unverifiedDraft?null:openedItem,OriginalAppearance=originalAppearance,NoteChanged=noteDirty()
+                });lastCached=current;feedback.Text="草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。";};
                 Func<bool> mayDiscard=delegate{
                     if(!dirty()){DeleteDraftCache("outstanding",id,draftKey());return true;}
                     if(MessageBox.Show(dialog,"当前修改尚未保存，是否放弃？\r\n\r\n放弃后再次打开会显示最近一次正式保存的内容。","遗留事项",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return false;
@@ -535,16 +550,14 @@ internal sealed partial class FloatingWindow {
                     lockEntry(true);
                     try {
                         uploadedNoteFiles.Clear();
-                        lastSubmittedNote=null;
+                        openedItem=item==null?null:item.Copy();
+                        unverifiedDraft=false;
                         editingId=item==null?null:item.Id;
                         draftId=Guid.NewGuid().ToString();
                         originalHtml=item==null?"":item.Html;
                         originalNoteHtml=item==null?"":item.NoteHtml??"";
                         originalPriority=item==null?defaultPriority:item.Priority;
                         originalAppearance=item==null?"":LocalOutstandingAppearance(id,item.Id);
-                        originalDone=item!=null && item.Done;
-                        originalCompletedAt=item==null?null:item.CompletedAt;
-                        originalReminderAt=item==null?null:item.ReminderAt;
                         originalText=OutstandingEditorText(originalHtml);
                         input.Text=originalText;
                         noteEditor.Html=preparedNote??await PrepareOutstandingNoteEditorHtml(id,originalNoteHtml);
@@ -562,6 +575,7 @@ internal sealed partial class FloatingWindow {
                         lastCached="";
                         var cached=restoreDraft?ReadDraftCache<OutstandingDraftCache>("outstanding",id,draftKey()):null;
                         if(cached!=null) {
+                            bool safeDraft=RebaseOutstandingDraft(cached,item,originalNoteEditorHtml,originalAppearance);
                             string cachedText=cached.Text??"";
                             string cachedNote=cached.NoteHtml??originalNoteEditorHtml;
                             string cachedAppearance=NormalizeAppearance(cached.Appearance??"");
@@ -588,7 +602,9 @@ internal sealed partial class FloatingWindow {
                                 pictures=cachedPictures;
                                 removeExistingImages=cached.RemoveExistingImages;
                                 lastCached=draftSnapshot();
-                                feedback.Text="已恢复 .cache 中的草稿，内容尚未保存；点击保存后才会正式提交。";
+                                unverifiedDraft=!safeDraft;
+                                recover.Visible=unverifiedDraft;
+                                feedback.Text=unverifiedDraft?draftWarning:"已恢复 .cache 中的草稿，内容尚未保存；点击保存后才会正式提交。";
                             }
                         }
                         renderPreviews();
@@ -640,7 +656,7 @@ internal sealed partial class FloatingWindow {
                 };
                 fresh.Click+=async delegate{if(writing || !mayDiscard())return;loading=true;list.ClearSelected();loading=false;await edit(null);input.Focus();};
                 editParent.Click+=delegate{if(writing || !mayDiscard())return;editParentRequested=true;dialog.Close();};
-                recover.Click+=delegate{if(writing || !editorEntry.ChangeKey(FloatingEditorWindows.OutstandingKey(id,null)))return;editingId=null;draftId=Guid.NewGuid().ToString();originalHtml="";originalNoteHtml="";originalText="";originalNoteEditorHtml="";originalCompletedAt=null;originalReminderAt=null;originalDone=false;originalPriority=defaultPriority;originalAppearance="";priority.SelectedIndex=defaultPriority;SelectAppearance(appearance,"");removeExistingImages=false;save.Text="添加一条";mode.Text="遗留事项内容 · 另存为新事项（输入、备注和待保存图片已保留）";recover.Visible=false;loading=true;list.ClearSelected();loading=false;renderPreviews();};
+                recover.Click+=delegate{if(writing || !editorEntry.ChangeKey(FloatingEditorWindows.OutstandingKey(id,null)))return;editingId=null;draftId=Guid.NewGuid().ToString();originalHtml="";originalNoteHtml="";originalText="";originalNoteEditorHtml="";openedItem=null;unverifiedDraft=false;noteDraftRestored=true;originalPriority=defaultPriority;originalAppearance="";priority.SelectedIndex=defaultPriority;SelectAppearance(appearance,"");removeExistingImages=false;save.Text="添加一条";mode.Text="遗留事项内容 · 另存为新事项（输入、备注和待保存图片已保留）";recover.Visible=false;loading=true;list.ClearSelected();loading=false;renderPreviews();};
                 clearImages.Click+=delegate{removeExistingImages=true;renderPreviews();feedback.Text="内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。";};
                 files.Click+=delegate{if(writing)return;using(var picker=new OpenFileDialog{Filter="图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件|*.*",Multiselect=true}){if(picker.ShowDialog(dialog)!=DialogResult.OK)return;foreach(string path in picker.FileNames)try{using(var image=Image.FromFile(path))using(var stream=new MemoryStream()){image.Save(stream,System.Drawing.Imaging.ImageFormat.Png);pictures.Add(new PastedImage{Bytes=stream.ToArray()});}}catch{feedback.Text="部分文件无法读取，请选择 PNG、JPG、BMP 或 GIF 图片。";}renderPreviews();}};
                 gallery.Click+=async delegate{
@@ -651,6 +667,7 @@ internal sealed partial class FloatingWindow {
                 reminder.Click+=async delegate{if(writing||editingId==null)return;if(dirty()){feedback.Text="请先保存当前内容，再设置提醒。";return;}string selectedId=editingId;reminder.Enabled=false;try{if(await ShowReminderEditor(id,selectedId,dialog)){shared=ReadShared(await ReadHistory(id));render();var selected=shared.Items.FirstOrDefault(item=>item.Id==selectedId);if(selected!=null){loading=true;list.SelectedItem=selected;loading=false;await edit(selected);}feedback.Text="提醒已保存，并已同步到网页模式。";}}catch(Exception e){feedback.Text="提醒未保存："+e.Message;}finally{if(!dialog.IsDisposed)reminder.Enabled=editingId!=null;}};
                 Func<bool,Task<bool>> write=async delegate(bool deleting){
                     if(loading || writing || (deleting && editingId==null))return false;
+                    if(unverifiedDraft){feedback.Text=draftWarning;recover.Visible=true;return false;}
                     if(!deleting && String.IsNullOrWhiteSpace(input.Text) && pictures.Count==0 && (removeExistingImages || !Regex.IsMatch(originalHtml,@"<img\b",RegexOptions.IgnoreCase))){feedback.Text="请输入内容或添加图片。";return false;}
 
                     editorRevision++;
@@ -665,7 +682,14 @@ internal sealed partial class FloatingWindow {
                         bool priorityChanged=priority.SelectedIndex!=originalPriority;
                         bool appearanceChanged=SelectedAppearance(appearance)!=originalAppearance;
                         if(!deleting && editingId!=null && !textChanged && !noteChanged && pictures.Count==0 && !removeExistingImages){
-                            if(priorityChanged){await SavePersonalPriority(id,priority.SelectedIndex,editingId);originalPriority=priority.SelectedIndex;var local=shared.Items.FirstOrDefault(item=>item.Id==editingId);if(local!=null)local.Priority=originalPriority;}
+                            if(priorityChanged){
+                                var latest=ReadShared(await ReadHistory(id)).Items.FirstOrDefault(item=>item.Id==editingId);
+                                if(latest==null)throw new Exception("这条事项已被移动或移除，请刷新后重试。");
+                                int selected=MergeOutstandingField(originalPriority,priority.SelectedIndex,latest.Priority);
+                                if(selected!=latest.Priority)await SavePersonalPriority(id,selected,editingId);
+                                originalPriority=openedItem.Priority=selected;
+                                var local=shared.Items.FirstOrDefault(item=>item.Id==editingId);if(local!=null)local.Priority=originalPriority;
+                            }
                             if(appearanceChanged){SetLocalOutstandingAppearance(id,editingId,SelectedAppearance(appearance));originalAppearance=SelectedAppearance(appearance);}
                             DeleteDraftCache("outstanding",id,savedDraftKey);render();loading=true;list.SelectedItem=shared.Items.FirstOrDefault(item=>item.Id==editingId);loading=false;feedback.Text="本机优先级和背景色已保存，不会同步给协作成员。";return true;
                         }
@@ -673,10 +697,11 @@ internal sealed partial class FloatingWindow {
                         if(editingId!=null && existing==null)throw new Exception("这条事项已被移动或移除；输入已保留，请重新读取后添加。");
                         if(existing!=null){
                             bool sameText=OutstandingEditorText(existing.Html)==originalText,sameNote=SameProgressEditorContent(existing.NoteHtml,originalNoteHtml),sameImages=ProgressEditorImageKeys(existing.Html).SequenceEqual(ProgressEditorImageKeys(originalHtml),StringComparer.Ordinal),samePriority=existing.Priority==originalPriority;
-                            if(deleting && (!sameText || !sameNote || !sameImages || !samePriority || existing.Done!=originalDone || existing.CompletedAt!=originalCompletedAt || existing.ReminderAt!=originalReminderAt))throw new Exception("这条事项本身已在其他窗口修改。输入已保留，请重新读取后再删除。");
+                            if(deleting)CheckOutstandingDeletion(openedItem,existing);
                             if(textChanged && !sameText && OutstandingEditorText(existing.Html)!=OutstandingEditorText(OutstandingTextHtml(input.Text)))throw new Exception("这条事项的名称已在其他窗口修改。输入已保留，请重新读取后合并。");
-                            if(noteChanged && !sameNote && !SameProgressEditorContent(existing.NoteHtml,noteEditor.Html) &&
-                                (lastSubmittedNote==null || !SameProgressEditorContent(existing.NoteHtml,lastSubmittedNote)))throw new Exception("这条事项的备注已在其他窗口修改。输入已保留，请重新读取后合并。");
+                            // Reject ambiguous edits before uploading any new pictures.
+                            if(!deleting && noteChanged && !sameNote && uploadedNoteFiles.Count==0)
+                                MergeOutstandingHtml(originalNoteHtml,noteEditor.Html,existing.NoteHtml);
                             if(priorityChanged && !samePriority && existing.Priority!=priority.SelectedIndex)throw new Exception("这条事项的优先级已在其他窗口修改。输入已保留，请重新读取后合并。");
                             if(removeExistingImages && !sameImages && ProgressEditorImageKeys(existing.Html).Count>0)throw new Exception("这条事项的图片已在其他窗口修改。输入已保留，请重新读取后合并。");
                         }
@@ -684,18 +709,18 @@ internal sealed partial class FloatingWindow {
                         else{
                             string latestHtml=existing==null?originalHtml:existing.Html??"";
                             string body=textChanged?OutstandingTextHtml(input.Text)+OutstandingImagesHtml(latestHtml):latestHtml;
-                            if(removeExistingImages)body=Regex.Replace(body,@"<img\b[^>]*>","",RegexOptions.IgnoreCase);
-                            string uploaded=await UploadOutstandingPictures(id,pictures);body+=uploaded;
+                            if(removeExistingImages)body=OutstandingGalleryTag.Replace(body,"");
+                            string uploaded=await UploadOutstandingPictures(id,pictures,body);body+=uploaded;
                             string savedNote=existing==null?originalNoteHtml:existing.NoteHtml??"";
                             if(noteChanged) {
-                                savedNote=await PersistOutstandingNoteEditorImages(id,noteEditor.Html,uploadedNoteFiles);
-                                lastSubmittedNote=savedNote;
+                                string proposedNote=await PersistOutstandingNoteEditorImages(id,noteEditor.Html,uploadedNoteFiles);
+                                savedNote=MergeOutstandingHtml(originalNoteHtml,proposedNote,savedNote);
                             }
                             if(existing==null)current.Items.Add(new PendingItem{Id=draftId,Html=body,NoteHtml=savedNote,Priority=priority.SelectedIndex});else{existing.Html=body;existing.NoteHtml=savedNote;if(priorityChanged)existing.Priority=priority.SelectedIndex;}
                         }
                         // The saved list already contains the priority. The separate priority API
                         // is only needed for priority-only changes without a content write.
-                        await WriteShared(id,current);persisted=true;uploadedNoteFiles.Clear();lastSubmittedNote=null;
+                        await WriteShared(id,current);persisted=true;uploadedNoteFiles.Clear();
                         // Commit editor baselines before optional image/view reads.
                         originalText=input.Text;originalNoteEditorHtml=noteEditor.Html;originalNoteVersion=noteEditor.ChangeVersion;noteDraftRestored=false;
                         originalPriority=priority.SelectedIndex;pictures.Clear();removeExistingImages=false;

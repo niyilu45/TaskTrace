@@ -96,7 +96,7 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		before, after teamItemParts
 	}
 	var edits []edit
-	hasNoteBases := true
+	knownBases := [itemFields]bool{itemBody: true, itemNote: true}
 	var disputed [itemFields]bool
 	var concurrent [itemFields]bool
 	for _, snapshot := range snapshots {
@@ -114,8 +114,12 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		}
 		before := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(previous, base)))
 		after := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(current, base)))
-		if snapshot.Base[node].inferred && before.fields[itemNote] != after.fields[itemNote] {
-			hasNoteBases = false
+		if snapshot.Base[node].inferred {
+			for _, part := range []int{itemBody, itemNote} {
+				if before.fields[part] != after.fields[part] {
+					knownBases[part] = false
+				}
+			}
 		}
 		edits = append(edits, edit{snapshot.Actor, before, after})
 		for i, value := range after.fields {
@@ -134,28 +138,34 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 			}
 		}
 	}
-	if disputed[itemNote] && hasNoteBases {
+	for _, part := range []int{itemBody, itemNote} {
+		if !disputed[part] || !knownBases[part] {
+			continue
+		}
+		planner := taskTracePlanParagraphs
+		if part == itemBody {
+			planner = taskTracePlanTitle
+		}
 		var changes []taskTraceParagraphEdit
 		var writers []int
 		for i, change := range edits {
-			before, after := change.before.fields[itemNote], change.after.fields[itemNote]
-			if before != after && after != shared.fields[itemNote] {
+			before, after := change.before.fields[part], change.after.fields[part]
+			if before != after && after != shared.fields[part] {
 				changes = append(changes, taskTraceParagraphEdit{before, after})
 				writers = append(writers, i)
 			}
 		}
-		if plan, ok := taskTracePlanParagraphs(shared.fields[itemNote], changes); ok {
-			shared.fields[itemNote], merged.fields[itemNote] = plan.base, plan.base
-			disputed[itemNote], concurrent[itemNote] = plan.disputed, plan.sharedChoice
+		if plan, ok := planner(shared.fields[part], changes); ok {
+			shared.fields[part], merged.fields[part] = plan.base, plan.base
+			disputed[part], concurrent[part] = plan.disputed, plan.sharedChoice
 			if plan.disputed {
-				// A title choice must carry the combined note even when
-				// this writer made no competing note change.
+				// Each choice retains independent changes from other writers.
 				for i := range edits {
-					edits[i].before.fields[itemNote] = plan.base
-					edits[i].after.fields[itemNote] = plan.base
+					edits[i].before.fields[part] = plan.base
+					edits[i].after.fields[part] = plan.base
 				}
 				for i, choice := range plan.choices {
-					edits[writers[i]].after.fields[itemNote] = choice
+					edits[writers[i]].after.fields[part] = choice
 				}
 			}
 		}
@@ -225,6 +235,13 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
 	for i, value := range after.fields {
 		if value != before.fields[i] && value != result.fields[i] {
+			if i == itemBody && paragraphs {
+				plan, ok := taskTracePlanTitle(result.fields[i], []taskTraceParagraphEdit{{before.fields[i], value}})
+				if ok && !plan.disputed && plan.base == result.fields[i] {
+					partial = true
+					continue
+				}
+			}
 			if i == itemNote && paragraphs && taskTraceParagraphDeltaAccepted(before.fields[i], value, result.fields[i]) {
 				partial = true
 				continue

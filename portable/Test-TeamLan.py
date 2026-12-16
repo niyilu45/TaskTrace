@@ -4383,6 +4383,121 @@ def test_multi_writer_order(server):
                     )
 
 
+def test_shared_title_picture(server):
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("entry", "Original", "note")))
+        exchange(*peers)
+        picture = pixel((128, 23, 10))
+        owner.replace_list("Original", "Renamed")
+        writer.replace_list("Original", "Original" + writer.upload(picture))
+        reviewer.replace_list("note</p>", "Updated</p>")
+        exchange(*peers)
+        exchange(*reversed(peers))
+        for peer in peers:
+            row, = task_entries(peer, peer.task_id)
+            check("Renamed" in row and "Original" not in row and "Updated" in row, f"{peer.name}: bad title or note")
+            peer.check_image(row, picture)
+
+
+def test_shared_note_photo_edits(server):
+    """Merge distinct photo slots, but require a decision for different replacements of A."""
+    pictures = {letter: pixel((10 + n * 20, 125, 66)) for n, letter in enumerate("ABCD")}
+    layouts = {
+        "top": "Caption</p>{}<p>Footer",
+        "paragraph": "Caption</p><p>{}</p><p>Footer",
+        "inline": "Caption{}Footer",
+    }
+    # Alice, Bob, expected result after choosing Bob's replacement for A.
+    edits = {"remove": ("B", "ABC", "BC"), "replace": ("CB", "AD", "CD"), "review": ("CB", "DB", "DB")}
+
+    def draft(tags, writer=None):
+        records = []
+        for name, layout in layouts.items():
+            for action, changes in edits.items():
+                key = f"{name}-{action}"
+                images = "".join(tags[k] for k in ("AB" if writer is None else changes[writer]))
+                records.append(item(key, key, layout.format(images)))
+        return checklist(*records)
+
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(draft({k: owner.upload(pictures[k]) for k in "AB"}))
+        exchange(*peers)
+        for i, peer in enumerate((owner, writer)):
+            original = peer.current_list()["comment"]
+            tags = dict(zip("AB", re.findall(r"<img\b[^>]*>", original)[:2]))
+            for k in ("C" if i == 0 else "DC"):
+                tags[k] = peer.upload(pictures[k])
+            peer.replace_list(original, draft(tags, i))
+
+        owner.sync()
+        writer.request("POST", SYNC)
+        conflicts = reviewer.sync(conflicts=len(layouts))["conflicts"]
+        check({row["field"] for row in conflicts} == {f"outstanding:{name}-review" for name in layouts},
+              "only competing replacements should need review")
+        selections = []
+        hashes = {hashlib.sha256(data).hexdigest(): k for k, data in pictures.items()}
+        for row in conflicts:
+            choices = {}
+            for option in row["options"]:
+                keys = re.findall(r"tasktrace-team-attachment:([a-f0-9]{64})", option["value"])
+                choices["".join(hashes[key] for key in keys)] = option["value"]
+            check(set(choices) == {"CB", "DB"}, f"incorrect photo choices {list(choices)}")
+            selections.append(dict(conflict_id=row["id"], value=choices["DB"]))
+        body = dict(share_id=owner.share, resolutions=selections)
+        check(not reviewer.request("POST", RESOLVE, body, status=201)["conflicts"], "photo conflict persisted")
+
+        for cycle in range(2):
+            exchange(*reversed(peers))
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                for name in layouts:
+                    for action, changes in edits.items():
+                        key = f"{name}-{action}"
+                        note, = re.findall(f'<li [^>]*data-id="{key}"[^>]*>.*?<aside[^>]*>(.*?)</aside>', html, re.S)
+                        images = re.findall(r"<img\b[^>]*>", note)
+                        check(len(images) == 2 and note.index("Caption") < note.index(images[0])
+                              and note.index(images[-1]) < note.index("Footer"), f"{peer.name}: wrong layout {key}")
+                        for tag, letter in zip(images, changes[2]):
+                            peer.check_image(tag, pictures[letter])
+            if not cycle:
+                for peer in peers:
+                    peer.stop()
+                    peer.start()
+
+
+def test_shared_gallery_rounds(server):
+    """Two additions to an empty gallery, a late rename, and one later deletion."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("entry", "<p>Old</p>", "Memo")))
+        exchange(*peers)
+        images = [pixel((44, 66, 21)), pixel((21, 77, 99))]
+        for p, picture in zip(peers, images):
+            p.replace_list("<p>Old</p>", "<p>Old</p><p>" + p.upload(picture) + "</p>")
+        reviewer.replace_list("Old", "New")
+        owner.sync()
+        writer.sync()
+        exchange(*reversed(peers))
+        for p in peers:
+            row, = task_entries(p, p.task_id)
+            check("New" in row and "Old" not in row, f"{p.name}: missed rename")
+            tags = re.findall(r"<img[^>]+>", row)
+            check(len(tags) == 2, f"{p.name}: wrong photo count")
+            data = [p.request("GET", re.search(r"/api/v[12](/tasks/\d+/attachments/\d+)", tag)[1]) for tag in tags]
+            check(set(data) == set(images), f"{p.name}: wrong photo content")
+        before, = task_entries(owner, owner.task_id)
+        existing = re.findall(r"<p><img[^>]+></p>", before)
+        owner.replace_list(existing[0], "")
+        writer.replace_list("New", "Next")
+        exchange(*peers)
+        exchange(*reversed(peers))
+        for p in peers:
+            row, = task_entries(p, p.task_id)
+            check("Next" in row and row.count("<img") == 1, f"{p.name}: earlier add replayed or removed rename")
+
+
 def test_item_parallel_fields(server):
     """Merge edits to the same row even when image IDs differ between devices."""
     body_png, note_png = pixel((40, 80, 100)), pixel((140, 20, 60))
@@ -4981,6 +5096,9 @@ def main():
         test_partial_append_overlap,
         test_overlapping_shared_paragraphs,
         test_append_during_title_review,
+        test_shared_title_picture,
+        test_shared_note_photo_edits,
+        test_shared_gallery_rounds,
         test_item_parallel_fields,
         test_item_concurrent_completion,
         test_stale_resolution,

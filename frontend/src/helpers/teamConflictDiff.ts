@@ -13,6 +13,10 @@ const statusLabels: Record<string, string> = {todo: '待办', 'to-do': '待办',
 function richDetail(key: string, label: string, html: string): ConflictDetail {
 	const doc = new DOMParser().parseFromString(html, 'text/html')
 	doc.querySelectorAll('script, style, [data-tasktrace-outstanding-state]').forEach(node => node.remove())
+	doc.querySelectorAll('a[href]').forEach(link => {
+		const href = link.getAttribute('href')?.trim()
+		if (href && href !== link.textContent?.trim()) link.append(doc.createTextNode(` (${href})`))
+	})
 	doc.querySelectorAll('br').forEach(node => node.replaceWith(doc.createTextNode('\n')))
 	doc.querySelectorAll('p, div, li, h1, h2, h3, blockquote').forEach(node => node.append(doc.createTextNode('\n')))
 	const text = (doc.body.textContent || '').trim()
@@ -156,14 +160,19 @@ export function conflictChoices(conflict?: TaskTraceTeamConflict) {
 
 	// A preview can change when an attachment arrives. Use the original value
 	// for grouping, and keep its original index even if other rows collapse.
-	const originals = versions.map(version => version.value === version.preview
-		? version.details
-		: conflictDetails(conflict.field, version.value))
-	const groups = fields.map(field => {
+	const originals = versions.map(version => {
+		// The rendered label may hide meaningful differences such as a link
+		// target or inline formatting. Group by the same fields we submit.
+		const raw = disputedValues(version.value, fields)
+		if (raw) return raw
+		const details = version.value === version.preview ? version.details : conflictDetails(conflict.field, version.value)
+		return fields.map(field => details.filter(detail => itemField(detail) === field).map(detail => detail.comparison))
+	})
+	const groups = fields.map((field, index) => {
 		const distinct = new Map<string, typeof versions[number]>()
 		const matches = (detail: ConflictDetail) => itemField(detail) === field
 		for (const version of versions) {
-			const key = JSON.stringify(originals[version.index].filter(matches).map(detail => detail.comparison))
+			const key = JSON.stringify(originals[version.index][index])
 			const existing = distinct.get(key)
 			if (!existing) {
 				distinct.set(key, {...version, details: version.details.filter(matches)})

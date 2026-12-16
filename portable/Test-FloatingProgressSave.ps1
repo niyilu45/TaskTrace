@@ -681,6 +681,14 @@ internal sealed partial class FloatingWindow {
             ShowOutstandingItem(taskId,"web-note");
             await SaveUntil(()=>Plain(editor.Html)=="网页后来补充的备注","A web note added after opening an empty native note stayed blank");
             SaveCheck(!unsavedUpdateEditors.Last().IsDirty(),"Web empty-to-filled note refresh created a false unsaved prompt");
+            editor.SimulateUserHtmlForTest("<p>悬浮窗单独修改备注文字</p>");
+            fake.Notes(taskId).Last()["comment"]=prefix+"<p>网页后来补充的备注</p><p><img src=\"/api/v1/tasks/48/attachments/9901\"></p>"+suffix;
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled && feedback.Text!="正在保存遗留事项…","Concurrently appended note image save did not finish");
+            saved=ReadShared(fake.Notes(taskId)).Items.Single();
+            SaveCheck(saved.NoteHtml.Contains("悬浮窗单独修改备注文字") && editor.ImageCount==1 && !unsavedUpdateEditors.Last().IsDirty(),
+                "Remote picture and local note text did not survive the first Save click: "+feedback.Text);
+            Console.WriteLine("PASS native Save combines a pending text correction with a concurrent image-only web paragraph.");
             int beforeRefresh=fake.HistoryReads;
             var held=new TaskCompletionSource<bool>();fake.HeldHistory=held;
             ShowOutstandingItem(taskId,"web-note");

@@ -71,6 +71,25 @@ describe('team conflict differences', () => {
 		expect(retained.map(detail => detail.key)).toEqual(['done', 'completion', 'reminder', 'repeat'])
 	})
 
+	it('keeps notes with different link destinations selectable even when the visible labels match', () => {
+		const item = (title: string, link: string) => `<span data-tasktrace-outstanding-state="true" hidden></span><p>${title}</p><aside data-tasktrace-outstanding-note="true" hidden><a href="https://example.com/${link}">文档</a></aside>`
+		const {groups} = conflictChoices({
+			field: 'outstanding:item', item_fields: ['content', 'note'], base: item('原名', 'old'),
+			options: [{author: '甲', value: item('甲标题', 'one')}, {author: '乙', value: item('乙标题', 'two')}],
+		})
+		expect(groups[1].versions.map(version => version.index)).toEqual([0, 1, 2])
+		expect(groups[1].versions[2].details[0].text).toContain('https://example.com/two')
+	})
+
+	it('does not discard a choice that differs only in the markup of a rich note', () => {
+		const item = (name: string, note: string) => `<span data-tasktrace-outstanding-state="true" hidden></span><p>${name}</p><aside data-tasktrace-outstanding-note="true" hidden>${note}</aside>`
+		const {groups} = conflictChoices({
+			field: 'outstanding:item', item_fields: ['content', 'note'], base: item('原文', '确认'),
+			options: [{author: '甲', value: item('甲', '<strong>确认</strong>')}, {author: '乙', value: item('乙', '<s>确认</s>')}],
+		})
+		expect(groups[1].versions.map(version => version.index)).toEqual([0, 1, 2])
+	})
+
 	it('groups reminder time and recurrence together and never creates a repeat choice', () => {
 		const item = (day: number, progress: number) => {
 			const rule = JSON.stringify({weekdays: [1, day], startDate: '2026-10-12', endDate: '2026-10-31', time: '09:00'})

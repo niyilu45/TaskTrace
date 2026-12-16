@@ -49,7 +49,7 @@ func (layout *taskTraceParagraphLayout) align(body string) []string {
 	}
 	seen := map[string]bool{}
 	for _, block := range blocks {
-		if seen[block] || (!strings.HasPrefix(block, "<p>") && !strings.HasPrefix(block, "<p ")) {
+		if seen[block] || (!strings.HasPrefix(block, "<p>") && !strings.HasPrefix(block, "<p ") && taskTracePictureSource(block) == "") {
 			return nil
 		}
 		seen[block] = true
@@ -182,7 +182,7 @@ type taskTraceParagraphPlan struct {
 }
 
 func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *taskTraceParagraphLayout {
-	if len(changes) == 0 || !strings.Contains(shared, "</p>") {
+	if len(changes) == 0 || (!strings.Contains(shared, "</p>") && !strings.Contains(shared, "<img ")) {
 		return nil
 	}
 	// Use a deterministic original, including when different writers missed
@@ -250,6 +250,12 @@ func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (t
 				continue
 			}
 		}
+		if i%2 == 1 {
+			if pictures, ok := layout.mergeInlinePictures(i, current[i], changes); ok {
+				merged[i], disputed[i] = pictures, false
+				continue
+			}
+		}
 		plan.disputed = true
 		plan.sharedChoice = plan.sharedChoice || changedShared[i]
 	}
@@ -295,7 +301,7 @@ func taskTraceMergeParagraphs(shared string, changes []taskTraceParagraphEdit) (
 }
 
 func taskTraceParagraphDeltaAccepted(before, after, accepted string) bool {
-	if before == after || !strings.Contains(accepted, "</p>") {
+	if before == after || (!strings.Contains(accepted, "</p>") && !strings.Contains(accepted, "<img ")) {
 		return false
 	}
 	value, ok := taskTraceMergeParagraphs(accepted, []taskTraceParagraphEdit{{before, after}})
@@ -306,7 +312,7 @@ func taskTraceParagraphDeltaAccepted(before, after, accepted string) bool {
 // in the current decision. An old snapshot must not re-apply a paragraph
 // after a later edit, or acknowledge a different pending field.
 func taskTraceRememberParagraphDeltas(manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot, node, field, required, accepted string) bool {
-	if (field != "description" && !strings.HasPrefix(field, "outstanding:")) || !strings.Contains(accepted, "</p>") {
+	if field != "description" && !strings.HasPrefix(field, "outstanding:") {
 		return false
 	}
 	changed := false
