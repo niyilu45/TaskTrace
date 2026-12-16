@@ -39,6 +39,7 @@ import {TASK_REPEAT_MODES} from '@/types/IRepeatMode'
 import {taskLabelsCreate, taskLabelsDelete, tasksCreate} from '@/client/generated'
 import type {Label, Task as ApiTask} from '@/client/generated'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
+import {saveTaskFields} from '@/helpers/saveTaskFields'
 import {tasktraceNewTaskStoredPriority} from '@/helpers/tasktracePriority'
 import {undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {withTaskSaveDeadline} from '@/helpers/taskSave'
@@ -781,9 +782,9 @@ export const useTaskStore = defineStore('task', () => {
 	}
 	
 	async function toggleFavorite(task: ITask) {
-		const taskService = new TaskService()
-		task.isFavorite = !task.isFavorite
-		task = await taskService.update(task)
+		const {data, conflict} = await saveTaskFields(task.id, {is_favorite: task.isFavorite}, {is_favorite: !task.isFavorite})
+		if (conflict) throw new Error('收藏状态已在其他窗口变更，请刷新后重试。')
+		task = {...task, isFavorite: !!data.is_favorite}
 		
 		// reloading the projects list so that the Favorites project shows up or is hidden when there are (or are not) favorite tasks
 		await projectStore.loadAllProjects() 

@@ -4,6 +4,10 @@ import type {ITask} from '@/modelTypes/ITask'
 import {useTaskStore} from '@/stores/tasks'
 import {useProjectStore} from '@/stores/projects'
 import {success, error} from '@/message'
+import {isLocalBuild} from '@/helpers/tasktraceLocal'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
+import {saveTaskFields} from '@/helpers/saveTaskFields'
+import {tasksTasktraceMove} from '@/client/generated'
 
 /**
  * Finds a project ID from elements at a given mouse position.
@@ -91,10 +95,20 @@ export function useTaskDragToProject() {
 		const targetProject = projectStore.projects[targetProjectId]
 
 		try {
-			await taskStore.update({
-				...draggedTask,
-				projectId: targetProjectId,
-			})
+			const {id, projectId} = draggedTask
+			if (isLocalBuild) {
+				const view = targetProject?.views.find(candidate => candidate.viewKind === 'list') ?? targetProject?.views[0]
+				if (!view) throw new Error('未找到目标项目视图，请刷新后重试。')
+				await tasksTasktraceMove({
+					path: {task: id},
+					body: {project_id: targetProjectId, project_view_id: view.id, parent_id: 0, before_task_id: 0},
+					throwOnError: true,
+				})
+			} else {
+				const {conflict} = await saveTaskFields(id, {project_id: projectId}, {project_id: targetProjectId})
+				if (conflict) throw new Error('任务已被移到其他项目，请刷新后确认。')
+			}
+			publishTasktraceTaskChanges([{task_id: id, project_id: projectId}, {task_id: id, project_id: targetProjectId}])
 
 			if (onSuccess) {
 				onSuccess(draggedTask, targetProjectId)

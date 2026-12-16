@@ -164,7 +164,16 @@ func DoReadAll(ctx context.Context, obj CObject, a web.Auth, search string, page
 // CObject. Framework-agnostic. Caller is responsible for body/path binding
 // and validation before calling.
 func DoUpdate(ctx context.Context, obj CObject, a web.Auth) error {
+	return DoUpdateWithCheck(ctx, obj, a, nil)
+}
+
+// DoUpdateWithCheck runs a precondition on the same transaction as the
+// authorized update, after reserving the SQLite writer and before undo capture.
+func DoUpdateWithCheck(ctx context.Context, obj CObject, a web.Auth, check func(*xorm.Session) error) error {
 	s := db.NewSession()
+	if check != nil {
+		db.SetSessionContext(ctx, s)
+	}
 	defer func() {
 		if err := s.Close(); err != nil {
 			log.Errorf("Could not close session: %s", err)
@@ -193,6 +202,14 @@ func DoUpdate(ctx context.Context, obj CObject, a web.Auth) error {
 		events.CleanupPending(s)
 		log.Warningf("Tried to update while not having the permissions for it (User: %v)", a.GetID())
 		return ErrGenericForbidden{}
+	}
+
+	if check != nil {
+		if err := check(s); err != nil {
+			_ = s.Rollback()
+			events.CleanupPending(s)
+			return err
+		}
 	}
 
 	finishUndo, err := web.CaptureMutationUndo(ctx, s, a, "update", obj)

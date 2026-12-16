@@ -7,7 +7,7 @@
 		<div
 			ref="taskRoot"
 			:class="{
-				'is-loading': taskService.loading,
+				'is-loading': inlineSaving && pendingDone === null,
 				'task-drop-before': dropZone === 'before',
 				'task-drop-inside': dropZone === 'inside',
 				'task-drop-after': dropZone === 'after',
@@ -25,8 +25,8 @@
 				class="is-inline-flex is-align-items-center"
 			>
 				<FancyCheckbox
-					v-model="task.done"
-					:disabled="isArchived || disabled || !canMarkAsDone"
+					:model-value="pendingDone ?? task.done"
+					:disabled="isArchived || disabled || !canMarkAsDone || inlineSaving"
 					:aria-label="$t('task.detail.markAsDone', {task: task.title})"
 					@update:modelValue="markAsDone"
 					@click.stop
@@ -89,7 +89,7 @@
 						<span class="is-sr-only">任务状态</span>
 						<select
 							:value="task.status"
-							:disabled="inlineSaving || disabled || isArchived"
+							:disabled="inlineSaving || disabled || isArchived || !canMarkAsDone"
 							aria-label="任务状态"
 							@change="changeStatus"
 						>
@@ -217,6 +217,7 @@
 			<BaseButton
 				:class="{'is-favorite': task.isFavorite}"
 				class="favorite"
+				:disabled="favoriteSaving"
 				@click.stop="toggleFavorite"
 			>
 				<span class="is-sr-only">{{ task.isFavorite ? $t('task.detail.actions.unfavorite') : $t('task.detail.actions.favorite') }}</span>
@@ -251,7 +252,7 @@
 </template>
 
 <script setup lang="ts">
-import {ref, watch, shallowReactive, onMounted, computed} from 'vue'
+import {ref, watch, onBeforeUnmount, onMounted, computed} from 'vue'
 import {useI18n} from 'vue-i18n'
 import {useRouter} from 'vue-router'
 
@@ -270,11 +271,13 @@ import FancyCheckbox from '@/components/input/FancyCheckbox.vue'
 import ColorBubble from '@/components/misc/ColorBubble.vue'
 import Popup from '@/components/misc/Popup.vue'
 
-import TaskService from '@/services/task'
-
 import {formatDisplayDate, formatISO, formatDateLong} from '@/helpers/time/formatDate'
 import {error, success} from '@/message'
-import {tasksPersonalPriorityUpdate} from '@/client/generated'
+import {tasksPersonalPriorityUpdate, tasksRead} from '@/client/generated'
+import {saveTaskFields} from '@/helpers/saveTaskFields'
+import {isRepeatingTask, saveTaskStatus} from '@/helpers/saveTaskStatus'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
+import {taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {undoGroupHeaders} from '@/helpers/tasktraceUndo'
 
@@ -285,8 +288,7 @@ import AssigneeList from '@/components/tasks/partials/AssigneeList.vue'
 import {useIntervalFn} from '@vueuse/core'
 import {playPopSound} from '@/helpers/playPop'
 import {isEditorContentEmpty} from '@/helpers/editorContentEmpty'
-import {TASK_REPEAT_MODES} from '@/types/IRepeatMode'
-import {TASK_STATUSES, TASK_STATUS_OPTIONS, type TaskStatus} from '@/types/ITaskStatus'
+import {TASK_STATUSES, TASK_STATUS_OPTIONS, isTaskStatus, type TaskStatus} from '@/types/ITaskStatus'
 import {useGlobalNow} from '@/composables/useGlobalNow'
 import type {TaskDropZone} from '@/helpers/taskTreeDrag'
 import {tasktracePriorityNumber, tasktraceStoredPriority} from '@/helpers/tasktracePriority'
@@ -341,7 +343,6 @@ function getTaskById(taskId: number): ITask | undefined {
 const {t} = useI18n({useScope: 'global'})
 const router = useRouter()
 
-const taskService = shallowReactive(new TaskService())
 const task = ref<ITask>(new TaskModel())
 
 const orderedSubtasks = computed(() => {
@@ -352,7 +353,7 @@ const orderedSubtasks = computed(() => {
 		.sort((left, right) => (order.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.id) ?? Number.MAX_SAFE_INTEGER))
 })
 
-const isRepeating = computed(() => task.value.repeatAfter.amount > 0 || (task.value.repeatAfter.amount === 0 && task.value.repeatMode === TASK_REPEAT_MODES.REPEAT_MODE_MONTH))
+const isRepeating = computed(() => isRepeatingTask(task.value))
 
 watch(
 	() => props.theTask,
@@ -412,107 +413,143 @@ const isOverdue = computed(() => (
 	task.value.dueDate.getTime() <= now.value.getTime()
 ))
 
-let oldTask
-
-async function markAsDone(checked: boolean, wasReverted: boolean = false) {
-	oldTask = {...task.value}
-
-	// Fire the request immediately and with the intended done value snapshotted, so a re-render or
-	// teardown during the animation delay can neither drop the save nor make it send a stale state.
-	const updatePromise = taskStore.update({
-		...task.value,
-		done: checked,
-		status: checked ? TASK_STATUSES.DONE : TASK_STATUSES.TODO,
-	})
-
-	const finish = async () => {
-		const newTask = await updatePromise
-		task.value = newTask
-
-		updateDueDate()
-
-		if (wasReverted) {
-			return
-		}
-
-		if (checked) {
-			playPopSound()
-		}
-		emit('taskUpdated', newTask)
-
-		let message = t('task.doneSuccess')
-		if (!task.value.done && !isRepeating.value) {
-			message = t('task.undoneSuccess')
-		}
-
-		success({message}, [{
-			title: t('task.undo'),
-			callback: () => undoDone(checked),
-		}])
-	}
-
-	if (checked) {
-		setTimeout(finish, 300) // Delay only the follow-up to show the animation when marking a task as done
-	} else {
-		await finish() // Don't delay it when un-marking it as it doesn't have an animation the other way around
-	}
-}
-
-function undoDone(checked: boolean) {
-	if (isRepeating.value) {
-		task.value = {...oldTask}
-	}
-	task.value.done = !task.value.done
-	markAsDone(!checked, true)
-}
-
-async function toggleFavorite() {
-	task.value = await taskStore.toggleFavorite(task.value)
-	emit('taskUpdated', task.value)
-}
-
 const taskRoot = ref<HTMLElement | null>(null)
 const dueDateTrigger = ref<InstanceType<typeof BaseButton> | null>(null)
 const dueDateTriggerEl = computed<HTMLElement | null>(() => dueDateTrigger.value?.$el ?? null)
 const inlineSaving = ref(false)
+const favoriteSaving = ref(false)
+const pendingDone = ref<boolean | null>(null)
+let revision = 0
+watch(() => props.theTask.id, () => {
+	revision++
+	inlineSaving.value = favoriteSaving.value = false
+	pendingDone.value = null
+})
+onBeforeUnmount(() => { revision++ })
 
-async function saveInline(changes: Partial<ITask>) {
-	if (inlineSaving.value || props.disabled || props.isArchived) return
+function applyFields(fields: Partial<ITask>) {
+	Object.assign(task.value, fields)
+	taskStore.lastUpdatedTask = task.value
+	emit('taskUpdated', task.value)
+}
+
+async function markAsDone(checked: boolean) {
+	if (checked !== task.value.done) await changeTaskStatus(checked ? TASK_STATUSES.DONE : TASK_STATUSES.TODO, true)
+}
+
+async function changeTaskStatus(status: TaskStatus, checkbox = false) {
+	if (inlineSaving.value || props.disabled || props.isArchived || !props.canMarkAsDone || task.value.status === status) return
+	const request = revision
+	const {id, projectId, status: previous, repeatAfter, repeatMode} = task.value
+	const checked = status === TASK_STATUSES.DONE
 	inlineSaving.value = true
+	if (checkbox) pendingDone.value = checked
 	try {
-		const updated = await taskStore.update({...task.value, ...changes})
-		task.value = updated
-		emit('taskUpdated', updated)
-	} catch (reason) {
-		error(reason)
+		// Start the request before the animation. Attach the rejection handler
+		// immediately, including when the row is filtered out during the delay.
+		const [result] = await Promise.all([
+			saveTaskStatus(task.value, status),
+			checkbox && checked ? new Promise(resolve => setTimeout(resolve, 300)) : undefined,
+		])
+		if (request === revision) applyFields(result.fields)
+		if (result.conflict) {
+			error({message: '任务状态已在其他地方修改，已加载最新状态，请核对后重试。'})
+			return
+		}
+		if (!result.committed) return
+		if (checked) playPopSound()
+		if (result.rescheduled) {
+			success({message: isLocalBuild ? '本次任务已完成，已排定下次时间。如需恢复本次任务，请使用全局撤销。' : t('task.doneSuccess')})
+			return
+		}
+		if (!checkbox) return
+		// The row can disappear on completion. Bind the undo to the committed
+		// occurrence, never to whichever task this component shows later.
+		const confirmed = {id, projectId, repeatAfter, repeatMode, ...result.fields}
+		let undoing = false
+		success({message: t(checked ? 'task.doneSuccess' : 'task.undoneSuccess')}, [{
+			title: t('task.undo'),
+			callback: async () => {
+				if (undoing) return
+				undoing = true
+				try {
+					const restored = await saveTaskStatus(confirmed, previous, {undo: true})
+					if (request === revision) applyFields(restored.fields)
+					if (restored.conflict) error({message: '该任务状态或周期已改变，无法撤销，请核对最新状态。'})
+				} catch (cause) {
+					error(cause)
+				} finally { undoing = false }
+			},
+		}])
+	} catch (cause) {
+		error(cause)
 	} finally {
-		inlineSaving.value = false
+		if (request === revision) {
+			inlineSaving.value = false
+			pendingDone.value = null
+		}
+	}
+}
+
+async function toggleFavorite() {
+	if (favoriteSaving.value) return
+	const request = revision
+	favoriteSaving.value = true
+	try {
+		const result = await taskStore.toggleFavorite({...task.value})
+		if (request === revision) applyFields({isFavorite: result.isFavorite})
+	} catch (cause) {
+		error(cause)
+	} finally {
+		if (request === revision) favoriteSaving.value = false
 	}
 }
 
 async function changePriority(event: Event) {
 	const selection = event.target as HTMLSelectElement
 	const displayed = Number(selection.value)
-	const priority = tasktraceStoredPriority(displayed) as Priority
-	if (!isLocalBuild) return saveInline({priority})
+	selection.value = String(tasktracePriorityNumber(task.value.priority))
 	if (inlineSaving.value || props.disabled || props.isArchived) return
-	const id = task.value.id
+	const priority = tasktraceStoredPriority(displayed) as Priority
+	const {id, projectId, priority: original} = task.value
+	if (original === priority) return
+	const request = revision
 	inlineSaving.value = true
 	try {
-		const result = await tasksPersonalPriorityUpdate({path: {task: id}, body: {priority: displayed}, headers: undoGroupHeaders()})
-		if (task.value.id !== id) return
-		task.value.priority = (result.data.stored_priority ?? priority) as Priority
-		taskStore.lastUpdatedTask = new TaskModel(task.value)
-		emit('taskUpdated', task.value)
+		let stored: number, conflict = false
+		if (isLocalBuild) {
+			// Personal priority is editable even on read-only shared tasks.
+			try {
+				const {data} = await withTaskSaveDeadline(signal => tasksPersonalPriorityUpdate({path: {task: id}, body: {priority: displayed}, headers: undoGroupHeaders(), signal}))
+				stored = data.stored_priority ?? priority
+			} catch (cause) {
+				const http = taskSaveStatus(cause)
+				if (http !== 409 && http !== 412 && http !== 422 && !transientTaskSaveFailure(cause)) throw cause
+				const {data} = await withTaskSaveDeadline(signal => tasksRead({path: {task: id}, signal}))
+				if (data.priority === undefined) throw cause
+				stored = data.priority
+				conflict = stored !== priority
+			}
+		} else {
+			const result = await saveTaskFields(id, {priority: original}, {priority})
+			stored = result.data.priority ?? original
+			conflict = result.conflict
+		}
+		publishTasktraceTaskChanges([{task_id: id, project_id: projectId}])
+		if (request === revision) applyFields({priority: stored as Priority})
+		if (conflict) error({message: '优先级未保存，已加载最新值，请核对后重试。'})
 	} catch (cause) {
-		selection.value = String(tasktracePriorityNumber(task.value.priority))
 		error(cause)
-	} finally { inlineSaving.value = false }
+	} finally {
+		if (request === revision) inlineSaving.value = false
+	}
 }
 
 function changeStatus(event: Event) {
-	const status = (event.target as HTMLSelectElement).value as TaskStatus
-	void saveInline({status, done: status === TASK_STATUSES.DONE})
+	const selection = event.target as HTMLSelectElement
+	const status = selection.value
+	selection.value = task.value.status
+	if (isTaskStatus(status)) void changeTaskStatus(status)
 }
 
 const dropZone = ref<TaskDropZone | null>(null)

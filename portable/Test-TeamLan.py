@@ -4530,6 +4530,73 @@ def test_item_parallel_fields(server):
                 peer.check_image(note, note_png)
 
 
+def test_parallel_task_patches(server):
+    """The test and update of a task must see the same revision, including within one second."""
+    with clients(server, "bob") as peers, ThreadPoolExecutor(max_workers=2) as pool:
+        for peer in peers:
+            for task_id in (peer.task_id, peer.task("Private")):
+                path = f"/tasks/{task_id}"
+                for field in ("description", "title"):
+                    for i in range(5):
+                        before = peer.request("GET", path)
+                        gate = threading.Barrier(2)
+
+                        def write(key, value):
+                            body = [{"op": "test", "path": "/" + key, "value": before[key]},
+                                    {"op": "replace", "path": "/" + key, "value": value}]
+                            gate.wait(timeout=10)
+                            try:
+                                peer.request("PATCH", path, body, content_type="application/json-patch+json")
+                            except AssertionError as error:
+                                if field == "title" and "HTTP 422 " in str(error):
+                                    return False
+                                raise
+                            return True
+
+                        title, other = f"First {field} {i}", f"Second {field} {i}"
+                        pending = [pool.submit(write, "title", title), pool.submit(write, field, other)]
+                        left, right = [job.result() for job in pending]
+                        after = peer.request("GET", path)
+                        if field == "title":
+                            check(left != right and after["title"] == (title if left else other),
+                                  f"{peer.name} {path}: two editors both changed the same title")
+                        else:
+                            check(after["title"] == title and after["description"] == other,
+                                  f"{peer.name} {path}: concurrent successful patches lost an independent edit")
+
+
+def test_task_patch_during_incoming_sync(server):
+    """Hold local writes so an incoming sync competes with an open editor on the receiving PC."""
+    with clients(server, "bob") as (owner, member), ThreadPoolExecutor(max_workers=2) as pool:
+        path = f"/tasks/{member.task_id}"
+        owner_path = f"/tasks/{owner.task_id}"
+        before = member.request("GET", path)
+        owner.request("PATCH", owner_path, {"title": "Owner change"})
+        owner.sync()
+        ops = [{"op": "test", "path": "/description", "value": before["description"]},
+               {"op": "replace", "path": "/description", "value": "Member change"}]
+        with closing(sqlite3.connect(member.database, timeout=3)) as hold:
+            hold.execute("BEGIN IMMEDIATE")
+            sync = pool.submit(member.sync)
+            lock = owner.folder / ".tasktrace-write.lock"
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not lock.exists() and not sync.done():
+                time.sleep(0.01)
+            check(lock.exists(), "member sync did not reach its shared-folder lock")
+            time.sleep(0.08)
+            local = pool.submit(member.request, "PATCH", path, ops, content_type="application/json-patch+json")
+            time.sleep(0.19)
+            hold.commit()
+            sync.result()
+            local.result()
+        member.sync()
+        owner.sync()
+        for peer in (owner, member):
+            record = peer.request("GET", f"/tasks/{peer.task_id}")
+            check(record["title"] == "Owner change" and record["description"] == "Member change",
+                  f"{peer.name}: incoming sync and a local patch did not preserve both changes")
+
+
 def test_shared_editor_preconditions(server):
     """A stale task card cannot replace a reminder or complete the next monthly occurrence."""
     with clients(server, "bob") as peers:
@@ -5132,6 +5199,8 @@ def main():
         test_shared_note_photo_edits,
         test_shared_gallery_rounds,
         test_item_parallel_fields,
+        test_parallel_task_patches,
+        test_task_patch_during_incoming_sync,
         test_shared_editor_preconditions,
         test_item_concurrent_completion,
         test_stale_resolution,

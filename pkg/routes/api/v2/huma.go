@@ -87,6 +87,7 @@ func NewAPI(e *echo.Echo, g *echo.Group) huma.API {
 	formats[formURLEncodedContentType] = formURLEncodedFormat
 	cfg.Formats = formats
 
+	g.Use(retryChangedTaskPatch)
 	api := humabridge.NewWithGroup(e, g, GroupPrefix, cfg)
 	oapi := api.OpenAPI()
 	if oapi.Info != nil {

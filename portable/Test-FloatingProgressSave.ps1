@@ -44,6 +44,9 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int DownloadAttempts,TaskReads;
     internal bool ExpireDownload,BusyDownload;
     internal string SimultaneousList;
+    internal string ChildTitle="子任务原名",TaskDescription="<p>原始描述</p>",PeerText;
+    internal int TextAttempts,TextWrites;
+    internal bool RejectText,LoseTextReply;
     internal bool ExpireList;
     internal int GuardedPuts;
     internal TaskCompletionSource<bool> HeldDownload;
@@ -81,6 +84,30 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
             throw new InvalidOperationException("Unexpected fake API route: "+method+" "+path);
         long taskId;
         if(!Int64.TryParse(parts[4],out taskId))throw new InvalidOperationException("Unexpected task id");
+        if(taskId==82 && parts.Length==5 && method=="GET")
+            return Reply(new{id=82,title="父任务验收",project_id=1,related_tasks=new{subtask=new[]{new{id=83,title=ChildTitle,done=false}}}});
+        if((taskId==81 || taskId==83) && parts.Length==5) {
+            if(method=="GET")return Reply(new{id=taskId,title=taskId==83?ChildTitle:"Progress save fixture 81",description=TaskDescription});
+            string field=taskId==81?"/description":"/title";
+            if(method!="PATCH" || request.Content.Headers.ContentType.MediaType!="application/json-patch+json")
+                throw new Exception("Task field used an unguarded write");
+            var patch=json.Deserialize<Dictionary<string,object>[]>(await request.Content.ReadAsStringAsync());
+            if(patch.Length!=2 || (string)patch[0]["op"]!="test" || (string)patch[1]["op"]!="replace" ||
+                patch.Any(op=>(string)op["path"]!=field))throw new Exception("Task update was not isolated to "+field);
+            TextAttempts++;
+            string target=(string)patch[1]["value"];
+            if(PeerText!=null) {
+                string peer=PeerText=="same"?target:PeerText;PeerText=null;
+                if(taskId==81)TaskDescription=peer;else ChildTitle=peer;
+            }
+            if((string)patch[0]["value"]!=(taskId==81?TaskDescription:ChildTitle))
+                return Reply(new{detail="test failed"},(HttpStatusCode)422);
+            if(RejectText){RejectText=false;return Reply(new{detail="validation failed"},(HttpStatusCode)422);}
+            if(taskId==81)TaskDescription=target;else ChildTitle=target;
+            TextWrites++;
+            if(LoseTextReply){LoseTextReply=false;throw new HttpRequestException("fixture: lost task response");}
+            return Reply(new{id=taskId,title=ChildTitle,description=TaskDescription});
+        }
         if(parts.Length==5 && method=="GET"){TaskReads++;return Reply(new {id=taskId,title="Progress save fixture "+taskId,description=""});}
         if(parts.Length==6 && parts[5]=="attachments" && method=="POST") {
             AttachmentAttempts++;
@@ -1176,6 +1203,85 @@ internal sealed partial class FloatingWindow {
             list.Items.Single(item=>item.Id==native.Id).Html=="本地改名","A genuine same-field conflict overwrote one user's changes");
         Console.WriteLine("PASS concurrent initial and existing outstanding lists, exact version across login refresh, true conflict protects both edits.");
     }
+    async Task TestDescriptionConflicts(ProgressSaveHttp fake) {
+        var ui=await OpenSaveUi(81);
+        Exception failure=null;Form preview=null;
+        try {
+            var controls=SaveControls(ui.Dialog).ToList();
+            var toggle=controls.OfType<Button>().Single(button=>button.Text=="查看/编辑任务描述");
+            var save=controls.OfType<Button>().Single(button=>button.Text=="保存任务描述");
+            var cancel=controls.OfType<Button>().Single(button=>button.Text=="取消描述修改");
+            var latest=controls.OfType<Button>().Single(button=>button.Text=="查看已保存描述");
+            var editor=controls.OfType<ProgressHtmlEditor>().Single(box=>box.AccessibleName.StartsWith("任务描述"));
+            toggle.PerformClick();
+            await SaveUntil(()=>editor.Visible && Plain(editor.Html)=="原始描述" && ((WebBrowser)editor.Controls[0]).Document!=null,"Description did not open");
+            SaveCheck(!latest.Visible && editor.SimulateUserHtmlForTest("<p>本机输入</p>"),"Description input failed");
+            fake.PeerText="<p>网页最新描述</p>";
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled,"Stale description save remained blocked");
+            SaveCheck(Plain(editor.Html)=="本机输入" && unsavedUpdateEditors.Last().IsDirty() && latest.Visible &&
+                ui.Feedback.Text.Contains("网页最新描述") && fake.TextAttempts==1 && fake.TextWrites==0,"A stale description save overwrote or hid one version: "+ui.Feedback.Text);
+            latest.PerformClick();
+            await SaveUntil(()=>{preview=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>form.Text=="已保存的任务描述");return preview!=null;},"Description comparison did not open");
+            var readOnly=SaveControls(preview).OfType<ProgressHtmlEditor>().Single();
+            await SaveUntil(()=>Plain(readOnly.Html)=="网页最新描述" && readOnly.IsReadOnly,"Latest description is missing or editable");
+            preview.Close();preview=null;
+            cancel.PerformClick();
+            await SaveUntil(()=>cancel.Enabled && !latest.Visible,"Cancel did not exit the description conflict");
+            toggle.PerformClick();
+            SaveCheck(Plain(editor.Html)=="网页最新描述" && !unsavedUpdateEditors.Last().IsDirty(),"Cancel restored a stale version of the description");
+            editor.SimulateUserHtmlForTest("<p>共同结论</p>");
+            fake.PeerText="same";
+            save.PerformClick();await SaveUntil(()=>save.Enabled,"Matching description save did not finish");
+            SaveCheck(!unsavedUpdateEditors.Last().IsDirty() && !latest.Visible && fake.TextAttempts==2 && fake.TextWrites==0,"Same description caused a conflict or duplicate save: "+ui.Feedback.Text);
+            const string picture="<img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6AAAAAElFTkSuQmCC'>";
+            editor.SimulateUserHtmlForTest("<p>新描述配图</p>"+picture);
+            int uploads=fake.AttachmentWrites;
+            fake.RejectText=true;
+            save.PerformClick();await SaveUntil(()=>save.Enabled,"Description validation did not return");
+            SaveCheck(unsavedUpdateEditors.Last().IsDirty() && !latest.Visible && fake.AttachmentWrites==uploads+1 && fake.TextWrites==0,"An ordinary validation failure was accepted or misreported");
+            fake.LoseTextReply=true;
+            save.PerformClick();await SaveUntil(()=>save.Enabled,"Lost response was not verified");
+            SaveCheck(!unsavedUpdateEditors.Last().IsDirty() && fake.TextWrites==1 && fake.AttachmentWrites==uploads+1 &&
+                editor.ImageCount==1 && Plain(editor.Html).Contains("新描述配图"),"Failed/lost description write discarded content or duplicated attachments: "+ui.Feedback.Text);
+            Console.WriteLine("PASS native task description: guarded 422 conflict and read-only preview, cancel to latest, identical change, validation and lost response without duplicate upload.");
+        } catch(Exception error){failure=error;}
+        if(preview!=null)preview.Close();
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+    }
+    async Task DriveSubtaskRename(ProgressSaveHttp fake) {
+        Form dialog=null;
+        await SaveUntil(()=>{dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>form.Text=="子任务 · 父任务验收");return dialog!=null;},"Subtask editor did not open");
+        try{
+            var controls=SaveControls(dialog).ToList();
+            var input=controls.OfType<TextBox>().Single(box=>box.AccessibleName=="修改子任务名称");
+            var save=controls.OfType<Button>().Single(button=>button.Text=="保存名称");
+            var list=controls.OfType<ListView>().Single();
+            var feedback=dialog.Controls.OfType<Label>().Single();
+            list.Items[0].Selected=true;
+            await SaveUntil(()=>save.Enabled && input.Text==fake.ChildTitle,"Selecting child did not populate the name");
+            input.Text="本机子任务名";fake.PeerText="其他人保存的子任务名";
+            int writes=fake.TextWrites,attempts=fake.TextAttempts;
+            save.PerformClick();
+            await SaveUntil(()=>input.Enabled,"Failed child rename did not unfreeze input");
+            SaveCheck(fake.TextAttempts==attempts+1 && fake.TextWrites==writes && input.Text=="本机子任务名" && feedback.Text.Contains(fake.ChildTitle),"Child rename conflict hid or overwrote another title: "+feedback.Text);
+            input.Text=fake.ChildTitle;
+            save.PerformClick();
+            await SaveUntil(()=>input.Enabled && input.Text=="","Reconciled rename did not reload");
+            SaveCheck(list.Items[0].Text==fake.ChildTitle && fake.TextAttempts==attempts+1 && fake.TextWrites==writes,"Matching child title was rewritten");
+            Console.WriteLine("PASS native subtask rename keeps local input and shows the saved name on a racing PATCH, then accepts an identical value without writing.");
+        }finally{dialog.Close();}
+    }
+    async Task TestSubtaskRename(ProgressSaveHttp fake) {
+        toolbar=new FlowLayoutPanel();Controls.Add(toolbar);
+        var parent=tasks.Nodes.Add("父任务验收");parent.Tag=82L;tasks.SelectedNode=parent;
+        var driver=DriveSubtaskRename(fake);
+        await ShowSubtasks();
+        timer.Stop();
+        await driver;
+        parent.Remove();
+    }
     internal static int RunProgressSaveFixture(string directory,bool baseline) {
         int code=0;Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         using(var fake=new ProgressSaveHttp())
@@ -1195,6 +1301,8 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestProtectedProgressUpdate(fake);
                     if(!baseline)await host.TestGuardedProgressCreation(fake);
                     if(!baseline)await host.TestConcurrentProgressBranches(fake);
+                    if(!baseline)await host.TestDescriptionConflicts(fake);
+                    if(!baseline)await host.TestSubtaskRename(fake);
                 }
                 catch(Exception error){code=1;Console.Error.WriteLine(error);}
                 finally{host.Close();}
@@ -1230,6 +1338,7 @@ $windowText=[IO.File]::ReadAllText($windowSource).Replace([string][char]13,'')
 $displayPattern='            dialog.Show();'+[char]10+'            dialog.Activate();'
 if(!$windowText.Contains($displayPattern)){throw 'Hidden test dialog instrumentation could not find ShowEditorWindowAsync.'}
 $windowText=$windowText.Replace($displayPattern,'            dialog.Opacity=0;dialog.ShowInTaskbar=false;dialog.Show();')
+$windowText=$windowText.Replace('showChildren(parent);dialog.ShowDialog(this);','showChildren(parent);dialog.Opacity=0;dialog.ShowDialog(this);')
 [IO.File]::WriteAllText($windowSource,$windowText,[Text.UTF8Encoding]::new($true))
 # Keep the review dialog off screen and confirm through its real button.
 $historySource=Join-Path $copiedSources 'FloatingProgressReferences.cs'

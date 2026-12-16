@@ -792,6 +792,11 @@ internal sealed partial class FloatingWindow : Form {
                 var descriptionEditor=new ProgressHtmlEditor {Dock=DockStyle.Fill,Visible=false,AccessibleName="任务描述，支持粘贴图片，双击图片查看大图"};
                 var descriptionActions=new FlowLayoutPanel {Dock=DockStyle.Fill,Visible=false,WrapContents=false};
                 var saveDescription=new Button {Text="保存任务描述",AutoSize=true};var cancelDescription=new Button {Text="取消描述修改",AutoSize=true};descriptionActions.Controls.Add(saveDescription);descriptionActions.Controls.Add(cancelDescription);
+                var showSavedDescription=new Button{Text="查看已保存描述",AutoSize=true,Visible=false};
+                descriptionActions.Controls.Add(showSavedDescription);
+                var uploadedDescriptionFiles=new Dictionary<string,long>();
+                string conflictingDescription=null,submittedDescription=null;
+                int submittedDescriptionVersion=-1;
                 descriptionPanel.Controls.Add(descriptionHeader,0,0);descriptionPanel.Controls.Add(descriptionEditor,0,1);descriptionPanel.Controls.Add(descriptionActions,0,2);
                 var day=new ProgressDatePicker {Value=DateTime.Today,Dock=DockStyle.Fill};day.SetMarkedDates(ProgressDates(history));
                 var progress=new ProgressHtmlEditor {Dock=DockStyle.Fill,AccessibleName="当天进展与更正，图片直接嵌入正文，双击查看大图，选中后可按退格或 Delete 删除"};
@@ -806,8 +811,8 @@ internal sealed partial class FloatingWindow : Form {
                 var save=new Button {Text="保存当天进展 (Ctrl+Enter)",Dock=DockStyle.Fill};
                 var deleteTask=new Button {Text="删除此任务",Dock=DockStyle.Fill,BackColor=Color.Firebrick,ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
                 var actionRow=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=2,RowCount=1};actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,68));actionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,32));actionRow.Controls.Add(save,0,0);actionRow.Controls.Add(deleteTask,1,0);
-                var feedback=new Label {Dock=DockStyle.Fill};
-                var taskName=new TaskNameEditor(taskTitle,delegate(string original,string title){return WriteTaskName(id,original,title,delegate(string method,string path,object body){return Api(method,path,body);});},delegate(string message){if(!dialog.IsDisposed)feedback.Text=message;});
+                var feedback=new Label {Dock=DockStyle.Fill,AutoEllipsis=true,UseMnemonic=false};
+                var taskName=new TaskNameEditor(taskTitle,(original,title)=>SaveTaskName(id,original,title),delegate(string message){if(!dialog.IsDisposed)feedback.Text=message;});
                 taskName.Saved+=async delegate {
                     taskTitle=taskName.SavedTitle;dialog.Text="每日进展 · "+taskTitle;
                     if(taskCache.ContainsKey(id))taskCache[id]["title"]=taskTitle;
@@ -845,6 +850,13 @@ internal sealed partial class FloatingWindow : Form {
                 Func<bool> progressDirty=delegate{return !updateDiscarded && (progress.IsPastePending || ((progressDraftRestored || progress.ChangeVersion!=originalProgressVersion) && !SameProgressEditorContent(progress.Html,originalProgressEditorHtml)) || referenceSnapshot()!=originalReferenceSnapshot);};
                 Func<bool> descriptionDirty=delegate{return !updateDiscarded && (descriptionEditor.IsPastePending || (descriptionEditor.ChangeVersion!=originalDescriptionVersion && !SameProgressEditorContent(descriptionEditor.Html,originalDescriptionEditorHtml)));};
                 Action<bool> setDescriptionExpanded=delegate(bool expanded){descriptionExpanded=expanded;descriptionEditor.Visible=descriptionActions.Visible=expanded;descriptionPanel.RowStyles[2].Height=expanded?38:0;layout.RowStyles[0].Height=expanded?260:42;descriptionToggle.Text=expanded?"收起任务描述":"查看/编辑任务描述";if(expanded)descriptionEditor.FocusEditor();};
+                showSavedDescription.Click+=async delegate{
+                    if(conflictingDescription==null || descriptionSaving)return;
+                    showSavedDescription.Enabled=false;
+                    try{await ShowSavedTaskDescription(id,conflictingDescription,dialog);}
+                    catch(Exception error){if(!dialog.IsDisposed)feedback.Text="读取已保存描述失败："+error.Message;}
+                    finally{if(!dialog.IsDisposed)showSavedDescription.Enabled=true;}
+                };
                 Func<Task<bool>> writeDescription=async delegate {
                     if(descriptionSaving || taskName.Saving)return false;
                     descriptionSaving=true;saveDescription.Enabled=cancelDescription.Enabled=descriptionToggle.Enabled=false;
@@ -854,17 +866,44 @@ internal sealed partial class FloatingWindow : Form {
                         if(!descriptionDirty()){feedback.Text="任务描述没有需要保存的修改。";return true;}
                         descriptionEditor.SetReadOnly(true);
                         using(BeginFloatingSave()) {
-                        var latest=await Api("GET","/tasks/"+id,null);string latestDescription=latest.ContainsKey("description")?Convert.ToString(latest["description"]):"";if(latestDescription!=originalDescription)throw new Exception("任务描述已在其他窗口修改，请重新打开后合并。");
-                        string savedHtml=await PersistTaskDescriptionEditorImages(id,descriptionEditor.Html);var saved=await Api("PATCH","/tasks/"+id,new{description=savedHtml});originalDescription=saved.ContainsKey("description")?Convert.ToString(saved["description"]):savedHtml;
+                        string input=descriptionEditor.Html;
+                        int version=descriptionEditor.ChangeVersion;
+                        // A failed response must not upload the draft's pictures again.
+                        string target=version==submittedDescriptionVersion?submittedDescription:input;
+                        originalDescription=await WriteTaskText(id,"description",originalDescription,target,
+                            (method,path,body)=>Api(method,path,body),async delegate{
+                                submittedDescription=await PersistTaskDescriptionEditorImages(id,input,uploadedDescriptionFiles);
+                                submittedDescriptionVersion=version;
+                                return submittedDescription;
+                            });
+                        uploadedDescriptionFiles.Clear();submittedDescription=null;submittedDescriptionVersion=-1;
+                        conflictingDescription=null;showSavedDescription.Visible=false;
                         descriptionPersisted=true;originalDescriptionEditorHtml=descriptionEditor.Html;originalDescriptionVersion=descriptionEditor.ChangeVersion;
                         descriptionEditor.Html=await PrepareTaskDescriptionEditorHtml(id,originalDescription);originalDescriptionEditorHtml=descriptionEditor.Html;originalDescriptionVersion=descriptionEditor.ChangeVersion;feedback.Text="任务描述已保存。";return true;
                         }
+                    } catch(TaskTextConflict conflict) {
+                        conflictingDescription=conflict.Latest;showSavedDescription.Visible=true;
+                        feedback.Text="任务描述未保存："+conflict.Message;
+                        return false;
                     } catch(Exception error){feedback.Text=descriptionPersisted?"任务描述已保存，显示刷新未完成。"+FloatingRefreshFailure(error):"任务描述未保存："+FloatingSaveFailure(error);return descriptionPersisted;}
                     finally{descriptionSaving=false;if(!dialog.IsDisposed){saveDescription.Enabled=cancelDescription.Enabled=descriptionToggle.Enabled=true;descriptionEditor.SetReadOnly(false);}}
                 };
                 descriptionToggle.Click+=delegate{if(!descriptionSaving)setDescriptionExpanded(!descriptionExpanded);};
                 saveDescription.Click+=async delegate{await writeDescription();};
-                cancelDescription.Click+=async delegate{if(descriptionSaving)return;descriptionEditor.Html=await PrepareTaskDescriptionEditorHtml(id,originalDescription);originalDescriptionEditorHtml=descriptionEditor.Html;originalDescriptionVersion=descriptionEditor.ChangeVersion;setDescriptionExpanded(false);feedback.Text="任务描述修改已取消。";};
+                cancelDescription.Click+=async delegate{
+                    if(descriptionSaving)return;
+                    descriptionSaving=true;saveDescription.Enabled=cancelDescription.Enabled=descriptionToggle.Enabled=false;
+                    descriptionEditor.SetReadOnly(true);
+                    try {
+                        string current=conflictingDescription??originalDescription;
+                        descriptionEditor.Html=await PrepareTaskDescriptionEditorHtml(id,current);
+                        originalDescription=current;originalDescriptionEditorHtml=descriptionEditor.Html;originalDescriptionVersion=descriptionEditor.ChangeVersion;
+                        uploadedDescriptionFiles.Clear();submittedDescription=null;submittedDescriptionVersion=-1;
+                        conflictingDescription=null;showSavedDescription.Visible=false;
+                        setDescriptionExpanded(false);feedback.Text="任务描述修改已取消。";
+                    } catch(Exception error){feedback.Text="恢复已保存描述失败："+error.Message;}
+                    finally{descriptionSaving=false;if(!dialog.IsDisposed){saveDescription.Enabled=cancelDescription.Enabled=descriptionToggle.Enabled=true;descriptionEditor.SetReadOnly(false);}}
+                };
                 Action stash=delegate {if(updateDiscarded || selectedDay=="")return;if(progressDirty())drafts[selectedDay]=new ProgressDraft {Html=progress.Html,BaseVersion=commentVersion,BranchVersion=branchVersion,References=references.Select(item=>item.Copy()).ToList()};else drafts.Remove(selectedDay);};
                 Action cacheSelectedDay=delegate {
                     if(selectedDay=="")return;stash();ProgressDraft cached;
@@ -1285,7 +1324,7 @@ internal sealed partial class FloatingWindow : Form {
                 list.Columns.Add("子任务", 390);
                 var title = new TextBox { Dock = DockStyle.Fill, MaxLength = 250, AccessibleName = "新子任务名称" };
                 var priority = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "新子任务优先级" };InitializePriorityChoice(priority,defaultPriority);
-                var feedback = new Label { Dock = DockStyle.Bottom, Height = 46, Text = "子任务独立完成；在主列表中选择它可记录每日进展。" };
+                var feedback = new Label { Dock = DockStyle.Bottom, Height = 46, AutoEllipsis = true, UseMnemonic = false, Text = "子任务独立完成；在主列表中选择它可记录每日进展。" };
                 var add = new Button { Text = "添加子任务", Dock = DockStyle.Fill, Width = 95 };
                 var row = TaskCreationRow(title,priority,"新子任务名称",add);row.Dock=DockStyle.Top;row.Height=70;
                 var renameTitle = new TextBox { Dock = DockStyle.Fill, MaxLength = 250, AccessibleName = "修改子任务名称" };
@@ -1333,12 +1372,13 @@ internal sealed partial class FloatingWindow : Form {
                 };
                 rename.Click += async delegate {
                     if(writing || list.SelectedItems.Count == 0 || String.IsNullOrWhiteSpace(renameTitle.Text)) return;
-                    long childId = Convert.ToInt64(list.SelectedItems[0].Tag);
+                    var selectedChild=list.SelectedItems[0];
+                    long childId=Convert.ToInt64(selectedChild.Tag);
                     writing = true; rename.Enabled = false; renameTitle.Enabled = false; list.Enabled = false;
                     try {
-                        await Api("PATCH", "/tasks/" + childId, new { title = renameTitle.Text.Trim() });
+                        selectedChild.Text=await SaveTaskName(childId,selectedChild.Text,renameTitle.Text.Trim());
                         changed=true;renameTitle.Clear(); await reload("子任务名称已保存。");
-                    } catch { feedback.Text = "名称保存失败，输入已保留，请重试。"; }
+                    } catch(Exception error) {feedback.Text="子任务名称未保存："+FloatingSaveFailure(error);}
                     finally { writing = false; renameTitle.Enabled = true; list.Enabled = true; rename.Enabled = list.SelectedItems.Count > 0; }
                 };
                 renameTitle.KeyDown += delegate(object sender, KeyEventArgs e) { if(e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; rename.PerformClick(); } };

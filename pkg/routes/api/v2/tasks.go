@@ -149,6 +149,13 @@ func tasksRead(ctx context.Context, in *struct {
 		return nil, translateDomainError(err)
 	}
 	body := &taskReadOneBody{Task: *task, MaxPermission: models.Permission(maxPermission)}
+	if attempt := taskPatchFrom(ctx); attempt != nil {
+		attempt.expand = expand
+		attempt.base, err = attempt.snapshot(*body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	convertTasksToMarkdown(ctx, &body.Task)
 	return conditionalReadResponse(&in.Params, body, task.Updated, maxPermission)
 }
@@ -290,7 +297,7 @@ func tasksUpdate(ctx context.Context, in *struct {
 	if err := convertToHTML(ctx, &task.Description); err != nil {
 		return nil, translateDomainError(err)
 	}
-	if err := handler.DoUpdate(ctx, task, a); err != nil {
+	if err := updatePatchedTask(ctx, task, a); err != nil {
 		return nil, translateDomainError(err)
 	}
 	convertTasksToMarkdown(ctx, task)

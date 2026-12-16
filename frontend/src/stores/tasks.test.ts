@@ -29,6 +29,8 @@ const labelQueries = vi.hoisted(() => ({
 }))
 
 const labelSdk = vi.hoisted(() => ({
+	tasksRead: vi.fn(),
+	patchTasksRead: vi.fn(),
 	taskLabelsCreate: vi.fn(),
 	taskLabelsDelete: vi.fn(),
 	tasksCreate: vi.fn(),
@@ -56,6 +58,27 @@ const aDefault: ITaskReminder = {
 	relativePeriod: -3600,
 	relativeTo: REMINDER_PERIOD_RELATIVE_TO_TYPES.DUEDATE,
 } as ITaskReminder
+
+describe('task favorite edits', () => {
+	it('writes only the favorite flag and keeps the current task intact on error', async () => {
+		setActivePinia(createPinia())
+		const projects = useProjectStore()
+		vi.spyOn(projects, 'loadAllProjects').mockResolvedValue([])
+		const task = new TaskModel({id: 7, title: 'Open', isFavorite: false})
+		labelSdk.tasksRead.mockResolvedValue({data: {title: 'Changed', is_favorite: false}})
+		labelSdk.patchTasksRead.mockRejectedValueOnce({status: 403})
+		await expect(useTaskStore().toggleFavorite(task)).rejects.toMatchObject({status: 403})
+		expect(task.isFavorite).toBe(false)
+		labelSdk.patchTasksRead.mockResolvedValueOnce({data: {title: 'Changed', is_favorite: true}})
+		const result = await useTaskStore().toggleFavorite(task)
+		expect(result).toMatchObject({title: 'Open', isFavorite: true})
+		expect(labelSdk.patchTasksRead.mock.calls[1][0].body).toEqual([
+			{op: 'test', path: '/is_favorite', value: false},
+			{op: 'replace', path: '/is_favorite', value: true},
+		])
+		expect(projects.loadAllProjects).toHaveBeenCalledOnce()
+	})
+})
 
 describe('buildDefaultRemindersForQuickAdd', () => {
 	it('returns empty array when due date is null', () => {

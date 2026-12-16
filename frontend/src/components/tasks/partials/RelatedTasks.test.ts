@@ -1,10 +1,11 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount} from '@vue/test-utils'
 import RelatedTasks from './RelatedTasks.vue'
-import {tasksCreate, tasksRelationsCreate} from '@/client/generated'
+import {tasksCreate, tasksRelationsCreate, tasksRead, patchTasksRead} from '@/client/generated'
 import {taskHierarchySpan, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDepth'
 
-vi.mock('@/client/generated', () => ({tasksCreate: vi.fn(), tasksRelationsCreate: vi.fn(), patchTasksRead: vi.fn()}))
+vi.mock('@/client/generated', () => ({tasksCreate: vi.fn(), tasksRelationsCreate: vi.fn(), patchTasksRead: vi.fn(), tasksRead: vi.fn()}))
+vi.mock('@/helpers/playPop', () => ({playPopSound: vi.fn()}))
 vi.mock('@/services/task', () => ({default: class {loading = false}}))
 const relationService = vi.hoisted(() => ({remove: vi.fn(), create: vi.fn()}))
 vi.mock('@/services/taskRelation', () => ({default: class {loading = false; delete = relationService.remove; create = relationService.create}}))
@@ -24,6 +25,53 @@ const global = {stubs: {XButton: true, Icon: true, Multiselect: {name: 'Multisel
 beforeEach(() => {
 	vi.clearAllMocks()
 	vi.mocked(taskHierarchySpan).mockReset().mockResolvedValue(1)
+})
+
+describe('conditional related task edits', () => {
+	function open() {
+		const child = {id: 99, title: 'Before', projectId: 7, status: 'doing', done: false}
+		return mount(RelatedTasks, {props: {taskId: 42, projectId: 7, editEnabled: true, initialRelatedTasks: {subtask: [child as never]}}, global})
+	}
+
+	it('keeps a competing subtask rename visible until the user chooses a new name', async () => {
+		const wrapper = open()
+		await wrapper.get('[aria-label="修改子任务名称：Before"]').trigger('click')
+		await wrapper.get('#subtask-rename-99').setValue('Mine')
+		vi.mocked(patchTasksRead).mockRejectedValueOnce({status: 412})
+		vi.mocked(tasksRead).mockResolvedValueOnce({data: {title: 'Other'}} as never)
+		await wrapper.get('.subtask-rename').trigger('submit')
+		await flushPromises()
+		expect(vi.mocked(patchTasksRead).mock.calls[0][0].body).toEqual([
+			{op: 'test', path: '/title', value: 'Before'}, {op: 'replace', path: '/title', value: 'Mine'},
+		])
+		expect(wrapper.get('#subtask-rename-99').element).toHaveProperty('value', 'Mine')
+		expect(wrapper.get('[role=alert]').text()).toContain('Other')
+		vi.mocked(patchTasksRead).mockResolvedValueOnce({data: {title: 'Mine'}} as never)
+		await wrapper.get('.subtask-rename').trigger('submit')
+		await flushPromises()
+		expect(vi.mocked(patchTasksRead).mock.calls[1][0].body?.[0].value).toBe('Other')
+		expect(wrapper.text()).toContain('Mine')
+		wrapper.unmount()
+	})
+
+	it('checks the original status and never submits an old title when ticking a child', async () => {
+		const wrapper = open()
+		vi.mocked(patchTasksRead).mockRejectedValueOnce({status: 422})
+		vi.mocked(tasksRead).mockResolvedValueOnce({data: {status: 'hold', done: false, title: 'Another title'}} as never)
+		wrapper.getComponent({name: 'FancyCheckbox'}).vm.$emit('update:modelValue', true)
+		await flushPromises()
+		expect(vi.mocked(patchTasksRead).mock.calls[0][0].body).toEqual([
+			{op: 'test', path: '/status', value: 'doing'}, {op: 'replace', path: '/status', value: 'done'},
+		])
+		expect(wrapper.text()).toContain('已加载最新状态')
+		expect(wrapper.getComponent({name: 'FancyCheckbox'}).props('modelValue')).toBe(false)
+		vi.mocked(patchTasksRead).mockResolvedValueOnce({data: {status: 'done', done: true}} as never)
+		wrapper.getComponent({name: 'FancyCheckbox'}).vm.$emit('update:modelValue', true)
+		await flushPromises()
+		expect(vi.mocked(patchTasksRead).mock.calls[1][0].body?.[0].value).toBe('hold')
+		expect(wrapper.getComponent({name: 'FancyCheckbox'}).props('modelValue')).toBe(true)
+		wrapper.unmount()
+	})
 })
 
 describe('atomic subtask creation', () => {

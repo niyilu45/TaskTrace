@@ -1,5 +1,8 @@
 import {computed, ref, type Ref, shallowReactive, watch, type ComputedRef} from 'vue'
-import {klona} from 'klona/lite'
+import {saveTaskFields, type DateKey} from '@/helpers/saveTaskFields'
+import {parseDateOrNull} from '@/helpers/parseDateOrNull'
+import {toISOStringOrNull} from '@/helpers/time/toISOStringOrNull'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
 
 import type {Filters} from '@/composables/useRouteFilters'
 import type {ITask, ITaskPartialWithId} from '@/modelTypes/ITask'
@@ -14,6 +17,19 @@ import {useTaskStore} from '@/stores/tasks'
 import type {IProjectView} from '@/modelTypes/IProjectView'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {tasktraceNewTaskStoredPriority} from '@/helpers/tasktracePriority'
+
+const dateFields = [
+	['startDate', 'start_date'],
+	['endDate', 'end_date'],
+	['dueDate', 'due_date'],
+] as const
+type Dates = Partial<Record<DateKey, string | null>>
+interface Drag {
+	row: ITask
+	confirmed: Dates
+	target: Dates
+	saving?: Promise<void>
+}
 
 export interface UseGanttTaskListReturn {
 	tasks: Ref<Map<ITask['id'], ITask>>
@@ -56,12 +72,14 @@ export function useGanttTaskList<F extends Filters>(
 	 * Load and assign new tasks
 	 * Normally there is no need to trigger this manually
 	 */
+	let loadVersion = 0
 	async function loadTasks() {
+		const version = ++loadVersion
 		const params: TaskFilterParams = filterToApiParams(filters.value)
 
 		const loadedTasks = await fetchTasks(params)
-		tasks.value = new Map()
-		loadedTasks.forEach(t => tasks.value.set(t.id, t))
+		if (version !== loadVersion) return
+		tasks.value = new Map(loadedTasks.map(task => [task.id, task]))
 	}
 
 	/**
@@ -94,30 +112,75 @@ export function useGanttTaskList<F extends Filters>(
 		return newTask
 	}
 
-	async function updateTask(task: ITaskPartialWithId) {
-		const oldTask = klona(tasks.value.get(task.id))
+	// Coalesce rapid drags on one row. Only a confirmed write can advance
+	// its baseline. Other tasks can be saved independently.
+	const pending = new Map<number, Drag>()
 
-		if (!oldTask) return
-
-		// we extend the task with potentially missing info
-		const newTask: ITask = {
-			...oldTask,
-			...task,
-		}
-
-		// set in expectation that server update works
-		tasks.value.set(newTask.id, newTask)
-
+	async function saveDates(id: number, drag: Drag) {
+		const current = () => pending.get(id) === drag && tasks.value.get(id) === drag.row
 		try {
-			const updatedTask = await taskService.update(newTask)
-			// update the task with possible changes from server
-			tasks.value.set(updatedTask.id, updatedTask)
-			success('Saved')
-		} catch (_) {
-			error('Something went wrong saving the task')
-			// roll back changes
-			tasks.value.set(task.id, oldTask)
+			while (current()) {
+				const before: Dates = {}, changes: Dates = {}
+				for (const [, key] of dateFields) {
+					if (drag.target[key] === drag.confirmed[key]) continue
+					before[key] = drag.confirmed[key]
+					changes[key] = drag.target[key]
+				}
+				if (!Object.keys(changes).length) break
+				const {data, conflict} = await saveTaskFields(id, before, changes)
+				publishTasktraceTaskChanges([{task_id: id, project_id: drag.row.projectId}])
+				if (!current()) return
+				if (conflict) {
+					// A queued drag was also based on the old dates. Never
+					// silently resubmit it against another editor's version.
+					for (const [, key] of dateFields) {
+						if (key in drag.target && key in data) drag.confirmed[key] = data[key] ?? null
+					}
+					error({message: '甘特图日期已在其他地方修改，已加载最新日期，请核对后重试。'})
+					return
+				}
+				Object.assign(drag.confirmed, changes)
+			}
+			if (current()) success('Saved')
+		} catch (cause) {
+			if (current()) error(cause)
+		} finally {
+			// A refresh can replace or remove the row while the request runs.
+			// Never reinsert it or overwrite unrelated updates on rollback.
+			if (current()) {
+				for (const [field, key] of dateFields) {
+					if (toISOStringOrNull(drag.row[field]) === drag.target[key] && drag.target[key] !== drag.confirmed[key]) {
+						drag.row[field] = parseDateOrNull(drag.confirmed[key])
+					}
+				}
+			}
+			if (pending.get(id) === drag) pending.delete(id)
 		}
+	}
+
+	async function updateTask(task: ITaskPartialWithId) {
+		const row = tasks.value.get(task.id)
+		if (!row) return
+		const previous = pending.get(task.id)
+		const drag: Drag = previous?.row === row ? previous : {row, confirmed: {}, target: {}}
+		const next = {...row}
+		let changed = false
+		// The chart supplies only persisted date endpoints. A missing endpoint
+		// can be synthetic, and an unchanged one must not block a peer's edit.
+		for (const [field, key] of dateFields) {
+			const value = task[field]
+			if (value === undefined || toISOStringOrNull(row[field]) === toISOStringOrNull(value)) continue
+			if (!(key in drag.confirmed)) drag.confirmed[key] = toISOStringOrNull(row[field])
+			drag.target[key] = toISOStringOrNull(value)
+			next[field] = value
+			changed = true
+		}
+		if (!changed) return
+		tasks.value.set(task.id, next)
+		drag.row = tasks.value.get(task.id)!
+		pending.set(task.id, drag)
+		drag.saving ??= saveDates(task.id, drag)
+		await drag.saving
 	}
 
 

@@ -3,13 +3,15 @@ import {enableAutoUnmount, flushPromises, shallowMount} from '@vue/test-utils'
 import {createPinia} from 'pinia'
 import TaskModel from '@/models/task'
 import TaskReminderModel from '@/models/taskReminder'
+import Datepicker from '@/components/input/Datepicker.vue'
+import RepeatAfter from '@/components/tasks/partials/RepeatAfter.vue'
 import Reminders from '@/components/tasks/partials/Reminders.vue'
 import PercentDoneSelect from '@/components/tasks/partials/PercentDoneSelect.vue'
 import Description from '@/components/tasks/partials/Description.vue'
 import TaskDetailView from './TaskDetailView.vue'
 
 const mocks = vi.hoisted(() => ({
-	patch: vi.fn(), latest: vi.fn(), error: vi.fn(), success: vi.fn(),
+	legacy: vi.fn(), shortcuts: vi.fn(), patch: vi.fn(), latest: vi.fn(), error: vi.fn(), success: vi.fn(),
 	read: vi.fn(), replace: vi.fn(), upload: vi.fn(), updateBucket: vi.fn(), reminders: vi.fn(),
 }))
 vi.mock('vue-router', async original => ({
@@ -28,7 +30,7 @@ vi.mock('@/components/tasks/partials/Attachments.vue', () => ({default: {}}))
 vi.mock('@/components/tasks/partials/RelatedTasks.vue', () => ({default: {}}))
 vi.mock('@/components/tasks/partials/TeamCollaboration.vue', () => ({default: {}}))
 vi.mock('@/components/tasks/partials/TaskMarkdownExport.vue', () => ({default: {}}))
-vi.mock('@/components/input/Datepicker.vue', () => ({default: {}}))
+vi.mock('@/components/input/Datepicker.vue', () => ({default: {name: 'Datepicker', props: ['modelValue']}}))
 vi.mock('@/components/time-tracking/TaskTimeTracking.vue', () => ({default: {}}))
 vi.mock('@/components/input/ColorPicker.vue', () => ({default: {}}))
 vi.mock('vuemoji-picker', () => ({VuemojiPicker: {}}))
@@ -43,20 +45,22 @@ vi.mock('@/message', async original => ({
 	error: mocks.error, success: mocks.success,
 }))
 vi.mock('@/helpers/playPop', () => ({playPopSound: vi.fn()}))
-vi.mock('@/services/task', () => ({default: class {get = mocks.read}}))
+vi.mock('@/services/task', () => ({default: class {get = mocks.read; update = mocks.legacy}}))
 vi.mock('@/helpers/attachments', async original => ({
 	...await original<typeof import('@/helpers/attachments')>(),
 	uploadFile: mocks.upload,
 }))
 vi.mock('@/stores/kanban', () => ({useKanbanStore: () => ({setTaskInBucket: mocks.updateBucket, ensureTaskIsInCorrectBucket: mocks.updateBucket})}))
 vi.mock('@/composables/useTasktraceTaskChanges', () => ({useTasktraceTaskChanges: vi.fn()}))
-vi.mock('@/composables/useTaskDetailShortcuts', () => ({useTaskDetailShortcuts: vi.fn()}))
+vi.mock('@/composables/useTaskDetailShortcuts', () => ({useTaskDetailShortcuts: mocks.shortcuts}))
 vi.mock('@/composables/useTitle', () => ({useTitle: vi.fn()}))
 vi.mock('@/helpers/scrollIntoView', () => ({scrollIntoView: vi.fn()}))
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
 	vi.clearAllMocks()
+	mocks.latest.mockReset()
+	mocks.patch.mockReset()
 	mocks.read.mockReset().mockImplementation(({id}) => Promise.resolve(new TaskModel({id, title: 'Task ' + id})))
 })
 
@@ -71,6 +75,91 @@ function open() {
 		},
 	})
 }
+
+describe('task detail field edits', () => {
+	const due = '2027-03-06T06:30:00Z'
+	const changed = '2027-03-07T06:30:00Z'
+	function fields() {
+		mocks.read.mockResolvedValueOnce(new TaskModel({id: 1, maxPermission: 1, dueDate: new Date(due), description: 'local', repeatAfter: 86400}))
+		return open()
+	}
+
+	it('does not perform a whole task save when Ctrl+S is pressed with no staged dates', async () => {
+		const wrapper = fields()
+		await flushPromises()
+		mocks.shortcuts.mock.calls[0][0].onSave()
+		await flushPromises()
+		expect(mocks.legacy).not.toHaveBeenCalled()
+		expect(mocks.patch).not.toHaveBeenCalled()
+		expect(wrapper.getComponent(Description).props('modelValue')).toMatchObject({description: 'local'})
+	})
+
+	it('only writes the selected date and ignores unrelated fields in the receipt', async () => {
+		const wrapper = fields()
+		await flushPromises()
+		mocks.latest.mockResolvedValueOnce({data: {due_date: due, title: 'Other'}})
+		mocks.patch.mockResolvedValueOnce({data: {due_date: changed, description: 'remote', title: 'Other'}})
+		const picker = wrapper.getComponent(Datepicker)
+		picker.vm.$emit('update:modelValue', new Date(changed))
+		await flushPromises()
+		expect(mocks.patch).not.toHaveBeenCalled()
+		picker.vm.$emit('closeOnChange', false)
+		await flushPromises()
+		expect(mocks.legacy).not.toHaveBeenCalled()
+		expect(mocks.patch.mock.calls[0][0].body).toEqual([
+			{op: 'test', path: '/due_date', value: due},
+			{op: 'replace', path: '/due_date', value: new Date(changed).toISOString()},
+		])
+		expect(wrapper.getComponent(Description).props('modelValue')).toMatchObject({dueDate: new Date(changed), description: 'local'})
+	})
+
+	it('displays a competing due date without replacing it or losing local text', async () => {
+		const wrapper = fields()
+		await flushPromises()
+		mocks.latest.mockResolvedValueOnce({data: {due_date: changed, description: 'remote'}})
+		const picker = wrapper.getComponent(Datepicker)
+		picker.vm.$emit('update:modelValue', null)
+		picker.vm.$emit('closeOnChange', false)
+		await flushPromises()
+		expect(mocks.patch).not.toHaveBeenCalled()
+		expect(mocks.error).toHaveBeenCalledWith({message: expect.stringContaining('已修改')})
+		expect(wrapper.getComponent(Description).props('modelValue')).toMatchObject({dueDate: new Date(changed), description: 'local'})
+	})
+
+	it('tests both schedule fields when changing repeat mode and ignores stale title data', async () => {
+		const wrapper = fields()
+		await flushPromises()
+		mocks.latest.mockResolvedValueOnce({data: {repeat_after: 86400, repeat_mode: 0}})
+		mocks.patch.mockResolvedValueOnce({data: {repeat_after: 86400, repeat_mode: 1, title: 'Other'}})
+		wrapper.getComponent(RepeatAfter).vm.$emit('update:modelValue', {repeatMode: 1, repeatAfter: {type: 'days', amount: 1}})
+		await flushPromises()
+		expect(mocks.patch.mock.calls[0][0].body).toEqual([
+			{op: 'test', path: '/repeat_mode', value: 0},
+			{op: 'test', path: '/repeat_after', value: 86400},
+			{op: 'replace', path: '/repeat_mode', value: 1},
+		])
+		expect(wrapper.getComponent(Description).props('modelValue')).toMatchObject({repeatMode: 1, description: 'local'})
+	})
+
+	it('does not apply a previous field save to an already reopened card', async () => {
+		const wrapper = fields()
+		await flushPromises()
+		let finish!: () => void
+		mocks.latest.mockResolvedValueOnce({data: {due_date: due}})
+		mocks.patch.mockReturnValueOnce(new Promise(resolve => {finish = () => resolve({data: {due_date: changed}})}))
+		const picker = wrapper.getComponent(Datepicker)
+		picker.vm.$emit('update:modelValue', new Date(changed))
+		picker.vm.$emit('closeOnChange', false)
+		await flushPromises()
+		await wrapper.setProps({taskId: 2})
+		await flushPromises()
+		await wrapper.setProps({taskId: 1})
+		await flushPromises()
+		finish()
+		await flushPromises()
+		expect(wrapper.getComponent(Description).props('modelValue')).toMatchObject({id: 1, dueDate: null})
+	})
+})
 
 describe('task detail navigation', () => {
 	it('updates only status and reloads a concurrent change without touching the description', async () => {

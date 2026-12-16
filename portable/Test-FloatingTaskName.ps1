@@ -16,19 +16,27 @@ using System.IO;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+internal sealed partial class FloatingWindow {
+    internal static Exception StaleName(){return new FloatingApiException(422,"PATCH","/tasks/42","test failed");}
+}
 static class FloatingTaskNameTests {
     static void Check(bool value,string message){if(!value)throw new Exception(message);}
     [STAThread] static int Main() {
         int code=0;Application.EnableVisualStyles();
         using(var host=new Form{ClientSize=new Size(592,116),Opacity=0,ShowInTaskbar=false,Font=new Font("Microsoft YaHei UI",9F),Text="任务名编辑验收"}) {
+            string race=null;
             string stored="协作任务原名",feedback="";int reads=0,writes=0;bool denied=false;TaskCompletionSource<bool> pending=null;
             Func<string,string,object,Task<Dictionary<string,object>>> api=async delegate(string method,string path,object body) {
                 Check(path=="/tasks/42","Rename targeted the wrong task or created a comment");
                 if(method=="GET"){reads++;if(pending!=null)await pending.Task;return new Dictionary<string,object>{{"title",stored}};}
                 Check(method=="PATCH","Rename must use a partial update");writes++;
                 if(denied)throw new Exception("当前不具备写权限");
-                var payload=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(new JavaScriptSerializer().Serialize(body));
-                Check(payload.Count==1 && payload.ContainsKey("title"),"Rename overwrote unrelated task data");stored=(string)payload["title"];
+                var patch=new JavaScriptSerializer().Deserialize<Dictionary<string,object>[]>(new JavaScriptSerializer().Serialize(body));
+                Check(body is object[] && patch.Length==2 && (string)patch[0]["op"]=="test" && (string)patch[1]["op"]=="replace" &&
+                    (string)patch[0]["path"]=="/title" && (string)patch[1]["path"]=="/title","Rename must guard and replace only the name");
+                if(race!=null){stored=race;race=null;}
+                if((string)patch[0]["value"]!=stored)throw FloatingWindow.StaleName();
+                stored=(string)patch[1]["value"];
                 return new Dictionary<string,object>{{"title",stored}};
             };
             using(var editor=new TaskNameEditor(stored,(original,title)=>FloatingWindow.WriteTaskName(42,original,title,api),message=>feedback=message)) {
@@ -49,6 +57,13 @@ static class FloatingTaskNameTests {
                         editor.Input.Text="本机改名";stored="协作成员已改名";int before=writes;
                         Check(!await editor.Save() && writes==before && editor.Dirty && feedback.Contains("协作成员"),"Concurrent rename was overwritten");
                         editor.Input.Text=stored;Check(await editor.Save() && !editor.Dirty && writes==before,"Already-applied remote name caused a duplicate update");
+                        editor.Input.Text="保存前输入";race="读取之后的他人修改";before=writes;
+                        Check(!await editor.Save() && writes==before+1 && editor.Dirty && editor.Input.Text=="保存前输入" &&
+                            stored=="读取之后的他人修改" && feedback.Contains(stored),"A peer rename between GET and PATCH was lost or not shown");
+                        editor.Input.Text=stored;Check(await editor.Save() && writes==before+1 && !editor.Dirty,"Existing rename did not reconcile");
+                        race=editor.Input.Text="两人名称一致";
+                        Check(await editor.Save() && !editor.Dirty && writes==before+2 && stored=="两人名称一致","Identical concurrent rename conflicted or retried");
+                        Console.WriteLine("PASS guarded rename preserves the latest and local title after a 422; identical rename needs no second PATCH.");
                         editor.CanSave=()=>false;editor.Input.Text="下一次修改";before=reads;
                         Check(!await editor.Save() && reads==before && editor.Dirty,"Concurrent progress save was not respected");editor.CanSave=()=>true;
                         pending=new TaskCompletionSource<bool>();var save=editor.Save();Check(editor.Saving && editor.Input.ReadOnly && !editor.SaveButton.Enabled && !await editor.Save(),"Pending save allowed duplicate edits");

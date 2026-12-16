@@ -176,9 +176,10 @@
 				>
 					<div class="is-flex is-align-items-center">
 						<FancyCheckbox
-							v-model="task.done"
 							class="task-done-checkbox"
-							@update:modelValue="toggleTaskDone(task)"
+							:model-value="pendingDone.get(task.id) ?? task.done"
+							:disabled="!editEnabled || pendingDone.has(task.id)"
+							@update:modelValue="toggleTaskDone(task, $event)"
 						/>
 						<RouterLink
 							v-if="renamingId !== task.id"
@@ -208,6 +209,12 @@
 								class="label"
 								:for="`subtask-rename-${task.id}`"
 							>修改子任务名称</label>
+							<p
+								v-if="renameConflict !== null"
+								role="alert"
+							>
+								子任务名称已在其他地方修改。最新名称为「{{ renameConflict }}」。
+							</p>
 							<div class="field has-addons">
 								<div class="control is-expanded">
 									<input
@@ -226,7 +233,7 @@
 										class="button is-primary"
 										:disabled="renameSaving || !renameTitle.trim()"
 									>
-										保存名称
+										{{ renameConflict !== null ? '保存我的名称' : '保存名称' }}
 									</button>
 								</div>
 								<div class="control">
@@ -236,7 +243,7 @@
 										:disabled="renameSaving"
 										@click="cancelRename"
 									>
-										取消
+										{{ renameConflict !== null ? '使用最新名称' : '取消' }}
 									</button>
 								</div>
 							</div>
@@ -245,7 +252,7 @@
 							v-else-if="editEnabled && rts.kind === 'subtask'"
 							type="button"
 							class="button is-small"
-							:disabled="renameSaving"
+							:disabled="renamingId !== null"
 							:aria-label="`修改子任务名称：${task.title}`"
 							@click="startRename(task)"
 						>
@@ -302,7 +309,10 @@ import {useRoute} from 'vue-router'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {TASKTRACE_DEFAULT_STORED_PRIORITY} from '@/helpers/tasktracePriority'
 import {useTasktraceUndoGuard, undoGroupHeaders} from '@/helpers/tasktraceUndo'
-import {patchTasksRead, tasksCreate} from '@/client/generated'
+import {tasksCreate} from '@/client/generated'
+import {saveTaskText} from '@/helpers/saveTaskText'
+import {TASK_STATUSES} from '@/types/ITaskStatus'
+import {saveTaskStatus} from '@/helpers/saveTaskStatus'
 import TaskService from '@/services/task'
 import {createSubtaskRequestKey, taskHierarchySpan, MAX_TASK_DEPTH, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDepth'
 import TaskModel, {getTaskIdentifier} from '@/models/task'
@@ -483,34 +493,49 @@ async function submitSubtask(title: string, quickAdd: boolean) {
 const renamingId = ref<number | null>(null)
 const renameTitle = ref('')
 const renameSaving = ref(false)
+const renameConflict = ref<string | null>(null)
+let renameBase = ''
 function startRename(task: ITask) {
 	renamingId.value = task.id
-	renameTitle.value = task.title
+	renameTitle.value = renameBase = task.title
+	renameConflict.value = null
 	subtaskMessage.value = ''
 }
 function cancelRename() {
-	if (!renameSaving.value) renamingId.value = null
+	if (renameSaving.value) return
+	renamingId.value = null
+	renameConflict.value = null
+	subtaskMessage.value = ''
 }
-watch(() => props.taskId, () => { renamingId.value = null })
+watch([() => props.taskId, () => props.projectId], () => {
+	renameSaving.value = false
+	cancelRename()
+})
 async function saveSubtaskName() {
 	if (!props.editEnabled || renameSaving.value || renamingId.value === null || !renameTitle.value.trim()) return
 	const id = renamingId.value
-	const parentId = props.taskId
+	const editor = subtaskEditor
 	const title = renameTitle.value.trim()
+	const original = renameConflict.value ?? renameBase
+	if (title === original) return cancelRename()
 	renameSaving.value = true
 	try {
-		await patchTasksRead({path: {task: id}, body: [{op: 'replace', path: '/title', value: title}]})
-		if (props.taskId !== parentId) return
+		const result = await saveTaskText({id, projectId: props.projectId}, 'title', original, title, props.taskId)
+		if (editor !== subtaskEditor) return
 		const child = relatedTasks.value.subtask?.find(task => task.id === id)
-		if (child) child.title = title
+		if (child) child.title = result.value
+		if (result.conflict) {
+			renameConflict.value = result.value
+			subtaskMessage.value = ''
+			return
+		}
 		renamingId.value = null
 		subtaskMessage.value = '子任务名称已保存。'
 	} catch (cause) {
-		if (props.taskId === parentId) {
-			const detail = getErrorText(cause)
-			subtaskMessage.value = `名称保存失败，输入已保留，请重试。${detail ? ` 原因：${detail}` : ''}`
-		}
-	} finally { renameSaving.value = false }
+		if (editor === subtaskEditor) subtaskMessage.value = taskSaveFailureMessage(cause)
+	} finally {
+		if (editor === subtaskEditor) renameSaving.value = false
+	}
 }
 
 async function findTasks(newQuery: string) {
@@ -695,34 +720,36 @@ async function createAndRelateTask(title: string) {
 	}
 }
 
-async function toggleTaskDone(task: ITask) {
-	const requestedDone = task.done
+// Related rows are lightweight snapshots. Never send their stale title,
+// description, dates or reminders back when only the checkbox changed.
+const pendingDone = reactive(new Map<number, boolean>())
+async function toggleTaskDone(task: ITask, done: boolean) {
+	if (!props.editEnabled || pendingDone.has(task.id) || done === task.done) return
+	const editor = subtaskEditor, parentId = props.taskId
+	const id = task.id
+	const status = done ? TASK_STATUSES.DONE : TASK_STATUSES.TODO
+	pendingDone.set(id, done)
+	subtaskMessage.value = ''
 	try {
-		await taskStore.update(task)
+		const {fields, conflict} = await saveTaskStatus(task, status, {parentId})
+		if (editor !== subtaskEditor) return
+		for (const tasks of Object.values(relatedTasks.value)) {
+			const row = tasks?.find(item => item.id === id)
+			if (row) Object.assign(row, fields)
+		}
+		if (conflict) {
+			subtaskMessage.value = '任务状态已在其他地方修改，已加载最新状态，请核对后重试。'
+			return
+		}
+		if (done) playPopSound()
+		success({message: t('task.detail.updateSuccess')})
 	} catch (cause) {
-		task.done = !requestedDone
-		error(cause)
-		return
+		if (editor === subtaskEditor) error(cause)
+	} finally {
+		pendingDone.delete(id)
 	}
-	
-	if (task.done) {
-		playPopSound()
-	}
-	
-	// Find the task in the project and update it so that it is correctly strike through
-	Object.entries(relatedTasks.value).some(([kind, tasks]) => {
-		return (tasks as ITask[]).some((t, key) => {
-			const found = t.id === task.id
-			if (found) {
-				relatedTasks.value[kind as IRelationKind]![key] = task
-			}
-			return found
-		})
-	})
-
-	success({message: t('task.detail.updateSuccess')})
 }
-useTasktraceUndoGuard(() => subtaskSaving.value || renameSaving.value || !!subtaskTitle.value.trim() || renamingId.value !== null || showNewRelationForm.value, '请先完成或取消子任务编辑。')
+useTasktraceUndoGuard(() => pendingDone.size > 0 || subtaskSaving.value || renameSaving.value || !!subtaskTitle.value.trim() || renamingId.value !== null || showNewRelationForm.value, '请先完成或取消子任务编辑。')
 </script>
 
 <style lang="scss" scoped>

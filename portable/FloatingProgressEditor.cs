@@ -375,14 +375,76 @@ internal sealed class ProgressHtmlEditor : UserControl {
 }
 
 internal sealed partial class FloatingWindow {
-    internal static async Task<string> WriteTaskName(long id,string original,string title,Func<string,string,object,Task<Dictionary<string,object>>> request) {
-        var latest=await request("GET","/tasks/"+id,null);
-        string current=Convert.ToString(latest["title"]);
-        if(String.Equals(current,title,StringComparison.Ordinal))return current;
-        if(!String.Equals(current,original,StringComparison.Ordinal))throw new Exception("任务名已在其他窗口或由协作成员修改，请重新打开任务后再编辑。");
-        // Patch only the name, preserving progress, description and outstanding items.
-        var saved=await request("PATCH","/tasks/"+id,new{title=title});
-        return saved.ContainsKey("title")?Convert.ToString(saved["title"]):title;
+    sealed class TaskTextConflict : Exception {
+        internal readonly string Latest;
+        internal TaskTextConflict(string field,string latest) : base(Explain(field,latest)) {Latest=latest;}
+        static string Explain(string field,string latest) {
+            if(field=="title")return "最新名称为“"+latest+"”。其他窗口或协作成员已修改名称，输入已保留。";
+            string text=Plain(latest).Replace("\r"," ").Replace("\n"," ").Trim();
+            int images=ProgressEditorImageKeys(latest).Count;
+            if(images>0)text+="（"+images+" 张图片）";
+            return "输入已保留，可查看已保存描述。最新内容为"+(text==""?"（空）":text);
+        }
+    }
+    static bool SameTaskText(string field,string left,string right) {
+        return String.Equals(left,right,StringComparison.Ordinal) || (field=="description" && SameProgressEditorContent(left,right));
+    }
+    static string CurrentTaskText(Dictionary<string,object> task,string field) {
+        return task.ContainsKey(field)?Convert.ToString(task[field]):"";
+    }
+    // The initial read avoids unnecessary uploads. Only the test in the same
+    // PATCH as the replacement guards against changes while a save is in flight.
+    static async Task<string> WriteTaskText(long id,string field,string original,string input,
+        Func<string,string,object,Task<Dictionary<string,object>>> request,Func<Task<string>> prepare=null) {
+        string path="/tasks/"+id;
+        string current=CurrentTaskText(await request("GET",path,null),field);
+        if(SameTaskText(field,current,input))return current;
+        if(current!=original)throw new TaskTextConflict(field,current);
+        string value=prepare==null?input:await prepare();
+        if(SameTaskText(field,current,value))return current;
+        Exception failure;
+        try {
+            var saved=await request("PATCH",path,new object[]{
+                new{op="test",path="/"+field,value=current},
+                new{op="replace",path="/"+field,value=value}
+            });
+            return saved.ContainsKey(field)?CurrentTaskText(saved,field):value;
+        } catch(Exception error) {
+            var api=error as FloatingApiException;
+            if(!(error is HttpRequestException || error is TimeoutException ||
+                (api!=null && !api.SessionRenewal && (api.Status==422 || api.Status==409 || api.Status==412 || api.Status>=500))))throw;
+            failure=error;
+        }
+        // Never replay a stale replacement. A matching value can be a
+        // concurrent identical save or a committed write with a lost reply.
+        current=CurrentTaskText(await request("GET",path,null),field);
+        if(SameTaskText(field,current,value))return current;
+        if(current!=original)throw new TaskTextConflict(field,current);
+        throw failure;
+    }
+    internal static Task<string> WriteTaskName(long id,string original,string title,Func<string,string,object,Task<Dictionary<string,object>>> request) {
+        return WriteTaskText(id,"title",original,title,request);
+    }
+    async Task<string> SaveTaskName(long id,string original,string title) {
+        using(BeginFloatingSave())return await WriteTaskName(id,original,title,(method,path,body)=>Api(method,path,body));
+    }
+
+    async Task ShowSavedTaskDescription(long id,string html,Form owner) {
+        using(var viewer=DpiDialog(new Form{Text="已保存的任务描述",Width=580,Height=420,Font=Font,TopMost=TopMost,ShowInTaskbar=true})) {
+            var content=new ProgressHtmlEditor{Dock=DockStyle.Fill,AccessibleName="已保存的任务描述（只读）"};
+            content.SetReadOnly(true);
+            content.Html=await PrepareTaskDescriptionEditorHtml(id,html);
+            if(owner.IsDisposed)return;
+            content.ImageDoubleClicked+=async delegate(object sender,ProgressEditorImageEventArgs image) {
+                try{await ShowProgressEditorImage(image,viewer,"任务描述图片");}
+                catch(Exception error){if(!viewer.IsDisposed)viewer.Text="图片预览失败："+error.Message;}
+            };
+            viewer.Controls.Add(content);
+            FormClosedEventHandler close=delegate{if(!viewer.IsDisposed)viewer.Close();};
+            owner.FormClosed+=close;
+            try{await ShowEditorWindowAsync(viewer,owner);}
+            finally{owner.FormClosed-=close;}
+        }
     }
 
     GalleryImage ProgressEditorGalleryImage(ProgressEditorImageEventArgs image,string caption) {
@@ -466,7 +528,7 @@ internal sealed partial class FloatingWindow {
     }
 
     Task<string> PersistProgressEditorImages(long taskId,string html,Dictionary<string,long> uploaded=null) {return PersistInlineEditorImages(taskId,html,false,uploaded);}
-    Task<string> PersistTaskDescriptionEditorImages(long taskId,string html) {return PersistInlineEditorImages(taskId,html,true);}
+    Task<string> PersistTaskDescriptionEditorImages(long taskId,string html,Dictionary<string,long> uploaded=null) {return PersistInlineEditorImages(taskId,html,true,uploaded);}
     Task<string> PersistOutstandingNoteEditorImages(long taskId,string html,Dictionary<string,long> uploaded) {return PersistInlineEditorImages(taskId,html,true,uploaded);}
 }
 

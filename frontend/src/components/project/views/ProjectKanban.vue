@@ -636,14 +636,17 @@ async function updateTaskPosition(e) {
 		// Make sure the first and second task don't both get position 0 assigned
 		if (newTaskIndex === 0 && taskAfter !== null && taskAfter.position === 0) {
 			const taskAfterAfter = newBucket.tasks[newTaskIndex + 2] ?? null
-			const newTaskAfter = klona(taskAfter) // cloning the task to avoid pinia store manipulation
-			newTaskAfter.bucketId = newBucket.id
-			newTaskAfter.position = calculateItemPosition(
+			const nextPosition = calculateItemPosition(
 				0,
 				taskAfterAfter !== null ? taskAfterAfter.position : null,
 			)
-
-			await taskStore.update(newTaskAfter)
+			// Reposition the neighbour without submitting its cached task fields.
+			await taskPositionService.value.update(new TaskPositionModel({
+				position: nextPosition,
+				projectViewId: props.viewId,
+				taskId: taskAfter.id,
+			}))
+			taskAfter.position = nextPosition
 		}
 	} finally {
 		taskUpdating.value[task.id] = false

@@ -1,6 +1,6 @@
 <template>
 	<div
-		:class="{ 'is-loading': taskService.loading }"
+		:class="{ 'is-loading': saving }"
 		class="defer-task loading-container"
 		@click.stop
 		@mousedown.stop
@@ -40,12 +40,14 @@
 </template>
 
 <script setup lang="ts">
-import {ref, shallowReactive, watch, onBeforeUnmount} from 'vue'
+import {ref, watch, onBeforeUnmount} from 'vue'
 import {useDebounceFn} from '@vueuse/core'
 
 import DatepickerInline from '@/components/input/DatepickerInline.vue'
 
-import TaskService from '@/services/task'
+import {saveTaskFields} from '@/helpers/saveTaskFields'
+import {parseDateOrNull} from '@/helpers/parseDateOrNull'
+import {error} from '@/message'
 import type {ITask} from '@/modelTypes/ITask'
 
 const props = defineProps<{
@@ -56,19 +58,20 @@ const emit = defineEmits<{
 	'update:modelValue': [value: ITask]
 }>()
 
-const taskService = shallowReactive(new TaskService())
-const task = ref<ITask>()
-
-// We're saving the due date separately to prevent null errors in very short periods where the task is null.
+const saving = ref(false)
 const dueDate = ref<Date | null>(null)
-const lastValue = ref<Date | null>()
+const lastValue = ref<Date | null>(null)
+const pending = ref(false)
+let session = 0
 
 watch(
 	() => props.modelValue,
-	(value) => {
-		task.value = { ...value }
-		dueDate.value = value.dueDate
-		lastValue.value = value.dueDate
+	(value, previous) => {
+		if (value.id !== previous?.id) {
+			session++
+			saving.value = pending.value = false
+		} else if (saving.value || pending.value) return
+		dueDate.value = lastValue.value = value.dueDate
 	},
 	{immediate: true},
 )
@@ -78,33 +81,48 @@ function deferDays(days: number) {
 	const deferred = new Date(dueDate.value ?? new Date())
 	deferred.setDate(deferred.getDate() + days)
 	dueDate.value = deferred
-	updateDueDate()
+	void updateDueDate(session)
 }
 
 const debouncedUpdateDueDate = useDebounceFn(updateDueDate, 500)
 
 function onPickerUpdate() {
-	debouncedUpdateDueDate()
+	pending.value = true
+	debouncedUpdateDueDate(session)
 }
 
 onBeforeUnmount(() => debouncedUpdateDueDate.flush())
 
-async function updateDueDate() {
-	if (!dueDate.value) {
-		return
+async function updateDueDate(revision: number) {
+	if (revision !== session) return
+	pending.value = true
+	if (saving.value) return
+	const id = props.modelValue.id
+	saving.value = true
+	try {
+		while (revision === session && pending.value) {
+			pending.value = false
+			const before = lastValue.value?.toISOString() ?? null
+			const selected = dueDate.value?.toISOString() ?? null
+			if (before === selected) continue
+			const {data, conflict} = await saveTaskFields(id, {due_date: before}, {due_date: selected})
+			if (revision !== session || props.modelValue.id !== id) return
+			lastValue.value = parseDateOrNull(data.due_date)
+			if (conflict) {
+				pending.value = false
+				error({message: '截止日期已被修改，已显示最新值，请核对后再延期。'})
+			}
+			if (!pending.value) dueDate.value = lastValue.value
+			emit('update:modelValue', {...props.modelValue, dueDate: lastValue.value})
+		}
+	} catch (cause) {
+		if (revision !== session) return
+		pending.value = false
+		dueDate.value = lastValue.value
+		error(cause)
+	} finally {
+		if (revision === session) saving.value = false
 	}
-
-	if (+new Date(dueDate.value) === +lastValue.value) {
-		return
-	}
-
-	const newTask = await taskService.update({
-		...task.value,
-		dueDate: new Date(dueDate.value),
-	})
-	lastValue.value = newTask.dueDate
-	task.value = newTask
-	emit('update:modelValue', newTask)
 }
 </script>
 

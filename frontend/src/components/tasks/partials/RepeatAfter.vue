@@ -35,6 +35,7 @@
 					<select
 						id="repeatMode"
 						v-model="task.repeatMode"
+						:disabled="disabled || undefined"
 						@change="updateData"
 					>
 						<option :value="TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT">
@@ -126,7 +127,8 @@ const repeatAfter = reactive({
 watch(
 	() => props.modelValue,
 	(value: ITask) => {
-		task.value = value
+		// Do not mutate the parent's confirmed repeat settings before its write succeeds.
+		task.value = {...value, repeatAfter: typeof value.repeatAfter === 'number' ? value.repeatAfter : {...value.repeatAfter}}
 		if (typeof value.repeatAfter !== 'undefined') {
 			Object.assign(repeatAfter, value.repeatAfter)
 		}
@@ -138,6 +140,7 @@ watch(
 )
 
 function updateData() {
+	if (props.disabled) return
 	if (!task.value || 
 		(task.value.repeatMode === TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT && repeatAfter.amount === 0) ||
 		(task.value.repeatMode === TASK_REPEAT_MODES.REPEAT_MODE_FROM_CURRENT_DATE && repeatAfter.amount === 0)
@@ -155,6 +158,7 @@ function updateData() {
 }
 
 function setRepeatAfter(amount: number, type: IRepeatAfter['type']) {
+	if (props.disabled) return
 	Object.assign(repeatAfter, { amount, type})
 	updateData()
 }

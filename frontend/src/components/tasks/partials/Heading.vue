@@ -25,29 +25,31 @@
 			</BaseButton>
 		</div>
 		<h1
+			:key="task.id"
+			ref="titleElement"
 			class="title input"
 			:class="{'disabled': !canWrite}"
-			:contenteditable="canWrite ? true : undefined"
+			:contenteditable="canWrite && !saving ? true : undefined"
 			:tabindex="canWrite ? 0 : undefined"
 			:aria-label="canWrite ? $t('task.attributes.title') : undefined"
 			:spellcheck="false"
 			@input="handleTitleInput"
-			@blur="save($event.target as HTMLElement)"
+			@blur="save()"
 			@keydown.enter.prevent.stop="!$event.isComposing && ($event.target as HTMLInputElement).blur()"
-			@keydown.esc.prevent.stop="!$event.isComposing && cancel($event.target as HTMLInputElement)"
+			@keydown.esc.prevent.stop="!$event.isComposing && cancel()"
 		>
-			{{ task.title.trim() }}
+			{{ baseline }}
 		</h1>
 		<CustomTransition name="fade">
 			<span
-				v-if="loading && saving"
+				v-if="saving"
 				class="is-inline-flex is-align-items-center"
 			>
 				<span class="loader is-inline-block mie-2" />
 				{{ $t('misc.saving') }}
 			</span>
 			<span
-				v-else-if="!loading && showSavedMessage"
+				v-else-if="showSavedMessage"
 				class="has-text-success is-inline-flex is-align-content-center"
 			>
 				<Icon
@@ -57,6 +59,35 @@
 				{{ $t('misc.saved') }}
 			</span>
 		</CustomTransition>
+		<div
+			v-if="conflict !== null || saveError"
+			role="alert"
+			class="notification is-warning is-light title-notice"
+		>
+			<p v-if="conflict !== null">
+				任务名称已在其他地方修改。最新名称为「{{ conflict }}」。
+			</p>
+			<p v-if="saveError">
+				{{ saveError }}
+			</p>
+			<button
+				type="button"
+				class="button is-small"
+				:disabled="saving"
+				@click="cancel()"
+			>
+				{{ conflict !== null ? '使用最新名称' : '取消修改' }}
+			</button>
+			<button
+				v-if="canWrite"
+				type="button"
+				class="button is-small is-primary"
+				:disabled="saving"
+				@click="save(true)"
+			>
+				{{ conflict !== null ? '保存我的名称' : '重试' }}
+			</button>
+		</div>
 	</div>
 </template>
 
@@ -73,7 +104,8 @@ import Done from '@/components/misc/Done.vue'
 
 import {useCopyToClipboard} from '@/composables/useCopyToClipboard'
 import {useTasktraceUndoGuard} from '@/helpers/tasktraceUndo'
-import {useTaskStore} from '@/stores/tasks'
+import {saveTaskText} from '@/helpers/saveTaskText'
+import {taskSaveFailureMessage} from '@/helpers/taskSave'
 
 import type {ITask} from '@/modelTypes/ITask'
 import {getHexColor, getTaskIdentifier} from '@/models/task'
@@ -85,7 +117,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-	'update:task': [task: ITask],
+	'update:task': [task: Pick<ITask, 'title'>],
 	'close': [],
 }>()
 
@@ -100,12 +132,14 @@ async function copyUrl() {
 	await copy(absoluteURL)
 }
 
-const taskStore = useTaskStore()
-const loading = computed(() => taskStore.isLoading)
-
 const textIdentifier = computed(() => getTaskIdentifier(props.task))
 
-// Since loading is global state, this variable ensures we're only showing the saving icon when saving the description.
+const titleElement = ref<HTMLElement>()
+const baseline = ref('')
+const conflict = ref<string | null>(null)
+const saveError = ref('')
+let revision = 0
+let savedTimer: ReturnType<typeof setTimeout> | undefined
 const saving = ref(false)
 
 const showSavedMessage = ref(false)
@@ -128,58 +162,79 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+	revision++
+	clearTimeout(savedTimer)
 	window.removeEventListener('beforeunload', handleBeforeUnload)
 })
 
-// Reset titleHasChanges when the task changes
 watch(() => props.task.id, () => {
-	titleHasChanges.value = false
+	revision++
+	saving.value = false
+	setTitle(props.task.title)
 })
+watch(() => props.task.title, title => {
+	if (!titleHasChanges.value && !saving.value) baseline.value = title
+}, {immediate: true})
 
-function handleTitleInput(event: Event) {
-	const target = event.target as HTMLInputElement
-	titleHasChanges.value = target.textContent !== props.task.title
+function setTitle(title: string) {
+	baseline.value = title
+	if (titleElement.value) titleElement.value.textContent = title
+	titleHasChanges.value = false
+	conflict.value = null
+	saveError.value = ''
+	showSavedMessage.value = false
 }
 
-async function save(element: HTMLElement) {
-	const title = element.textContent ?? ''
+function handleTitleInput(event: Event) {
+	const target = event.target as HTMLElement
+	titleHasChanges.value = conflict.value !== null || target.textContent?.trim() !== baseline.value
+	showSavedMessage.value = false
+}
 
-	// An empty title would be discarded by the api, so revert and tell the user instead of failing silently.
-	if (title.trim() === '') {
-		element.textContent = props.task.title
-		titleHasChanges.value = false
+async function save(confirmed = false) {
+	if (!props.canWrite || saving.value || !titleElement.value) return
+	if (!confirmed && (!titleHasChanges.value || conflict.value !== null || saveError.value)) return
+	const title = titleElement.value.textContent?.trim() || ''
+	if (!title) {
+		if (conflict.value === null) setTitle(props.task.title)
 		error({message: t('task.detail.titleRequired')})
 		return
 	}
-
-	// We only want to save if the title was actually changed.
-	// so we only continue if the task title changed.
-	if (title === props.task.title) {
-		titleHasChanges.value = false
+	const original = conflict.value ?? baseline.value
+	if (title === original) {
+		cancel()
 		return
 	}
 
+	const request = revision
+	saving.value = true
+	titleHasChanges.value = true
+	saveError.value = ''
 	try {
-		saving.value = true
-		const newTask = await taskStore.update({
-			...props.task,
-			title,
-		})
-		emit('update:task', newTask)
-		titleHasChanges.value = false
+		const result = await saveTaskText(props.task, 'title', original, title)
+		if (request !== revision) return
+		if (result.conflict) {
+			conflict.value = result.value
+			return
+		}
+		setTitle(result.value)
+		emit('update:task', {title: result.value})
 		showSavedMessage.value = true
-		setTimeout(() => {
-			showSavedMessage.value = false
-		}, 2000)
+		clearTimeout(savedTimer)
+		savedTimer = setTimeout(() => { showSavedMessage.value = false }, 2000)
+	} catch (cause) {
+		if (request === revision) saveError.value = taskSaveFailureMessage(cause)
 	} finally {
-		saving.value = false
+		if (request === revision) saving.value = false
 	}
 }
 
-async function cancel(element: HTMLInputElement) {
-	element.textContent = props.task.title
-	titleHasChanges.value = false
-	element.blur()
+function cancel() {
+	if (saving.value) return
+	const title = conflict.value ?? props.task.title
+	setTitle(title)
+	if (title !== props.task.title) emit('update:task', {title})
+	titleElement.value?.blur()
 }
 </script>
 
@@ -190,10 +245,20 @@ async function cancel(element: HTMLInputElement) {
 	text-transform: none;
 	align-items: center;
 
+	&:has(.title-notice) {
+		flex-wrap: wrap;
+	}
+
 	@media screen and (max-width: $tablet) {
 		flex-direction: column;
 		align-items: start;
 	}
+}
+
+.title-notice {
+	flex-basis: 100%;
+	overflow-wrap: anywhere;
+	margin-block-start: .5rem;
 }
 
 .title {

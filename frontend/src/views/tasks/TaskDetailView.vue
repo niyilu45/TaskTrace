@@ -38,7 +38,7 @@
 				:task="task"
 				:can-write="canWrite"
 				:has-close="isModal"
-				@update:task="Object.assign(task, $event)"
+				@update:task="applyTaskText"
 				@close="$emit('close')"
 			/>
 			<div
@@ -200,17 +200,19 @@
 								<div class="date-input">
 									<Datepicker
 										ref="dueDatePicker"
-										v-model="task.dueDate"
+										:model-value="dateDrafts.due_date ? dateDrafts.due_date.value : task.dueDate"
 										:choose-date-label="$t('task.detail.chooseDueDate')"
 										:title="$t('task.attributes.dueDate')"
-										:disabled="taskService.loading || !canWrite"
-										@closeOnChange="saveTask()"
+										:disabled="taskService.loading || !canWrite || savingDetails.has(dateLabels.due_date)"
+										@update:modelValue="stageDate('due_date', $event)"
+										@closeOnChange="saveDate('due_date')"
 									/>
 									<BaseButton
 										v-if="task.dueDate && canWrite"
 										class="remove"
 										:aria-label="$t('task.detail.removeDueDate')"
-										@click="() => {task.dueDate = null;saveTask()}"
+										:disabled="savingDetails.has(dateLabels.due_date)"
+										@click="saveDate('due_date', true)"
 									>
 										<span class="icon is-small">
 											<Icon icon="times" />
@@ -235,17 +237,19 @@
 								<div class="date-input">
 									<Datepicker
 										ref="startDatePicker"
-										v-model="task.startDate"
+										:model-value="dateDrafts.start_date ? dateDrafts.start_date.value : task.startDate"
 										:choose-date-label="$t('task.detail.chooseStartDate')"
 										:title="$t('task.attributes.startDate')"
-										:disabled="taskService.loading || !canWrite"
-										@closeOnChange="saveTask()"
+										:disabled="taskService.loading || !canWrite || savingDetails.has(dateLabels.start_date)"
+										@update:modelValue="stageDate('start_date', $event)"
+										@closeOnChange="saveDate('start_date')"
 									/>
 									<BaseButton
 										v-if="task.startDate && canWrite"
 										class="remove"
 										:aria-label="$t('task.detail.removeStartDate')"
-										@click="() => {task.startDate = null;saveTask()}"
+										:disabled="savingDetails.has(dateLabels.start_date)"
+										@click="saveDate('start_date', true)"
 									>
 										<span class="icon is-small">
 											<Icon icon="times" />
@@ -270,17 +274,19 @@
 								<div class="date-input">
 									<Datepicker
 										ref="endDatePicker"
-										v-model="task.endDate"
+										:model-value="dateDrafts.end_date ? dateDrafts.end_date.value : task.endDate"
 										:choose-date-label="$t('task.detail.chooseEndDate')"
 										:title="$t('task.attributes.endDate')"
-										:disabled="taskService.loading || !canWrite"
-										@closeOnChange="saveTask()"
+										:disabled="taskService.loading || !canWrite || savingDetails.has(dateLabels.end_date)"
+										@update:modelValue="stageDate('end_date', $event)"
+										@closeOnChange="saveDate('end_date')"
 									/>
 									<BaseButton
 										v-if="task.endDate && canWrite"
 										class="remove"
 										:aria-label="$t('task.detail.removeEndDate')"
-										@click="() => {task.endDate = null;saveTask()}"
+										:disabled="savingDetails.has(dateLabels.end_date)"
+										@click="saveDate('end_date', true)"
 									>
 										<span class="icon is-small">
 											<Icon icon="times" />
@@ -352,9 +358,9 @@
 								</div>
 								<RepeatAfter
 									:ref="e => setFieldRef('repeatAfter', e)"
-									v-model="task"
-									:disabled="!canWrite"
-									@update:modelValue="saveTask()"
+									:model-value="task"
+									:disabled="!canWrite || savingDetails.has('重复规则')"
+									@update:modelValue="saveRepeat"
 								/>
 							</div>
 						</CustomTransition>
@@ -375,7 +381,7 @@
 									:ref="e => setFieldRef('color', e)"
 									v-model="taskColor"
 									menu-position="bottom"
-									@update:modelValue="saveTask()"
+									@update:modelValue="saveColor"
 								/>
 							</div>
 						</CustomTransition>
@@ -409,7 +415,7 @@
 							:can-write="canWrite"
 
 							:attachment-upload="attachmentUpload"
-							@update:modelValue="Object.assign(task, $event)"
+							@update:modelValue="applyTaskText"
 						/>
 					</div>
 
@@ -748,10 +754,12 @@ import {ref, reactive, shallowReactive, computed, watch, nextTick, onMounted, us
 import {useRouter, useRoute, type RouteLocation, onBeforeRouteLeave} from 'vue-router'
 import {useI18n} from 'vue-i18n'
 import {unrefElement, useDebounceFn, useElementSize, useIntersectionObserver, useMutationObserver} from '@vueuse/core'
-import {klona} from 'klona/lite'
+import {colorFromHex} from '@/helpers/color/colorFromHex'
+import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
+import {repeatSeconds, saveTaskFields, type DateKey, type TaskFields} from '@/helpers/saveTaskFields'
 
 import TaskService from '@/services/task'
-import TaskModel from '@/models/task'
+import TaskModel, {parseRepeatAfter} from '@/models/task'
 import {saveTaskReminders} from '@/helpers/saveTaskReminders'
 import {invalidateCachedTask} from '@/helpers/taskCache'
 import {taskSaveProblem, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
@@ -916,9 +924,13 @@ const readFailed = ref(false)
 const retryRead = ref(0)
 const taskRevision = ref(0)
 const savingReminders = ref(false)
+const savingPriority = ref(false)
 const reminderError = ref('')
 const savingCompletion = ref('')
 let fieldRevision = 0
+const savingDetails = reactive(new Set<string>())
+const dateDrafts = reactive<Partial<Record<DateKey, {before: string | null, value: Date | null}>>>({})
+const editingDetails = computed(() => savingDetails.size > 0 || Object.keys(dateDrafts).length > 0)
 
 const project = computed(() => projectStore.projects[task.value.projectId])
 
@@ -1090,12 +1102,12 @@ useTasktraceTaskChanges(async changes => {
 		throw cause
 	}
 	if (session !== taskRevision.value || id !== props.taskId) return
-	if (undoBlockReason.value || revision !== subtaskRevision || savingReminders.value || savingCompletion.value || field !== fieldRevision) return false
+	if (editingDetails.value || undoBlockReason.value || revision !== subtaskRevision || savingReminders.value || savingPriority.value || savingCompletion.value || field !== fieldRevision) return false
 	Object.assign(task.value, loaded, {comments: task.value.comments})
 	taskColor.value = task.value.hexColor
 	setActiveFields()
 }, change => change.task_id === props.taskId || change.related_task_id === props.taskId,
-() => taskService.loading || savingReminders.value || !!savingCompletion.value || !!undoBlockReason.value)
+() => taskService.loading || editingDetails.value || savingPriority.value || savingReminders.value || !!savingCompletion.value || !!undoBlockReason.value)
 
 // load task
 watch(
@@ -1104,6 +1116,9 @@ watch(
 		const revision = taskRevision.value
 		const current = () => id === props.taskId && revision === taskRevision.value
 		onCleanup(() => { taskRevision.value++ })
+		savingDetails.clear()
+		savingPriority.value = false
+		for (const key of Object.keys(dateDrafts) as DateKey[]) delete dateDrafts[key]
 		savingReminders.value = false
 		savingCompletion.value = ''
 		reminderError.value = ''
@@ -1211,7 +1226,7 @@ function setActiveFields() {
 	activeFields.priority = isLocalBuild || task.value.priority !== PRIORITIES.UNSET
 	activeFields.relatedTasks = Object.keys(task.value.relatedTasks).length > 0
 	activeFields.reminders = task.value.reminders.length > 0 || !!reminderError.value || savingReminders.value
-	activeFields.repeatAfter = task.value.repeatAfter?.amount > 0 || task.value.repeatMode !== TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT
+	activeFields.repeatAfter = repeatSeconds(task.value.repeatAfter) > 0 || task.value.repeatMode !== TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT
 	activeFields.startDate = task.value.startDate !== null
 }
 
@@ -1282,52 +1297,109 @@ function openAttachments() {
 	})
 }
 
-async function saveTask(
-	currentTask: ITask | null = null,
-	undoCallback?: () => void,
+function applyTaskText(update: Partial<ITask>) {
+	fieldRevision++
+	Object.assign(task.value, update)
+}
+
+async function saveDetail(
+	label: string,
+	before: TaskFields,
+	after: TaskFields,
+	apply: (data: TaskResponse) => void,
+	fillEnd = false,
 ) {
-	if (currentTask === null) {
-		currentTask = klona(task.value)
-	}
-
-
-	currentTask.hexColor = taskColor.value
-
-	// If no end date is being set, but a start date and due date,
-	// use the due date as the end date
-	if (
-		currentTask.endDate === null &&
-		currentTask.startDate !== null &&
-		currentTask.dueDate !== null
-	) {
-		currentTask.endDate = currentTask.dueDate
-	}
-
-	let updatedTask: ITask
+	if (!canWrite.value || savingDetails.has(label)) return false
+	const id = task.value.id, session = taskRevision.value
+	const current = () => id === props.taskId && id === task.value.id && session === taskRevision.value
+	savingDetails.add(label)
+	fieldRevision++
 	try {
-		updatedTask = await taskStore.update(currentTask)
+		const {data, conflict} = await saveTaskFields(id, before, after, fillEnd)
+		if (!current()) return false
+		apply(data)
+		taskStore.lastUpdatedTask = new TaskModel(task.value)
+		kanbanStore.ensureTaskIsInCorrectBucket(task.value)
+		if (conflict) {
+			error({message: `其他窗口已修改${label}，已显示最新值，请核对后再操作。`})
+			return false
+		}
+		success({message: t('task.detail.updateSuccess')})
+		return true
 	} catch (cause) {
-		error(cause)
-		return
+		if (current()) error(cause)
+		return false
+	} finally {
+		if (current()) savingDetails.delete(label)
 	}
-	if (currentTask.id !== props.taskId || task.value.id !== currentTask.id) return
-	Object.assign(task.value, updatedTask)
-	setActiveFields()
+}
 
-	let actions: MessageAction[] = []
-	if (undoCallback) {
-		actions = [{
-			title: t('task.undo'),
-			callback: undoCallback,
-		}]
+const dateFields = {due_date: 'dueDate', start_date: 'startDate', end_date: 'endDate'} as const
+const dateLabels = {due_date: '截止日期', start_date: '开始日期', end_date: '结束日期'}
+function stageDate(key: DateKey, value: Date | null) {
+	const before = dateDrafts[key]?.before ?? task.value[dateFields[key]]?.toISOString() ?? null
+	dateDrafts[key] = {before, value}
+}
+async function saveDate(key: DateKey, clear = false) {
+	if (clear) stageDate(key, null)
+	const draft = dateDrafts[key]
+	if (!draft) return
+	delete dateDrafts[key]
+	const date = draft.value?.toISOString() ?? null
+	if (date === draft.before) return
+	const fillEnd = key !== 'end_date' && !!date && !task.value.endDate
+	const reminders = task.value.reminders
+	await saveDetail(dateLabels[key], {[key]: draft.before}, {[key]: date}, data => {
+		task.value[dateFields[key]] = parseDateOrNull(data[key])
+		activeFields[dateFields[key]] = !!task.value[dateFields[key]]
+		if (fillEnd && !task.value.endDate && !savingDetails.has(dateLabels.end_date) && data.end_date) {
+			task.value.endDate = parseDateOrNull(data.end_date)
+			activeFields.endDate = !!task.value.endDate
+		}
+		if (task.value.reminders === reminders && !savingReminders.value && data.reminders) {
+			task.value.reminders = new TaskModel(objectToCamelCase({reminders: data.reminders})).reminders
+		}
+	}, fillEnd)
+}
+
+async function saveRepeat(next: Pick<ITask, 'repeatMode' | 'repeatAfter'> | undefined) {
+	if (!next) return
+	const before = {repeat_mode: task.value.repeatMode, repeat_after: repeatSeconds(task.value.repeatAfter)}
+	const after = {repeat_mode: next.repeatMode, repeat_after: repeatSeconds(next.repeatAfter)}
+	if (before.repeat_mode === after.repeat_mode && before.repeat_after === after.repeat_after) return
+	await saveDetail('重复规则', before, after, data => {
+		task.value.repeatMode = (data.repeat_mode ?? 0) as ITask['repeatMode']
+		task.value.repeatAfter = parseRepeatAfter(data.repeat_after ?? 0)
+		activeFields.repeatAfter = !!(data.repeat_mode || data.repeat_after)
+	})
+}
+
+async function saveColor() {
+	if (savingDetails.has('颜色')) return
+	const session = taskRevision.value
+	while (session === taskRevision.value && canWrite.value) {
+		const before = colorFromHex(task.value.hexColor)
+		const selected = colorFromHex(taskColor.value)
+		if (before.toLowerCase() === selected.toLowerCase()) return
+		const saved = await saveDetail('颜色', {hex_color: before}, {hex_color: selected}, data => {
+			task.value.hexColor = data.hex_color ? '#' + colorFromHex(data.hex_color) : ''
+		})
+		if (session !== taskRevision.value) return
+		// Rapid color changes are coalesced while the preceding save is pending.
+		if (!saved || selected === colorFromHex(taskColor.value)) {
+			taskColor.value = task.value.hexColor
+			return
+		}
 	}
-	success({message: t('task.detail.updateSuccess')}, actions)
 }
 
 useTaskDetailShortcuts({
 	task: () => task.value,
 	taskTitle: () => taskTitle.value,
-	onSave: () => { if (visible.value && task.value.id === props.taskId) void saveTask() },
+	onSave: () => {
+		if (!visible.value || task.value.id !== props.taskId) return
+		for (const key of Object.keys(dateDrafts) as DateKey[]) void saveDate(key)
+	},
 })
 
 const showDeleteModal = ref(false)
@@ -1351,13 +1423,14 @@ async function changeProject(project: IProject | null) {
 	if (project === null) {
 		return
 	}
-	if (isImportedTask.value) {
+	if (isLocalBuild) {
 		const view = project.views.find(view => view.viewKind === 'list') || project.views[0]
 		if (!view) {
 			error({message: '未找到项目视图，请刷新页面后重试。'})
 			return
 		}
-		const id = task.value.id
+		const id = task.value.id, session = taskRevision.value
+		const current = () => task.value.id === id && taskRevision.value === session
 		try {
 			await tasksTasktraceMove({
 				path: {task: id},
@@ -1365,31 +1438,33 @@ async function changeProject(project: IProject | null) {
 				headers: undoGroupHeaders(),
 				throwOnError: true,
 			})
-			if (id === task.value.id) {
-				const updated = await taskService.get({id})
-				if (id === task.value.id) {
-					kanbanStore.removeTaskInBucket(task.value)
-					Object.assign(task.value, updated, {comments: task.value.comments})
-					baseStore.setCurrentProject(project)
-				}
-			}
-			success({message: '共享任务已移动到本机的目标项目。'})
+			if (!current()) return
+			fieldRevision++
+			kanbanStore.removeTaskInBucket(task.value)
+			task.value.projectId = project.id
+			baseStore.setCurrentProject(project)
+			publishTasktraceTaskChanges([{task_id: id, project_id: project.id}])
+			success({message: '任务及其子任务已移动到目标项目。'})
 		} catch (cause) {
 			error(cause)
 		}
 		return
 	}
-	kanbanStore.removeTaskInBucket(task.value)
-	await saveTask({
-		...task.value,
-		projectId: project.id,
+	const moved = await saveDetail('任务所属项目', {project_id: task.value.projectId}, {project_id: project.id}, data => {
+		kanbanStore.removeTaskInBucket(task.value)
+		task.value.projectId = data.project_id ?? task.value.projectId
+		if (data.identifier !== undefined) task.value.identifier = data.identifier
+		if (data.index !== undefined) task.value.index = data.index
 	})
-	baseStore.setCurrentProject(project)
+	if (moved) baseStore.setCurrentProject(project)
 }
 
 async function toggleFavorite() {
-	const newTask = await taskStore.toggleFavorite(task.value)
-	Object.assign(task.value, newTask)
+	const session = taskRevision.value
+	const saved = await saveDetail('收藏状态', {is_favorite: task.value.isFavorite}, {is_favorite: !task.value.isFavorite}, data => {
+		task.value.isFavorite = !!data.is_favorite
+	})
+	if (saved && session === taskRevision.value) await projectStore.loadAllProjects()
 }
 
 async function duplicateCurrentTask() {
@@ -1440,24 +1515,26 @@ async function saveReminders(next: ITask['reminders']) {
 	}
 }
 
-const savingPriority = ref(false)
-async function setPriority(priority: Priority) {
+async function setPriority(priority: number) {
 	if (!canSetPriority.value || savingPriority.value) return
-	if (!isLocalBuild) return saveTask({...task.value, priority})
-	const id = task.value.id
+	if (!isLocalBuild) return saveDetail('优先级', {priority: task.value.priority}, {priority}, data => {
+		task.value.priority = (data.priority ?? priority) as Priority
+	})
+	const id = task.value.id, session = taskRevision.value
 	savingPriority.value = true
+	fieldRevision++
 	try {
 		// Only send the personal field. A stale task snapshot must not overwrite
 		// a collaborator's progress or accidentally require shared-content writes.
 		const result = await tasksPersonalPriorityUpdate({path: {task: id}, body: {priority: tasktracePriorityNumber(priority)}, headers: undoGroupHeaders()})
-		if (task.value.id !== id) return
+		if (task.value.id !== id || session !== taskRevision.value) return
 		task.value.priority = (result.data.stored_priority ?? priority) as Priority
 		taskStore.lastUpdatedTask = new TaskModel(task.value)
 		kanbanStore.ensureTaskIsInCorrectBucket(task.value)
 		success({message: t('task.detail.updateSuccess')})
 	} catch (cause) {
 		error(cause)
-	} finally { savingPriority.value = false }
+	} finally { if (session === taskRevision.value) savingPriority.value = false }
 }
 
 async function setPercentDone(percentDone: number) {
@@ -1540,9 +1617,7 @@ async function saveCompletion(value: number | TaskStatus, toggle = false) {
 }
 
 async function removeRepeatAfter() {
-	task.value.repeatAfter.amount = 0
-	task.value.repeatMode = TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT
-	await saveTask()
+	await saveRepeat({repeatMode: TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT, repeatAfter: 0})
 }
 
 function setRelatedTasksActive() {
