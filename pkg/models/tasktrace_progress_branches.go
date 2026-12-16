@@ -97,6 +97,44 @@ func (index taskTraceRevisionIndex) branches(ids []string) []string {
 	return append(active, last)
 }
 
+// Pick the unique nearest common version by parent links, not clock time.
+// A deleted or ambiguous common parent still identifies concurrent revisions,
+// but its body cannot be used to infer which paragraphs a writer removed.
+func (index taskTraceRevisionIndex) mergeBase(ids []string) string {
+	if len(ids) < 2 {
+		return ""
+	}
+	common := index.ancestors(index[ids[0]])
+	for _, id := range ids[1:] {
+		parents := index.ancestors(index[id])
+		for key := range common {
+			if !parents[key] {
+				delete(common, key)
+			}
+		}
+		if len(common) == 0 {
+			return ""
+		}
+	}
+	older := map[string]bool{}
+	for id := range common {
+		for _, parent := range index[id].parents {
+			older[parent] = true
+		}
+	}
+	base := ""
+	for id := range common {
+		if older[id] {
+			continue
+		}
+		if base != "" || index[id].row == nil {
+			return ""
+		}
+		base = id
+	}
+	return base
+}
+
 func (index taskTraceRevisionIndex) reviewed(heading *html.Node, ids []string) bool {
 	branches := index.branches(ids)
 	if len(branches) < 2 {

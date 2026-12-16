@@ -249,7 +249,8 @@ func taskTraceMarkdownDaily(comments []*TaskComment) []taskTraceMarkdownDay {
 					e = byKey[revisionKey{id, true}]
 					bodies = append(bodies, e.body)
 				}
-				e.body = taskTraceMarkdownBranchBody(bodies)
+				base := byKey[revisionKey{index.mergeBase(heads), true}]
+				e.body = taskTraceMarkdownBranchBody(base.body, bodies)
 			}
 			e.author = " · " + e.author
 		} else {

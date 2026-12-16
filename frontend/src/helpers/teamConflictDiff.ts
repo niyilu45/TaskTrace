@@ -96,6 +96,52 @@ const fieldLabels: Record<string, string> = {
 	content: '遗留事项内容', note: '备注', done: '完成状态', completion: '填写完成度', reminder: '提醒时间与周期',
 }
 
+// The server hashes the entire row. A change to an automatically retained
+// field may move this conflict in the list and replace its id.
+export function conflictItemKey(item: TaskTraceTeamConflict) {
+	const fields = item.item_fields
+	if (!item.share_id || !item.node_id || !item.task_id || !item.field?.startsWith('outstanding:') || item.field === 'outstanding:' ||
+		!fields || fields.length < 2 || new Set(fields).size !== fields.length || fields.some(field => !Object.keys(fieldLabels).includes(field)) ||
+		!item.base || !item.options?.length || item.options.some(option => !option.value)) return
+	return JSON.stringify([item.share_id, item.node_id, item.task_id, item.field])
+}
+
+// Compare canonical HTML including real image references, not local previews,
+// collapsed display text or formatted times. Only accept the standard wire shape.
+function disputedValues(value: string, fields: string[]) {
+	const template = document.createElement('template')
+	template.innerHTML = value
+	const states = template.content.querySelectorAll('[data-tasktrace-outstanding-state]')
+	const notes = template.content.querySelectorAll('[data-tasktrace-outstanding-note]')
+	const state = states[0], note = notes[0]
+	if (states.length !== 1 || state.parentNode !== template.content || !state.matches('span[data-tasktrace-outstanding-state="true"]') ||
+		notes.length > 1 || (note && (note.parentNode !== template.content || note.tagName !== 'ASIDE'))) return
+	state.remove()
+	note?.remove()
+	const parts: Record<string, unknown> = {
+		content: template.innerHTML,
+		note: note?.innerHTML || '',
+		done: [state.getAttribute('data-done'), state.getAttribute('data-completed-at')],
+		completion: state.getAttribute('data-progress'),
+		reminder: [state.getAttribute('data-reminder'), state.getAttribute('data-reminder-repeat')],
+	}
+	return fields.map(field => parts[field])
+}
+
+export function conflictReview(item?: TaskTraceTeamConflict, conflicts?: TaskTraceTeamConflict[]) {
+	const key = item && conflictItemKey(item)
+	const fields = item?.item_fields?.slice()
+	if (key && fields && item?.options && (!conflicts || conflicts.filter(other => conflictItemKey(other) === key).length === 1)) {
+		const values = [item.base, ...item.options.map(option => option.value)].map(value => disputedValues(value || '', fields))
+		if (values.every(Boolean)) return {key, fields, values, authors: item.options.map(option => option.author)}
+	}
+	// Whole versions include every field and must still match the original id.
+	return {
+		id: item?.id, share: item?.share_id, node: item?.node_id, task: item?.task_id, field: item?.field, fields,
+		base: item?.base || '', options: item?.options?.map(({author, value}) => ({author, value})),
+	}
+}
+
 function itemField(detail: ConflictDetail) {
 	return detail.key === 'repeat' ? 'reminder' : detail.key
 }

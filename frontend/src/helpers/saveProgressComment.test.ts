@@ -1,11 +1,13 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {taskCommentsCreate, taskCommentsUpdate} from '@/client/generated'
 import {saveProgressComment} from './saveProgressComment'
+import {commentWriteHeaders, TaskSaveTimeoutError} from './taskSave'
 import {readTaskHistory} from './sharedOutstanding'
 import {serializeTeamCommentMarker} from './tasktraceTeam'
 vi.mock('@/client/generated', () => ({taskCommentsCreate: vi.fn(), taskCommentsUpdate: vi.fn()}))
 vi.mock('./sharedOutstanding', () => ({readTaskHistory: vi.fn(), invalidateTaskHistory: vi.fn()}))
 const comment = '<h3>每日进展 · 2026-12-02</h3><p>keep this</p>' + serializeTeamCommentMarker({id: 'stable-save', author: 'alice'})
+const withOrigin = comment.replace('<h3>', '<h3 data-tasktrace-team-merged="tasktrace-empty-day-v1">')
 const headers = {'X-TaskTrace-Undo-Group': 'same-operation'}
 beforeEach(() => {
 	vi.resetAllMocks()
@@ -37,6 +39,39 @@ describe('progress write recovery', () => {
 		vi.mocked(readTaskHistory).mockResolvedValue([{id: 31, comment}])
 		expect((await saveProgressComment(8, comment, undefined, headers)).id).toBe(31)
 		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+	})
+	it('acknowledges a first shared progress save whose response timed out after the server added the empty-day origin', async () => {
+		const stored = {id: 31, comment: withOrigin}
+		vi.mocked(taskCommentsCreate).mockRejectedValueOnce(new TaskSaveTimeoutError())
+		vi.mocked(readTaskHistory).mockResolvedValue([stored])
+		await expect(saveProgressComment(8, comment, undefined, await commentWriteHeaders(headers, ''))).resolves.toEqual(stored)
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(readTaskHistory).toHaveBeenCalledWith(8, {fresh: true})
+	})
+	it('does not mistake a different day, author, revision, parent, body or picture for a receipt', async () => {
+		const other = (id: string, author: string) => withOrigin.split('<!--')[0] + serializeTeamCommentMarker({id, author})
+		const unrelated = [
+			withOrigin.replace('2026-12-02', '2026-12-03'), other('stable-save', 'bob'), other('another', 'alice'),
+			withOrigin.replace('tasktrace-empty-day-v1', 'parent-id'), withOrigin.replace('keep this', 'revised'),
+			withOrigin.replace('keep this', 'keep this<img src="/api/v1/tasks/8/attachments/9">'),
+		]
+		vi.mocked(taskCommentsCreate).mockRejectedValueOnce(new TaskSaveTimeoutError())
+		vi.mocked(readTaskHistory).mockResolvedValue(unrelated.map((value, i) => ({id: i + 1, comment: value})))
+		await expect(saveProgressComment(8, comment, undefined, await commentWriteHeaders(headers, ''))).rejects.toBeInstanceOf(TaskSaveTimeoutError)
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+	})
+	it('requires a guarded empty-day create and never overrides a server conflict', async () => {
+		vi.mocked(readTaskHistory).mockResolvedValue([{id: 31, comment: withOrigin}])
+		for (const guard of [headers, await commentWriteHeaders(headers, 'existing')]) {
+			vi.mocked(taskCommentsCreate).mockRejectedValueOnce(new TaskSaveTimeoutError())
+			await expect(saveProgressComment(8, comment, undefined, guard)).rejects.toBeInstanceOf(TaskSaveTimeoutError)
+		}
+		const empty = await commentWriteHeaders(headers, '')
+		vi.mocked(taskCommentsUpdate).mockRejectedValueOnce(new TaskSaveTimeoutError())
+		await expect(saveProgressComment(8, comment, 31, empty)).rejects.toBeInstanceOf(TaskSaveTimeoutError)
+		vi.mocked(taskCommentsCreate).mockRejectedValueOnce({status: 409, code: 4098})
+		await expect(saveProgressComment(8, comment, undefined, empty)).rejects.toMatchObject({status: 409, code: 4098})
+		expect(readTaskHistory).toHaveBeenCalledTimes(3)
 	})
 	it('recognizes a committed ordinary update by id and content', async () => {
 		vi.mocked(taskCommentsUpdate).mockRejectedValueOnce({status: 502})

@@ -3774,6 +3774,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
+	reviewed := binding.Conflicts
 	planned, err := taskTraceTeamPlanResolutions(binding, &manifest, u.Username, records, request.Resolutions)
 	if err != nil {
 		return nil, err
@@ -3799,7 +3800,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
-	if err := taskTraceCheckReviewedVersions(binding, &manifest, planned, before, live, records); err != nil {
+	if err := taskTraceCheckReviewedVersions(binding, &manifest, reviewed, planned, before, live, records); err != nil {
 		return nil, err
 	}
 	for _, choice := range request.Resolutions {

@@ -240,21 +240,24 @@ func taskTraceHoldMovedEdits(local TaskTraceTeamSnapshot, manifest *TaskTraceTea
 	tasks := taskTraceTeamTaskMap(local)
 	held := false
 	for _, r := range manifest.ItemRoutes {
-		if taskTraceTeamCan(manifest, r.To, "", local.Actor, false) && taskTraceTeamCan(manifest, r.To, r.Item, local.Actor, true) {
-			continue
-		}
-		prior := taskTraceTeamBaseValue(local.Base[r.From], r.field())
-		if prior == "" {
-			continue
-		}
-		task := tasks[r.From]
-		value := taskTraceTeamFieldValue(task, r.field())
-		if value != "" && taskTraceTeamCanonicalFieldValue(task, r.field(), value) != taskTraceTeamCanonicalFieldValue(task, r.field(), prior) {
+		if r.withheld(local, manifest, tasks[r.From]) {
 			pending[r.From], pending[r.To] = true, true
 			held = true
 		}
 	}
 	return held
+}
+
+func (r taskTraceItemRoute) withheld(local TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, task TaskTraceTeamTask) bool {
+	if taskTraceTeamCan(manifest, r.To, "", local.Actor, false) && taskTraceTeamCan(manifest, r.To, r.Item, local.Actor, true) {
+		return false
+	}
+	prior := taskTraceTeamBaseValue(local.Base[r.From], r.field())
+	if prior == "" {
+		return false
+	}
+	value := taskTraceTeamFieldValue(task, r.field())
+	return value != "" && taskTraceTeamCanonicalFieldValue(task, r.field(), value) != taskTraceTeamCanonicalFieldValue(task, r.field(), prior)
 }
 
 // Older senders cannot follow a route. Once a source edit is present at its

@@ -45,11 +45,7 @@ func taskTraceIsolateHeldItems(raw TaskTraceTeamSnapshot, previous *TaskTraceTea
 	for _, move := range moves {
 		move.hold(skip)
 	}
-	for _, route := range manifest.ItemRoutes {
-		if pending[route.From] && pending[route.To] {
-			skip[route.From], skip[route.To] = true, true
-		}
-	}
+
 	restricted := map[string][]string{}
 	for key := range manifest.Permissions {
 		node, id, ok := strings.Cut(key, taskTraceTeamOutstandingPermissionSeparator)
@@ -81,7 +77,7 @@ func taskTraceIsolateHeldItems(raw TaskTraceTeamSnapshot, previous *TaskTraceTea
 			if list.readable(manifest, node, raw.Actor) {
 				held[node] = list
 			} else {
-				pending[node] = true
+				pending[node], skip[node] = true, true
 			}
 		}
 	}
@@ -94,6 +90,7 @@ func taskTraceIsolateHeldItems(raw TaskTraceTeamSnapshot, previous *TaskTraceTea
 		}
 		return nil
 	}
+	held.isolateRoutes(raw, old, manifest, pending, skip, removed)
 	for node := range held {
 		delete(pending, node)
 	}
@@ -234,5 +231,58 @@ func (held taskTraceHeldItems) excludePending(pending map[string]bool) {
 		if pending[node] {
 			delete(held, node)
 		}
+	}
+}
+
+// An already committed move on a peer is not an unpublished local drag.
+// Keep the writer's unsent item at its original location, and suppress just
+// its public twin in this device's destination view. The wire still carries
+// the authoritative destination value. A later grant can then project the
+// original edit and its original baseline together.
+func (held taskTraceHeldItems) isolateRoutes(raw TaskTraceTeamSnapshot, prior map[string]TaskTraceTeamTask, manifest *TaskTraceTeamManifest, pending, skip map[string]bool, removed taskTraceRemovedViews) {
+	if len(manifest.ItemRoutes) == 0 || len(pending) == 0 {
+		return
+	}
+	tasks := taskTraceTeamTaskMap(raw)
+	var routes []taskTraceItemRoute
+	for _, r := range manifest.ItemRoutes {
+		if !pending[r.From] || !pending[r.To] || !r.withheld(raw, manifest, tasks[r.From]) {
+			continue
+		}
+		// Do not hide an independent destination edit or infer deletion
+		// from an absent task. Retain the full barrier for uncertain pairs.
+		source := held[r.From]
+		target, present := tasks[r.To]
+		_, known := prior[r.To]
+		if source == nil || source.local[r.Item] == "" || !present || !known || removed[r.To] != nil ||
+			!taskTraceTeamCan(manifest, r.To, "", raw.Actor, true) ||
+			!taskTraceTeamCan(manifest, r.To, r.Item, raw.Actor, false) ||
+			taskTraceTeamFieldValue(target, r.field()) != "" || taskTraceTeamBaseValue(raw.Base[r.To], r.field()) != "" ||
+			taskTraceTeamBaseValue(manifest.Base[r.To], r.field()) == "" {
+			skip[r.From], skip[r.To] = true, true
+		}
+		routes = append(routes, r)
+	}
+	for {
+		count := len(skip)
+		for _, r := range routes {
+			if skip[r.From] || skip[r.To] {
+				skip[r.From], skip[r.To] = true, true
+			}
+		}
+		if len(skip) == count {
+			break
+		}
+	}
+	for _, r := range routes {
+		if skip[r.From] {
+			delete(held, r.From)
+			delete(held, r.To)
+			continue
+		}
+		if held[r.To] == nil {
+			held[r.To] = &taskTraceHeldList{local: map[string]string{}, baseline: map[string]string{}}
+		}
+		held[r.To].local[r.Item], held[r.To].baseline[r.Item] = "", ""
 	}
 }

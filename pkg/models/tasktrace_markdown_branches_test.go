@@ -101,3 +101,36 @@ func TestTaskTraceMarkdownLegacyVersionsAndIndependentAuthors(t *testing.T) {
 	require.Equal(t, "b", days[1].key)
 	require.NotContains(t, days[1].body, "other prior")
 }
+
+func TestTaskTraceDailyEditsAgainstCommonVersion(t *testing.T) {
+	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	const original = "<p>A</p><p>same</p><p>B</p><p>C</p>"
+	for _, tc := range []struct {
+		name    string
+		changes []string
+		want    string
+	}{
+		{"disjoint", []string{"<p>1</p><p>same</p><p>B</p><p>C</p>", "<p>A</p><p>same</p><p>B</p><p>3</p>", "<p>A</p><p>same</p><p>2</p><p>C</p>"}, "<p>1</p><p>same</p><p>2</p><p>3</p>"},
+		{"competing", []string{"<p>left</p><p>same</p><p>B</p><p>C</p>", "<p>A</p><p>same</p><p>B</p><p>3</p>", "<p>right</p><p>same</p><p>B</p><p>C</p>"}, "<p>left</p><p>right</p><p>same</p><p>B</p><p>3</p>"},
+		{"delete and insert", []string{"<p>same</p><p>B</p><p>C</p>", original + "<p>addition</p>"}, "<p>same</p><p>B</p><p>C</p><p>addition</p>"},
+		{"concurrent inserts", []string{"<p>one</p>" + original, "<p>two</p>" + original, original}, "<p>one</p><p>two</p>" + original},
+		{"deleted reference", []string{original, "<p>replacement</p>"}, "<p>replacement</p>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			earlier := taskTraceBranchExportNote(1, "earlier", "alice", "tasktrace-empty-day-v1", "<p>obsolete</p>", now.Add(time.Minute))
+			base := taskTraceBranchExportNote(2, "base", "alice", "earlier", original+`<blockquote data-tasktrace-reference="1" data-reference-id="r0123456789abcdef0123456789abcdef"><p>quote</p></blockquote>`, now.Add(-time.Minute))
+			history := []*TaskComment{earlier, base}
+			for i, change := range tc.changes {
+				history = append(history, taskTraceBranchExportNote(9-int64(i), []string{"a", "b", "c"}[i], "alice", "base,earlier,tasktrace-empty-day-v1", change, now))
+			}
+			days := taskTraceMarkdownDaily(history)
+			require.Len(t, days, 1)
+			require.Equal(t, tc.want, days[0].body)
+			report := &TaskTracePeriodReview{From: now.Add(-time.Hour), Until: now.Add(time.Hour)}
+			entries, err := report.collectEntries(history, func(body string) (string, error) { return body, nil })
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			require.Equal(t, tc.want, entries[0].body)
+		})
+	}
+}

@@ -18,6 +18,7 @@ package models
 
 import (
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -29,6 +30,14 @@ var taskTraceItemChoiceNames = [itemFields]string{"content", "note", "done", "co
 // For multiple disputes the user can keep a title from one writer and a note
 // from another without losing an already merged progress or reminder change.
 func (conflict TaskTraceTeamConflict) itemChoices() ([]string, []teamItemParts) {
+	names, versions := conflict.itemDifferences()
+	if len(names) < 2 {
+		return nil, nil
+	}
+	return names, versions
+}
+
+func (conflict TaskTraceTeamConflict) itemDifferences() ([]string, []teamItemParts) {
 	if !strings.HasPrefix(conflict.Field, "outstanding:") || conflict.Base == "" || len(conflict.Options) == 0 {
 		return nil, nil
 	}
@@ -52,9 +61,6 @@ func (conflict TaskTraceTeamConflict) itemChoices() ([]string, []teamItemParts) 
 		if changed {
 			names = append(names, taskTraceItemChoiceNames[i])
 		}
-	}
-	if len(names) < 2 {
-		return nil, nil
 	}
 	return names, versions
 }
@@ -92,4 +98,71 @@ func (conflict TaskTraceTeamConflict) resolveValue(choice TaskTraceTeamResolutio
 		}
 	}
 	return merged.render(), nil
+}
+
+// Compare the choices the reviewer actually saw, rather than just the
+// fingerprint of a whole item. A fresh completion percentage can change
+// every row without changing the disputed title or note. Recompute using
+// the current authorized snapshots while still holding the share lock.
+func (record *taskTraceTeamResolutionRecord) refreshItemDecision(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, original []TaskTraceTeamConflict, current []TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, base, required string) bool {
+	if !strings.HasPrefix(record.Field, "outstanding:") || base == "" || record.Value == "" {
+		return false
+	}
+	for _, reviewed := range original {
+		if reviewed.NodeID != record.NodeID || reviewed.Field != record.Field {
+			continue
+		}
+		task, exists := taskTraceTeamTaskMap(local)[record.NodeID]
+		if !exists {
+			return false
+		}
+		merged, options, conflict := taskTraceTeamFindMergeField(current, manifest, record.NodeID, record.Field, base, required, task)
+		if !conflict {
+			return false
+		}
+		fresh := TaskTraceTeamConflict{Field: record.Field, Base: merged, Options: options}
+		value, ok := reviewed.reapplyItemChoice(fresh, record.Value)
+		if !ok {
+			return false
+		}
+		// The resolution path does not download new attachments. If another
+		// writer added a photo, sync it before applying a local decision.
+		for _, match := range taskTraceTeamConflictAttachment.FindAllStringSubmatch(value, -1) {
+			if binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(record.NodeID, match[1])] == 0 {
+				return false
+			}
+		}
+		record.Value = value
+		return true
+	}
+	return false
+}
+
+// Keep the disputed base, choices and contributors pinned. A withdrawn
+// version, another writer, a new disputed field or a deletion needs review.
+// Reapply only the original decisions, preserving every independent update.
+func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConflict, chosen string) (string, bool) {
+	fields, before := conflict.itemDifferences()
+	current, after := fresh.itemDifferences()
+	if len(fields) == 0 || !slices.Equal(fields, current) || len(before) != len(after) {
+		return "", false
+	}
+	for i, option := range conflict.Options {
+		if option.Author != fresh.Options[i].Author {
+			return "", false
+		}
+	}
+	selected, merged := parseTeamItemParts(chosen), after[0]
+	for part, name := range taskTraceItemChoiceNames {
+		if !slices.Contains(fields, name) {
+			continue
+		}
+		for i, version := range before {
+			if version.fields[part] != after[i].fields[part] || (part == itemCompletion && version.completedAt != after[i].completedAt) {
+				return "", false
+			}
+		}
+		merged.copyField(part, selected)
+	}
+	return merged.render(), true
 }

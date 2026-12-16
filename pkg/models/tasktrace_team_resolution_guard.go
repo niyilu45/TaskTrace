@@ -39,7 +39,7 @@ func (errTaskTraceStaleResolution) HTTPError() web.HTTPError {
 // withdrawn an option while the dialog was open, without changing manifest.Base.
 // Check the reviewed field values again under the same share lock as the write.
 // Unrelated fields, new comments and attachment preview URLs must not block it.
-func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, planned []taskTraceTeamResolutionRecord, local TaskTraceTeamSnapshot, snapshots []TaskTraceTeamSnapshot, previous map[string]taskTraceTeamResolutionRecord) error {
+func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, reviewed []TaskTraceTeamConflict, planned []taskTraceTeamResolutionRecord, local TaskTraceTeamSnapshot, snapshots []TaskTraceTeamSnapshot, previous map[string]taskTraceTeamResolutionRecord) error {
 	states := taskTraceTeamTaskStatesFromSnapshots(binding, manifest, snapshots)
 	for i := range snapshots {
 		if snapshots[i].DeviceID == local.DeviceID && strings.EqualFold(snapshots[i].Actor, local.Actor) {
@@ -55,7 +55,7 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 	}
 	for i := range planned {
 		record := &planned[i]
-		if states[record.NodeID].Deleted || record.unseenEdit(local) {
+		if states[record.NodeID].Deleted {
 			return errTaskTraceStaleResolution{}
 		}
 		if len(record.Compared) == 0 {
@@ -66,6 +66,12 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 		base := taskTraceTeamBaseValue(manifest.Base[record.NodeID], field)
 		versions := taskTraceTeamComparedVersions(current, record.NodeID, field, base, binding.ResolutionAcks[key])
 		if !slices.Equal(versions, record.Compared) {
+			if !record.refreshItemDecision(binding, manifest, reviewed, current, local, base, binding.ResolutionAcks[key]) {
+				return errTaskTraceStaleResolution{}
+			}
+			record.Compared = versions
+		}
+		if record.unseenEdit(local) {
 			return errTaskTraceStaleResolution{}
 		}
 		record.rememberReviewedDevices(previous[key], current)

@@ -38,6 +38,8 @@ export async function readProgressHistoryForSave(taskId: number) {
 	}
 }
 
+const emptyCommentSHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
 // The caller owns the stable marker and undo group for the whole logical save.
 export async function saveProgressComment(taskId: number, comment: string, commentId: number | undefined, headers: Record<string, string>): Promise<TaskComment> {
 	const marker = readTeamCommentMarker(comment)
@@ -56,9 +58,15 @@ export async function saveProgressComment(taskId: number, comment: string, comme
 			// Avoid another paginated read before every retry under contention.
 			if (!canRetry || taskSaveStatus(cause) !== 503) {
 				try {
+					// On a guarded first shared save the server adds this one parent
+					// to the heading. Require the rest of that receipt to match exactly.
+					const firstShared = !commentId && marker?.author && !marker.id.startsWith('local-progress-') &&
+						headers['X-TaskTrace-Comment-SHA256'] === emptyCommentSHA256 && comment.startsWith('<h3>每日进展 · ')
+						? comment.replace(/^<h3>/, '<h3 data-tasktrace-team-merged="tasktrace-empty-day-v1">')
+						: null
 					const receipt = (await readTaskHistory(taskId, {fresh: true})).find(note =>
-						(commentId ? note.id === commentId : !!marker && readTeamCommentMarker(note.comment || '')?.id === marker.id)
-						&& editorContentSignature(note.comment || '') === editorContentSignature(comment))
+						note.id && (commentId ? note.id === commentId : !!marker && readTeamCommentMarker(note.comment || '')?.id === marker.id)
+						&& (note.comment === firstShared || editorContentSignature(note.comment || '') === editorContentSignature(comment)))
 					if (receipt) {
 						invalidateTaskHistory(taskId)
 						return receipt

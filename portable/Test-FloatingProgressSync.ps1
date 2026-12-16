@@ -16,7 +16,39 @@ internal sealed partial class FloatingWindow {
     static Dictionary<string,object> ProgressTestRecord(long id,string day,string author,string shared,string merged,string team,string created) {
         return new Dictionary<string,object>{{"id",id},{"created",created},{"comment","<h3 data-tasktrace-merged=\""+merged+"\" data-tasktrace-team-merged=\""+team+"\">每日进展 · "+day+"</h3><p>"+shared+"</p>"+(String.IsNullOrEmpty(shared)?"":FloatingTeamMarkerHtml(shared,author))},{"author",new Dictionary<string,object>{{"username",author}}}};
     }
+    static void TestParallelParagraphs(string day) {
+        const string time="2026-10-13T10:00:00Z";
+        string original="<p>Old-A</p><p>Same</p><p>Old-B</p><p>Old-C</p>";
+        string expected="<p>New-A</p><p>Same</p><p>New-B</p><p>New-C</p>";
+        var old=ProgressTestRecord(8,day,"member","old","","",time);
+        var basis=ProgressTestRecord(1,day,"member","base","","old",time);
+        basis["comment"]=((string)basis["comment"]).Replace("<p>base</p>",original);
+        var rows=new List<Dictionary<string,object>>{basis,old};
+        foreach(string key in new[]{"C","A","B"}) {
+            var note=ProgressTestRecord(rows.Count,day,"member",key,"","old,base",time);
+            note["comment"]=((string)note["comment"]).Replace("<p>"+key+"</p>",original.Replace("Old-"+key,"New-"+key));
+            rows.Add(note);
+        }
+        var primary=(string)rows[2]["comment"];
+        foreach(bool reverse in new[]{false,true}) {
+            if(reverse)rows.Reverse();
+            var merged=DailyHistory(rows).Single();
+            if(!(merged is ConcurrentProgress) || ProgressBody((string)merged["comment"])!=expected ||
+                ProgressBaseVersion(merged)!=CommentDigest(primary))
+                throw new Exception("Parallel edits brought back obsolete paragraphs: "+merged["comment"]);
+        }
+        string first=original.Replace("Old-A","New-A"),second=original.Replace("Old-A","Other-A");
+        string third=original.Replace("Old-C","New-C");
+        if(MergeBranchBodies(new[]{first,third,second},original)!=first.Replace("New-A</p>","New-A</p><p>Other-A</p>").Replace("Old-C","New-C"))
+            throw new Exception("Overlapping edits dropped a competing paragraph or duplicated an independent change");
+        if(MergeBranchBodies(new[]{original.Replace("<p>Old-A</p>",""),third},original)!=third.Replace("<p>Old-A</p>",""))
+            throw new Exception("Unrelated edits restored a removed paragraph");
+        if(MergeBranchBodies(new[]{original+"<p>added</p>",first},original)!=first+"<p>added</p>")
+            throw new Exception("An independent insertion disappeared");
+        Console.WriteLine("PASS disjoint daily paragraphs, competing revisions, insertions, removals, primary and previous versions.");
+    }
     static void TestConcurrentProgress(string day) {
+        TestParallelParagraphs(day);
         const string time="2026-10-13T10:00:00.123Z";
         foreach(bool reverse in new[]{false,true}) {
             var top=ProgressTestRecord(1,day,"member","base","","",time);

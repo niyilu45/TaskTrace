@@ -331,6 +331,101 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes(notes)[0].progress).toBe(edit.html + quote)
 	})
 
+	const paragraphs = (...lines: string[]) => lines.map(line => `<p>${line}</p>`).join('')
+
+	it('merges three independent edits without restoring stale paragraphs or duplicating the common middle', () => {
+		const original = paragraphs('Old-A', 'Same', 'Old-B', 'Old-C')
+		const notes = [
+			revision(1, 'base', original, ''),
+			revision(2, 'a', paragraphs('New-A', 'Same', 'Old-B', 'Old-C')),
+			revision(3, 'b', paragraphs('Old-A', 'Same', 'New-B', 'Old-C')),
+			revision(4, 'c', paragraphs('Old-A', 'Same', 'Old-B', 'New-C')),
+			revision(5, 'd', original),
+			revision(6, 'other', paragraphs('Bob'), 'base', '02.000', 'bob'),
+		].reverse()
+		const expected = paragraphs('New-A', 'Same', 'New-B', 'New-C')
+		expect(finalProgressNotes(notes).map(note => note.ownProgress)).toEqual([paragraphs('Bob'), expected])
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(expected)
+		expect(edit.siblings).toEqual(['a', 'b', 'c'])
+		expect(edit.teamId).toBe('d')
+		expect(mergedDay(notes, day, 'bob').html).toBe(paragraphs('Bob'))
+	})
+
+	it.each([
+		{scenario: 'competing edits and an independent edit', branches: [['X', 'B', 'C'], ['Y', 'B', 'C'], ['A', 'B', 'Z']], expected: ['X', 'Y', 'B', 'Z']},
+		{scenario: 'deletion and an independent edit', branches: [['B', 'C'], ['A', 'B', 'Z']], expected: ['B', 'Z']},
+		{scenario: 'insertions on either side of a replacement', branches: [['A', 'before', 'B', 'C'], ['A', 'X', 'C'], ['A', 'B', 'after', 'C']], expected: ['A', 'before', 'X', 'after', 'C']},
+		{scenario: 'changes to the first and last block', branches: [['X', 'B', 'C'], ['A', 'B', 'Z']], expected: ['X', 'B', 'Z']},
+	])('applies $scenario at the original block boundaries', ({branches, expected}) => {
+		const notes = [
+			revision(1, 'base', paragraphs('A', 'B', 'C'), ''),
+			...branches.map((body, index) => revision(index + 2, 'branch-' + index, paragraphs(...body))),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...expected))
+		expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs(...expected))
+	})
+
+	it('uses branch order inside an overlapping range and applies edits outside the range once', () => {
+		const notes = [
+			revision(1, 'base', paragraphs('A', 'B', 'C', 'D', 'E', 'F'), ''),
+			revision(2, 'a', paragraphs('A', 'B', 'CD', 'E', 'F')),
+			revision(3, 'b', paragraphs('A', 'BC', 'D', 'E', 'F')),
+			revision(4, 'c', paragraphs('A', 'B', 'C', 'D', 'E', 'Z')),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs('A', 'B', 'CD', 'BC', 'D', 'E', 'Z'))
+	})
+
+	it('uses the nearest common ancestor despite transitive parents, redundant parent ids and clock skew', () => {
+		const notes = [
+			revision(1, 'first', paragraphs('initial'), '', '55.000'),
+			revision(2, 'older', paragraphs('outdated'), 'first', '45.000'),
+			revision(3, 'base', paragraphs('A', 'B', 'C'), 'older,first', '30.000'),
+			revision(4, 'intermediate', paragraphs('earlier', 'B', 'C'), 'base,older'),
+			revision(5, 'a', paragraphs('X', 'B', 'C'), 'intermediate,first', '02.000'),
+			revision(6, 'b', paragraphs('A', 'B', 'Z'), 'base,older,first', '03.000'),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs('X', 'B', 'Z'))
+	})
+
+	it('preserves references and one common image between the changed paragraphs', () => {
+		const image = '<p><img src="/api/v2/tasks/7/attachments/6"></p>'
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>quote</p>'}])
+		const notes = [
+			revision(1, 'base', paragraphs('A') + image + paragraphs('B') + quote, ''),
+			revision(2, 'a', paragraphs('X') + image + paragraphs('B') + quote),
+			revision(3, 'b', paragraphs('A') + image + paragraphs('Y') + quote),
+		]
+		const merged = mergedDay(notes, day, 'alice')
+		expect(merged.html).toBe(paragraphs('X') + image + paragraphs('Y'))
+		expect(merged.references).toHaveLength(1)
+		expect(finalProgressNotes(notes)[0].progress).toBe(merged.html + quote)
+	})
+
+	it('keeps the conservative merge when the origin is ambiguous, missing or mixed with bare text', () => {
+		const before = paragraphs('A', 'B', 'C')
+		const left = paragraphs('X', 'B', 'C')
+		const right = paragraphs('A', 'B', 'Z')
+		for (const [parents, html] of [['one,two', before], ['missing', before], ['one', 'plain' + before]]) {
+			const notes = [
+				revision(1, 'one', html, ''),
+				revision(2, 'two', before, ''),
+				revision(3, 'a', left, parents),
+				revision(4, 'b', right, parents),
+			].filter(note => parents.includes('two') || note.id !== 2).filter(note => parents.includes('one') || note.id !== 1)
+			expect(mergedDay(notes, day, 'alice').html).toBe(left + right)
+		}
+	})
+
+	it('never discards every nonempty branch when independent deletions cover the entire base', () => {
+		const notes = [
+			revision(1, 'base', paragraphs('A', 'B'), ''),
+			revision(2, 'a', paragraphs('A')),
+			revision(3, 'b', paragraphs('B')),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs('A', 'B'))
+	})
+
 	it('does not combine versions by foreign authors, dates or numeric references', () => {
 		for (const foreign of [
 			revision(1, 'base', '<p>bob</p>', '', '00.000', 'bob'),

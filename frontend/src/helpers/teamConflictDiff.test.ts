@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {changedText, conflictChoices, conflictDetails, conflictVersions} from './teamConflictDiff'
+import {changedText, conflictChoices, conflictDetails, conflictReview, conflictVersions} from './teamConflictDiff'
 
 describe('team conflict differences', () => {
 	it('separates an outstanding note, completion and reminder from the title', () => {
@@ -85,6 +85,30 @@ describe('team conflict differences', () => {
 		expect(groups[0].versions[1].details[1].text).toContain('周三')
 		expect(groups[1].versions.map(version => version.details[0].text)).toEqual(['10%', '40%', '70%'])
 		expect(retained.map(detail => detail.key)).toEqual(['content', 'done', 'note'])
+	})
+
+	it('requires original field order, authors, indices and exact HTML even when text looks the same', () => {
+		const state = '<span data-tasktrace-outstanding-state="true" hidden data-progress="40"></span>'
+		const option = (author: string) => ({author, value: state + '<b>标题</b><aside data-tasktrace-outstanding-note="true" hidden>' + author + '</aside>'})
+		const item = {id: 'item', share_id: 'share', task_id: 5, node_id: 'node', field: 'outstanding:i', item_fields: ['content', 'note'],
+			base: state + '旧标题', options: [option('甲'), option('乙')]}
+		const review = conflictReview(item)
+		expect(conflictReview({...item, id: 'new'})).toEqual(review)
+		expect(conflictReview({...item, item_fields: ['note', 'content']})).not.toEqual(review)
+		expect(conflictReview({...item, options: [...item.options].reverse()})).not.toEqual(review)
+		expect(conflictReview({...item, options: [{...option('甲'), author: '丙'}, option('乙')]})).not.toEqual(review)
+		expect(conflictReview({...item, options: [{...option('甲'), value: option('甲').value.replace(/<\/?b>/g, '')}, option('乙')]})).not.toEqual(review)
+		expect(conflictReview(item, [item, {...item, id: 'another'}])).not.toEqual(review)
+	})
+
+	it('compares complete reminder rules and raw progress, while ignoring an undisputed title', () => {
+		const value = (progress: number, day: number) => `<span data-tasktrace-outstanding-state="true" data-progress="${progress}" data-reminder="2026-10-12T09:00:00Z" data-reminder-repeat='{"weekdays":[${day}]}' hidden></span>原文`
+		const item = {id: 'item', share_id: 'share', task_id: 5, node_id: 'node', field: 'outstanding:i', item_fields: ['reminder', 'completion'],
+			base: value(10, 1), options: [{author: '甲', value: value(40, 2)}]}
+		expect(conflictReview({...item, id: 'new', base: value(10, 1).replace('原文', '新内容'),
+			options: [{author: '甲', value: value(40, 2).replace('原文', '新内容')}]})).toEqual(conflictReview(item))
+		expect(conflictReview({...item, base: value(10, 3)})).not.toEqual(conflictReview(item))
+		expect(conflictReview({...item, base: value(50, 1)})).not.toEqual(conflictReview(item))
 	})
 
 	it('keeps every exact raw resolution value, including deletion', () => {

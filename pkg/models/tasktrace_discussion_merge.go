@@ -219,8 +219,7 @@ func taskTraceCombineDiscussion(original string, bodies []string) string {
 	if len(bodies) == 1 {
 		return bodies[0]
 	}
-	base, valid := taskTraceDiscussionBlocks(original)
-	var changes []taskTraceDiscussionChange
+	base, _ := taskTraceDiscussionBlocks(original)
 	var alternatives [][]string
 	for _, body := range bodies {
 		blocks, ok := taskTraceDiscussionBlocks(body)
@@ -228,14 +227,26 @@ func taskTraceCombineDiscussion(original string, bodies []string) string {
 			return strings.Join(bodies, "<br>")
 		}
 		alternatives = append(alternatives, blocks)
-		if valid && !slices.Equal(base, blocks) {
-			changes = append(changes, taskTraceChangedBlocks(base, blocks))
-		}
 	}
-	// If there is no known common body, preserve the different paragraphs
-	// from each writer once, in a stable order.
-	if !valid || len(changes) == 0 {
+	return taskTraceMergeEditedBlocks(base, alternatives)
+}
+
+// Only competing edits to the same range require multiple alternatives.
+// Project each writer's change onto the common body once. Otherwise a third
+// writer editing a different paragraph would put both obsolete versions back.
+func taskTraceMergeEditedBlocks(base []string, alternatives [][]string) string {
+	if len(base) == 0 || len(alternatives) < 2 {
 		return taskTraceMarkdownMergeBlocks(alternatives, true)
+	}
+	type edit struct {
+		taskTraceDiscussionChange
+		order int
+	}
+	var changes []edit
+	for i, blocks := range alternatives {
+		if !slices.Equal(base, blocks) {
+			changes = append(changes, edit{taskTraceChangedBlocks(base, blocks), i})
+		}
 	}
 	sort.SliceStable(changes, func(i, j int) bool {
 		if changes[i].start == changes[j].start {
@@ -243,20 +254,37 @@ func taskTraceCombineDiscussion(original string, bodies []string) string {
 		}
 		return changes[i].start < changes[j].start
 	})
-	start := 0
-	var result []string
-	for _, change := range changes {
-		if change.start < start {
-			return taskTraceMarkdownMergeBlocks(alternatives, true)
+	var result strings.Builder
+	cursor := 0
+	for len(changes) != 0 {
+		first := changes[0]
+		end, n := first.end, 1
+		for n < len(changes) && changes[n].start < end {
+			end = max(end, changes[n].end)
+			n++
 		}
-		result = append(result, base[start:change.start]...)
-		result = append(result, change.replacement...)
-		start = change.end
+		result.WriteString(strings.Join(base[cursor:first.start], ""))
+		if n == 1 {
+			result.WriteString(strings.Join(first.replacement, ""))
+		} else {
+			group := changes[:n]
+			sort.Slice(group, func(i, j int) bool { return group[i].order < group[j].order })
+			// Every writer in the group has the same prefix and suffix
+			// outside this interval. Preserve their stable display order.
+			choices := make([][]string, 0, n)
+			for _, change := range group {
+				blocks := alternatives[change.order]
+				choices = append(choices, blocks[first.start:len(blocks)-(len(base)-end)])
+			}
+			result.WriteString(taskTraceMarkdownMergeBlocks(choices, true))
+		}
+		cursor = end
+		changes = changes[n:]
 	}
-	result = append(result, base[start:]...)
-	if len(result) == 0 {
+	result.WriteString(strings.Join(base[cursor:], ""))
+	if result.Len() == 0 {
 		// Complementary removals must not leave only an invisible marker.
 		return taskTraceMarkdownMergeBlocks(alternatives, true)
 	}
-	return strings.Join(result, "")
+	return result.String()
 }

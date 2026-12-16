@@ -53,7 +53,7 @@ internal sealed partial class FloatingWindow {
     // stored comment with this HTML or use it as the conditional-write digest.
     sealed class ConcurrentProgress : Dictionary<string,object> {
         internal readonly string PrimaryHtml,BranchVersion;
-        internal ConcurrentProgress(List<ProgressRevision> heads,HashSet<string> ancestors)
+        internal ConcurrentProgress(List<ProgressRevision> heads,HashSet<string> ancestors,string original)
             : base(heads.Last().Note) {
             var primary=heads.Last();
             PrimaryHtml=primary.Html;
@@ -66,7 +66,7 @@ internal sealed partial class FloatingWindow {
             var bodies=parts.Select(part=>ProgressDisplayBody(part.Body));
             this["comment"]="<h3 data-tasktrace-merged=\""+String.Join(",",ids)+"\" data-tasktrace-team-merged=\""+
                 WebUtility.HtmlEncode(String.Join(",",teamIds))+"\">每日进展 · "+primary.Day+"</h3>"+
-                MergeBranchBodies(bodies)+SerializeProgressReferences(parts.SelectMany(part=>part.References))+
+                MergeBranchBodies(bodies,original)+SerializeProgressReferences(parts.SelectMany(part=>part.References))+
                 FloatingTeamMarkerHtml(primary.TeamId,ProgressAuthor(primary.Note));
         }
     }
@@ -81,6 +81,7 @@ internal sealed partial class FloatingWindow {
         var shared=primary.Ancestors(index);
         if(shared.Count==0)return primary.Note;
         var ancestors=new HashSet<string>(shared,StringComparer.Ordinal);
+        var common=new HashSet<string>(shared,StringComparer.Ordinal);
         var included=new HashSet<string>(StringComparer.Ordinal){primary.TeamId};
         var heads=new List<ProgressRevision>{primary};
         foreach(var candidate in active.Skip(1)) {
@@ -89,11 +90,12 @@ internal sealed partial class FloatingWindow {
             if(!parents.Overlaps(shared))continue;
             included.Add(candidate.TeamId);
             ancestors.UnionWith(parents);
+            common.IntersectWith(parents);
             heads.Add(candidate);
         }
         if(heads.Count==1)return primary.Note;
         heads.Reverse();
-        return new ConcurrentProgress(heads,ancestors);
+        return new ConcurrentProgress(heads,ancestors,CommonProgressBody(common,index));
     }
 
     static List<Dictionary<string,object>> DailyHistory(List<Dictionary<string,object>> notes) {
@@ -154,19 +156,73 @@ internal sealed partial class FloatingWindow {
         }
         return start==body.Length?blocks:null;
     }
-    static string MergeBranchBodies(IEnumerable<string> versions) {
+    // A missing or ambiguous common ancestor is evidence of concurrent
+    // edits, but does not provide a safe basis for paragraph removals.
+    static string CommonProgressBody(HashSet<string> common,Dictionary<string,ProgressRevision> index) {
+        var older=new HashSet<string>(StringComparer.Ordinal);
+        ProgressRevision row;
+        foreach(string id in common) {
+            if(index.TryGetValue(id,out row))older.UnionWith(TeamMergedIds(row.Html));
+        }
+        common.ExceptWith(older);
+        if(common.Count!=1 || !index.TryGetValue(common.Single(),out row))return null;
+        return ProgressDisplayBody(SplitProgressReferences(row.Html).Body);
+    }
+    static string JoinProgressAlternatives(List<List<string>> groups) {
+        int start=0,end=0,length=groups.Min(group=>group.Count);
+        var first=groups[0];
+        while(start<length && groups.All(group=>group[start]==first[start]))start++;
+        while(start+end<length && groups.All(group=>group[group.Count-end-1]==first[first.Count-end-1]))end++;
+        return String.Join("",first.Take(start).Concat(groups.SelectMany(group=>group.Skip(start).Take(group.Count-start-end)))
+            .Concat(first.Skip(first.Count-end)));
+    }
+
+    // Work on complete top-level elements only. Each branch has one
+    // replacement interval after trimming its unchanged prefix and suffix.
+    sealed class ProgressEdit {
+        internal int Start,End,Order;
+    }
+    static string MergeProgressEdits(List<string> original,List<List<string>> groups) {
+        if(original==null || original.Count==0)return JoinProgressAlternatives(groups);
+        var changes=new List<ProgressEdit>();
+        for(int i=0;i<groups.Count;i++) {
+            var group=groups[i];
+            int start=0,end=original.Count,tail=group.Count;
+            while(start<end && start<tail && original[start]==group[start])start++;
+            while(start<end && start<tail && original[end-1]==group[tail-1]){end--;tail--;}
+            if(start!=end || start!=tail)changes.Add(new ProgressEdit{Start=start,End=end,Order=i});
+        }
+        changes=changes.OrderBy(edit=>edit.Start).ThenBy(edit=>edit.End).ToList();
+        var result=new List<string>();
+        int cursor=0;
+        for(int i=0;i<changes.Count;) {
+            int start=changes[i].Start,end=changes[i].End,next=i+1;
+            while(next<changes.Count && changes[next].Start<end) {
+                end=Math.Max(end,changes[next].End);
+                next++;
+            }
+            result.AddRange(original.GetRange(cursor,start-cursor));
+            // Only combine the competing region. Leave unrelated edits in
+            // place and display all alternatives in stable revision order.
+            var choices=new List<List<string>>();
+            foreach(var edit in changes.GetRange(i,next-i).OrderBy(edit=>edit.Order)) {
+                var group=groups[edit.Order];
+                choices.Add(group.GetRange(start,group.Count-(original.Count-end)-start));
+            }
+            result.Add(JoinProgressAlternatives(choices));
+            i=next;
+            cursor=end;
+        }
+        result.AddRange(original.GetRange(cursor,original.Count-cursor));
+        string joined=String.Join("",result);
+        return joined.Length==0?JoinProgressAlternatives(groups):joined;
+    }
+    static string MergeBranchBodies(IEnumerable<string> versions,string original=null) {
         var bodies=versions.Distinct(StringComparer.Ordinal).ToList();
         string body=String.Join("",bodies);
         if(bodies.Count>1) {
             var groups=bodies.Select(ProgressBlocks).ToList();
-            if(groups.All(group=>group!=null)) {
-                int start=0,end=0,length=groups.Min(group=>group.Count);
-                var first=groups[0];
-                while(start<length && groups.All(group=>group[start]==first[start]))start++;
-                while(start+end<length && groups.All(group=>group[group.Count-end-1]==first[first.Count-end-1]))end++;
-                body=String.Join("",first.Take(start).Concat(groups.SelectMany(group=>group.Skip(start).Take(group.Count-start-end)))
-                    .Concat(first.Skip(first.Count-end)));
-            }
+            if(groups.All(group=>group!=null))body=MergeProgressEdits(original==null?null:ProgressBlocks(original),groups);
         }
         var images=new HashSet<string>(StringComparer.Ordinal);
         return ProgressTags.Replace(body,delegate(Match token) {

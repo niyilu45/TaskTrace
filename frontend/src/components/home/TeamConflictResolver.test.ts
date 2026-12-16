@@ -32,7 +32,7 @@ afterEach(() => wrapper?.unmount())
 function multiField(): TaskTraceTeamConflict {
 	const item = (content: string, image: string) => `<span data-tasktrace-outstanding-state="true" data-progress="60" hidden></span>${content}<aside data-tasktrace-outstanding-note hidden>说明<img src="${image}"></aside>`
 	return {
-		id: 'item', share_id: 'share', field: 'outstanding:one', task_title: '审核',
+		id: 'item', share_id: 'share', node_id: 'node', task_id: 17, field: 'outstanding:one', task_title: '审核',
 		item_fields: ['content', 'note'],
 		base: item('第一版', 'tasktrace-team-attachment:base'),
 		options: [
@@ -40,6 +40,14 @@ function multiField(): TaskTraceTeamConflict {
 			{author: '乙', value: item('新版', 'tasktrace-team-attachment:b'), preview: item('新版', '/api/v1/tasks/1/attachments/2')},
 		],
 	}
+}
+
+function updatedProgress() {
+	const item = multiField()
+	const update = (value?: string) => value?.replace('data-progress="60"', 'data-progress="80"')
+	return {...item, id: 'updated', base: update(item.base), options: item.options!.map(option => ({
+		...option, value: update(option.value), preview: update(option.preview),
+	}))}
 }
 
 async function choose(field: string, index: number) {
@@ -92,6 +100,55 @@ describe('independent choices for an outstanding item', () => {
 		await nextTick()
 		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
 		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
+	it('tracks a partially reviewed item when its merged completion changes and the list reorders', async () => {
+		await choose('content', 1)
+		mocks.store.status.conflicts = [second, updatedProgress()]
+		await nextTick()
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('审核')
+		expect(wrapper!.text()).toContain('80%')
+		expect(wrapper!.get('[data-field="content"] input:checked').attributes('value')).toBe('1')
+		await choose('note', 2)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{conflict_id: 'updated', value: '', item_choices: {content: 1, note: 2}}])
+	})
+
+	it('submits the refreshed id when a retained field changes during the final check', async () => {
+		await choose('content', 0)
+		await choose('note', 2)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [second, updatedProgress()]
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{conflict_id: 'updated', value: '', item_choices: {content: 0, note: 2}}])
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务乙')
+	})
+
+	it('stays on the item but drops choices if an original image changes behind the same preview', async () => {
+		await choose('content', 1)
+		await choose('note', 2)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			const item = updatedProgress()
+			item.options[1].value = item.options[1].value!.replace('attachment:b', 'attachment:c')
+			mocks.store.status.conflicts = [second, item]
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('审核')
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.text()).toContain('重新')
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+	})
+
+	it.each([{share_id: 'another'}, {node_id: 'other'}, {task_id: 18}, {field: 'outstanding:another'}])('never carries choices to another item with the same text and id (%j)', async change => {
+		await choose('content', 1)
+		await choose('note', 2)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [{...multiField(), ...change}, second]
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
 	})
 
 	it('discards all selections after a 409, even if sync returns the same id', async () => {

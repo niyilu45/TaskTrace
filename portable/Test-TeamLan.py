@@ -1631,6 +1631,32 @@ def test_concurrent_daily_revisions(server):
             check(not any("Missing branch" in html for html in peer.history()), "stale save committed")
 
 
+def test_parallel_daily_paragraphs(server):
+    """Do not replay old text when contributors update different paragraphs of one entry."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+
+        def revise(peer, revision_id, parents, body, previous="", status=201):
+            meta = {"id": revision_id, "author": writer.name, "editor": peer.name}
+            marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parents}">每日进展 · 2026-12-15</h3>'
+            html = f"{heading}{body}<!--tasktrace-team:{marker}-->"
+            return peer.request("POST", peer.comments, {"comment": html}, previous=previous, status=status)
+
+        base = "<p>Old-A</p><p>Same</p><p>Old-B</p><p>Old-C</p>"
+        revise(writer, "initial", "", base)
+        exchange(*peers)
+        for who, label in zip(peers, "ABC"):
+            old, = who.rows()
+            revise(who, f"branch-{label}", "initial", base.replace(f"Old-{label}", f"New-{label}"), old["comment"])
+        exchange(*peers)
+        for peer in peers:
+            text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            check(text.count("Same") == 1 and "Old-" not in text and
+                  all(text.count(f"New-{i}") == 1 for i in "ABC"), f"{peer.name}: obsolete paragraphs {text}")
+            check(len(peer.rows()) == 4, "history overwritten while combining paragraphs")
+
+
 def test_comment_access(server):
     """Imported comments belong to the actual writer despite local database IDs."""
     with clients(server, "bob", "carol") as peers:
@@ -2472,6 +2498,149 @@ def test_multi_field_item_decision(server):
                     check("A-title" not in row and "D-note" not in row, "obsolete alternative returned")
                     check("Neighbor" in peer.current_list()["comment"], "unrelated entry lost")
                     peer.check_image(row, image)
+
+
+def test_item_edit_during_review(server):
+    """Revalidate disputed fields while accepting independent, non-conflicting changes."""
+    for mode in ("remote", "local", "single", "revised", "new-conflict"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            owner.post(checklist(item("entry", "Title0", "Note0"), item("keep", "Neighbor")))
+            exchange(*peers)
+            for peer, key in ((owner, "A"), (writer, "B")):
+                peer.replace_list("Title0", "Title" + key)
+                if mode != "single":
+                    peer.replace_list("Note0", "Note" + key)
+                peer.request("POST", SYNC)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            values = [conflict["base"], *[opt["value"] for opt in conflict["options"]]]
+            title = next(i for i, value in enumerate(values) if "TitleA" in value)
+            choice = dict(conflict_id=conflict["id"], value=values[title])
+            if mode != "single":
+                note = next(i for i, value in enumerate(values) if "NoteB" in value)
+                choice.update(value="", item_choices=dict(content=title, note=note))
+            def set_progress(peer, number):
+                entry, = task_entries(peer, peer.task_id)
+                peer.replace_list(entry, entry.replace('data-progress="0"', f'data-progress="{number}"'))
+
+            editor = reviewer if mode == "local" else owner
+            set_progress(editor, 30)
+            if mode == "revised":
+                editor.replace_list("NoteA", "Another-note")
+            if editor is not reviewer:
+                editor.sync(conflicts=1)
+            if mode == "new-conflict":
+                set_progress(writer, 70)
+                writer.sync(conflicts=1)
+            stale = mode in ("revised", "new-conflict")
+            response = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]),
+                                        status=409 if stale else 201)
+            if stale:
+                check(response["code"] == 4099, "wrong stale review error")
+                fresh, = reviewer.sync(conflicts=1)["conflicts"]
+                check(fresh["id"] != conflict["id"], "the new disagreement must remain visible")
+                check(("completion" in fresh["item_fields"]) == (mode == "new-conflict"),
+                      "incorrect dispute after refresh")
+                continue
+            reviewer.stop()
+            reviewer.start()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    row, = task_entries(peer, peer.task_id)
+                    check("TitleA" in row and ("Note0" if mode == "single" else "NoteB") in row and
+                          'data-progress="30"' in row, f"{mode}: resolution replaced an independent change")
+                    check("Neighbor" in peer.current_list()["comment"], "unrelated item lost")
+
+
+def test_moved_item_partial_grants(server):
+    """Independent moved items must not require simultaneous write grants."""
+    for shape in ("same", "split", "join"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, observer = peers
+            extra = "child"
+            if shape != "same":
+                created = owner.task("Second", owner.task_id)
+                owner.sync()
+                mapping = owner.state["bindings"][0]["node_tasks"]
+                extra, = [key for key, value in mapping.items() if value == created]
+            source = {"x": "root", "y": extra if shape == "join" else "root"}
+            target = {"x": "child", "y": extra if shape == "split" else "child"}
+            photos = {"x": pixel((78, 215, 42)), "y": pixel((81, 37, 9))}
+            digest = hashlib.sha256(photos["y"]).hexdigest()
+            for node in set(source.values()):
+                entries = [item(key, "Old-" + key, "Note-" + key) for key in source if source[key] == node]
+                owner.task_id = node_id(owner, node)
+                owner.post(checklist(item("keep", "Kept"), *entries))
+            owner.task_id = node_id(owner, "root")
+            exchange(*peers)
+            for key, node in source.items():
+                writer.task_id = node_id(writer, node)
+                writer.replace_list("Note-" + key, "Private-" + key + writer.upload(photos[key]))
+                change_access(owner, writer, node + "/outstanding/" + key, False)
+            writer.task_id = node_id(writer, "root")
+            writer.sync(pending=True)
+            for key in source:
+                transfer(owner, node_id(owner, source[key]), node_id(owner, target[key]), key)
+                owner.sync()
+            observer.sync()
+            writer.sync(pending=True)
+            # A different field changed on a third computer during the downgrade.
+            observer.task_id = node_id(observer, "child")
+            observer.replace_list('data-id="x"', 'data-id="x" data-done="true"')
+            observer.task_id = node_id(observer, "root")
+            observer.sync()
+            owner.post(progress(owner.name, "Owner message"))
+            writer.post(progress(writer.name, "Writer message"))
+            owner.sync()
+
+            def verify(peer, partial):
+                for text in ("Owner message", "Writer message"):
+                    check(sum(text in r for r in peer.history()) == 1, "unrelated progress stalled or duplicated")
+                for key in source:
+                    local = partial and key == "y" and peer is writer
+                    expected = source[key] if local else target[key]
+                    visible = local or not partial or key == "x"
+                    for node in set(source.values()) | set(target.values()):
+                        task = node_id(peer, node)
+                        rows = peer.request("GET", f"/tasks/{task}/comments?per_page=100")["items"]
+                        body = "".join(r["comment"] for r in rows if CHECKLIST in r["comment"])
+                        matches = re.findall(rf'<li [^>]*data-id="{key}"[^>]*>.*?</li>', body, re.S)
+                        check(len(matches) == int(node == expected), f"{shape}: misplaced or duplicated {key}")
+                        activity = sum("Private-" + key in r["comment"] and 'data-item-id="' in r["comment"]
+                                       for r in rows)
+                        check(activity == int(visible and node == expected), "unexpected pending activity")
+                        if not matches:
+                            continue
+                        entry, = matches
+                        check(("Private-" + key in entry) == visible, "wrong pending item visibility")
+                        if key == "x":
+                            check('data-done="true"' in entry, "simultaneous completion lost")
+                        if visible:
+                            path, = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", entry)
+                            check(path.startswith(f"/tasks/{task}/") and peer.request("GET", path) == photos[key],
+                                  "missing or swapped photo")
+
+            change_access(owner, writer, "child/outstanding/x", True)
+            for attempt in range(2):
+                if attempt:
+                    writer.stop()
+                    writer.start()
+                writer.sync(pending=True)
+                owner.sync()
+                observer.sync()
+                writer.sync(pending=True)
+                for peer in peers:
+                    verify(peer, True)
+                check(not (owner.folder / "attachments" / digest).exists(), "second image published early")
+                for path in (owner.folder / "actors").glob("*/*.json"):
+                    body = path.read_text(encoding="utf-8")
+                    check("Private-y" not in body and digest not in body, "second item leaked")
+            change_access(owner, writer, target["y"] + "/outstanding/y", True)
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    verify(peer, False)
 
 
 def test_held_item_independent_move(server):
@@ -3813,6 +3982,7 @@ def main():
         test_reattached_image,
         test_referenced_again,
         test_concurrent_daily_revisions,
+        test_parallel_daily_paragraphs,
         test_legacy_uncommitted_upload,
         test_published_standalone_file,
         test_move_while_deleted_and_edited,
@@ -3833,6 +4003,8 @@ def main():
         test_parallel_writers_during_downgrade,
         test_move_after_routed_item_decision,
         test_multi_field_item_decision,
+        test_item_edit_during_review,
+        test_moved_item_partial_grants,
         test_held_item_independent_move,
         test_held_item_relocated_grant,
         test_held_item_move_retry,

@@ -86,7 +86,7 @@ function revisionIndex(history: TaskComment[]) {
 // Known foreign dates/authors are never ancestors, even if a marker is stale.
 function concurrentHeads(heads: ProgressNote[], index: ReturnType<typeof revisionIndex>) {
 	const latest = heads[0]
-	if (heads.length < 2 || !latest.teamId) return [latest]
+	if (heads.length < 2 || !latest.teamId) return {heads: [latest]}
 	const key = lineage(latest)
 	const ancestors = (head: ProgressNote) => {
 		const pending = new Set(index.get(head.teamId)?.mergedTeamIds)
@@ -101,37 +101,104 @@ function concurrentHeads(heads: ProgressNote[], index: ReturnType<typeof revisio
 		return seen
 	}
 	const shared = ancestors(latest)
-	if (!shared.size) return [latest]
+	if (!shared.size) return {heads: [latest]}
+	const common = new Set(shared)
 	const included = new Set([latest.teamId])
 	const result = [latest]
 	for (const candidate of heads.slice(1)) {
 		if (!candidate.teamId || included.has(candidate.teamId)) continue
-		if (![...ancestors(candidate)].some(id => shared.has(id))) continue
+		const parents = ancestors(candidate)
+		if (![...parents].some(id => shared.has(id))) continue
+		for (const id of common) if (!parents.has(id)) common.delete(id)
 		included.add(candidate.teamId)
 		result.push(candidate)
 	}
-	return result.reverse()
+	// Edits carry both their source and older versions it superseded. A unique
+	// remaining ancestor is the only safe baseline, regardless of its timestamp.
+	const nearest = new Set(common)
+	for (const id of common) {
+		for (const parent of index.get(id)?.mergedTeamIds || []) nearest.delete(parent)
+	}
+	const source = nearest.size === 1 ? index.get([...nearest][0]) : undefined
+	const base = source?.parsed.daily && !source.outstandingRecord && lineage(source.parsed) === key
+		? source.parsed.ownProgress : undefined
+	return {heads: result.reverse(), base}
+}
+
+function progressBlocks(html: string) {
+	const {body} = new DOMParser().parseFromString(html, 'text/html')
+	if (body.childNodes.length !== body.children.length) return
+	return Array.from(body.children, element => element.outerHTML)
+}
+
+function commonEdges(blocks: string[][]) {
+	const first = blocks[0]
+	const length = Math.min(...blocks.map(group => group.length))
+	let start = 0, tail = 0
+	while (start < length && blocks.every(group => group[start] === first[start])) start++
+	while (start + tail < length && blocks.every(group => group[group.length - 1 - tail] === first[first.length - 1 - tail])) tail++
+	return {start, tail}
+}
+
+function mergeAlternatives(blocks: string[][]) {
+	const {start, tail} = commonEdges(blocks)
+	const first = blocks[0]
+	return first.slice(0, start).join('') +
+		blocks.map(group => group.slice(start, group.length - tail).join('')).join('') +
+		first.slice(first.length - tail).join('')
+}
+
+// Each branch changes one interval in the original block coordinates. Apply
+// independent edits once. Only competing intervals need alternative versions.
+function mergeAgainstBase(base: string[], branches: string[][]) {
+	const changes = branches.map((blocks, order) => {
+		const {start, tail} = commonEdges([base, blocks])
+		return {order, start, end: base.length - tail, replacement: blocks.slice(start, blocks.length - tail)}
+	}).filter(change => change.start !== change.end || change.replacement.length > 0)
+		.sort((a, b) => a.start - b.start || a.end - b.end || a.order - b.order)
+
+	const result: string[] = []
+	let cursor = 0
+	for (let i = 0; i < changes.length;) {
+		const {start, replacement} = changes[i]
+		let end = changes[i].end
+		let next = i + 1
+		while (next < changes.length && changes[next].start < end) {
+			end = Math.max(end, changes[next].end)
+			next++
+		}
+		result.push(base.slice(cursor, start).join(''))
+		if (next === i + 1) {
+			result.push(replacement.join(''))
+		} else {
+			const options = new Map<string, string[]>()
+			for (const change of changes.slice(i, next).sort((a, b) => a.order - b.order)) {
+				const blocks = [...base.slice(start, change.start), ...change.replacement, ...base.slice(change.end, end)]
+				options.set(blocks.join(''), blocks)
+			}
+			result.push(mergeAlternatives([...options.values()]))
+		}
+		cursor = end
+		i = next
+	}
+	result.push(base.slice(cursor).join(''))
+	return result.join('')
 }
 
 // Compare complete top-level blocks, never slices of HTML or repeated lines
 // within a single revision. Keep bare text and complex markup intact.
-function mergeBranchBodies(heads: ProgressNote[]) {
+function mergeBranchBodies(heads: ProgressNote[], base?: string) {
 	const bodies = [...new Set(heads.map(note => note.ownProgress))]
 	if (bodies.length === 1) return bodies[0]
 	const blocks: string[][] = []
 	for (const html of bodies) {
-		const {body} = new DOMParser().parseFromString(html, 'text/html')
-		if (body.childNodes.length !== body.children.length) return bodies.join('')
-		blocks.push(Array.from(body.children, element => element.outerHTML))
+		const branch = progressBlocks(html)
+		if (!branch) return bodies.join('')
+		blocks.push(branch)
 	}
-	const first = blocks[0]
-	const length = Math.min(...blocks.map(group => group.length))
-	let start = 0, end = 0
-	while (start < length && blocks.every(group => group[start] === first[start])) start++
-	while (start + end < length && blocks.every(group => group[group.length - 1 - end] === first[first.length - 1 - end])) end++
-	return first.slice(0, start).join('') +
-		blocks.map(group => group.slice(start, group.length - end).join('')).join('') +
-		first.slice(first.length - end).join('')
+	const original = base === undefined ? undefined : progressBlocks(base)
+	// Complementary deletions can otherwise turn nonempty branches into a blank day.
+	return (original && mergeAgainstBase(original, blocks)) || mergeAlternatives(blocks)
 }
 
 // Input is newest first. Display one combined row per author/day. The
@@ -159,13 +226,13 @@ function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLoc
 			visible.push(note)
 			continue
 		}
-		const heads = concurrentHeads(group, index ??= revisionIndex(history))
+		const {heads, base} = concurrentHeads(group, index ??= revisionIndex(history))
 		if (heads.length === 1) {
 			visible.push(note)
 			continue
 		}
 		for (const head of heads.slice(0, -1)) siblings.push(head.teamId)
-		const ownProgress = deduplicateHtmlImages(mergeBranchBodies(heads))
+		const ownProgress = deduplicateHtmlImages(mergeBranchBodies(heads, base))
 		const references = normalizeProgressReferences(heads.flatMap(head => head.references))
 		visible.push({...note, ownProgress, references, progress: ownProgress + serializeProgressReferences(references)})
 	}

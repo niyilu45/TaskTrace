@@ -193,7 +193,7 @@ import ReadonlyRichText from '@/components/tasks/partials/ReadonlyRichText.vue'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import {getErrorText} from '@/message'
 import {taskSaveStatus} from '@/helpers/taskSave'
-import {changedText, conflictFieldLabel, conflictChoices, type ConflictDetail} from '@/helpers/teamConflictDiff'
+import {changedText, conflictFieldLabel, conflictChoices, conflictItemKey, conflictReview, type ConflictDetail} from '@/helpers/teamConflictDiff'
 
 defineEmits<{close: []}>()
 const teamStore = useTasktraceTeamStore()
@@ -217,25 +217,18 @@ const saving = ref(false)
 const saveError = ref('')
 const resultMessage = ref('')
 const resolvedCount = ref(0)
-watch(() => conflicts.value.map(item => item.id), (ids, previous) => {
-	if (!ids.includes(activeId.value)) {
-		const index = Math.max(0, previous?.indexOf(activeId.value) || 0)
-		activeId.value = ids[Math.min(index, ids.length - 1)] || ''
-	}
+watch(() => conflicts.value.map(item => ({id: item.id, key: conflictItemKey(item)})), (items, previous) => {
+	if (items.some(item => item.id === activeId.value)) return
+	const index = Math.max(0, previous?.findIndex(item => item.id === activeId.value) ?? 0)
+	const key = previous?.[index]?.key
+	const matches = key ? items.filter(item => item.key === key) : []
+	activeId.value = (matches.length === 1 ? matches[0] : items[Math.min(index, items.length - 1)])?.id || ''
 }, {immediate: true})
-// The server hashes the options, but not the baseline, into the conflict id.
-// Ignore local attachment previews, which can change without changing a choice.
-const review = computed(() => ({
-	id: active.value?.id,
-	share: active.value?.share_id,
-	field: active.value?.field,
-	itemFields: active.value?.item_fields?.slice(),
-	base: active.value?.base || '',
-	options: active.value?.options?.map(({author, value}) => ({author, value})),
-}))
+const review = computed(() => conflictReview(active.value, conflicts.value))
 watch(review, (current, previous) => {
 	if (equal(current, previous)) return
-	if (current.id === previous.id && Object.keys(selected.value).length) resultMessage.value = '版本内容已变化，请重新核对并选择。'
+	const sameItem = (current.key && current.key === previous.key) || (current.id && current.id === previous.id)
+	if (sameItem && Object.keys(selected.value).length) resultMessage.value = '版本内容已变化，请重新核对并选择。'
 	selected.value = {}
 	saveError.value = ''
 })
@@ -262,12 +255,13 @@ async function save() {
 	try {
 		const reviewed = review.value
 		await teamStore.refresh(true)
-		if (!equal(reviewed, review.value)) {
+		const current = active.value
+		if (!current?.id || !equal(reviewed, review.value) || !equal(version, resolution.value)) {
 			resultMessage.value = '这一项已被更新或处理，请重新查看当前差异。'
 			return
 		}
-		await teamStore.resolve(conflict.share_id, [{conflict_id: conflict.id, ...version}])
-		if (conflicts.value.some(item => item.id === conflict.id)) throw new Error('此项仍未处理，请检查共享目录连接后重试。')
+		await teamStore.resolve(conflict.share_id, [{conflict_id: current.id, ...version}])
+		if (conflicts.value.some(item => item.id === current.id)) throw new Error('此项仍未处理，请检查共享目录连接后重试。')
 		resolvedCount.value++
 		resultMessage.value = `已保存 ${resolvedCount.value} 项，其他未选中的冲突保持不变`
 	} catch (cause) {

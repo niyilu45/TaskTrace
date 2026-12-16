@@ -22,9 +22,47 @@ import (
 	"golang.org/x/net/html"
 )
 
+// A common ancestor contributes only the comparison text. Never restore
+// a reference that is absent from every live revision.
+func taskTraceProgressBlocks(raw string, references *strings.Builder, seen map[string]bool) ([]string, bool, bool) {
+	body := taskTraceTeamMarker.ReplaceAllString(raw, "")
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return nil, false, false
+	}
+	var container *html.Node
+	taskTraceWalk(doc, func(node *html.Node) {
+		if node.Type == html.ElementNode && node.Data == "body" {
+			container = node
+		}
+	})
+	if container == nil {
+		return nil, false, false
+	}
+	var group []string
+	onlyBlocks := true
+	for node := container.FirstChild; node != nil; node = node.NextSibling {
+		if node.Type == html.ElementNode && node.Data == "blockquote" && taskTraceAttribute(node, "data-tasktrace-reference") == "1" {
+			id := taskTraceAttribute(node, "data-reference-id")
+			if id != "" {
+				if references != nil && !seen[id] {
+					seen[id] = true
+					_ = html.Render(references, node)
+				}
+				continue
+			}
+		}
+		onlyBlocks = onlyBlocks && node.Type == html.ElementNode
+		var block strings.Builder
+		_ = html.Render(&block, node)
+		group = append(group, block.String())
+	}
+	return group, onlyBlocks, true
+}
+
 // Render live revisions in the same order as the daily editor. Only reparse
 // the small set of concurrent bodies, not each version in a task's history.
-func taskTraceMarkdownBranchBody(bodies []string) string {
+func taskTraceMarkdownBranchBody(original string, bodies []string) string {
 	if len(bodies) == 0 {
 		return ""
 	}
@@ -34,47 +72,25 @@ func taskTraceMarkdownBranchBody(bodies []string) string {
 	seenBody := map[string]bool{}
 	onlyBlocks := true
 	for _, raw := range bodies {
-		body := taskTraceTeamMarker.ReplaceAllString(raw, "")
-		doc, err := html.Parse(strings.NewReader(body))
-		if err != nil {
-			// Keep the source if it cannot be split safely.
+		group, complete, ok := taskTraceProgressBlocks(raw, &references, seenReference)
+		if !ok {
 			return strings.Join(bodies, "")
 		}
-		var container *html.Node
-		taskTraceWalk(doc, func(node *html.Node) {
-			if node.Type == html.ElementNode && node.Data == "body" {
-				container = node
-			}
-		})
-		if container == nil {
-			return strings.Join(bodies, "")
-		}
-		var group []string
-		for node := container.FirstChild; node != nil; node = node.NextSibling {
-			if node.Type == html.ElementNode && node.Data == "blockquote" && taskTraceAttribute(node, "data-tasktrace-reference") == "1" {
-				id := taskTraceAttribute(node, "data-reference-id")
-				if id != "" {
-					if !seenReference[id] {
-						seenReference[id] = true
-						_ = html.Render(&references, node)
-					}
-					continue
-				}
-			}
-			onlyBlocks = onlyBlocks && node.Type == html.ElementNode
-			var block strings.Builder
-			_ = html.Render(&block, node)
-			group = append(group, block.String())
-		}
+		onlyBlocks = onlyBlocks && complete
 		if key := strings.Join(group, ""); !seenBody[key] {
 			seenBody[key] = true
 			blocks = append(blocks, group)
 		}
 	}
-
-	// Strip shared prefixes and suffixes only at complete element boundaries.
-	// Keep repeated paragraphs within each revision and never split a table.
-	merged := taskTraceMarkdownMergeBlocks(blocks, onlyBlocks)
+	var merged string
+	if onlyBlocks && original != "" && len(blocks) > 1 {
+		if base, complete, ok := taskTraceProgressBlocks(original, nil, nil); complete && ok {
+			merged = taskTraceMergeEditedBlocks(base, blocks)
+		}
+	}
+	if merged == "" {
+		merged = taskTraceMarkdownMergeBlocks(blocks, onlyBlocks)
+	}
 	return taskTraceMarkdownDistinctImages(merged) + references.String()
 }
 
