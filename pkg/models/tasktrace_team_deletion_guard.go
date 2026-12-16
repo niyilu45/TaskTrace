@@ -104,6 +104,11 @@ func taskTraceTeamFindMergeField(snapshots []TaskTraceTeamSnapshot, manifest *Ta
 		candidates = append(candidates, snapshot)
 	}
 	value, options, conflict := taskTraceTeamFindField(candidates, node, field, base, requiredResolution, local)
+	if conflict {
+		if merged, choices, ok := taskTraceMergeItemParts(candidates, node, field, base, local); ok {
+			return merged, choices, len(choices) > 0
+		}
+	}
 	if taskTraceTeamHasOutstandingRemoval(candidates, manifest, node, id, requiredResolution) {
 		return value, options, conflict
 	}
@@ -143,6 +148,6 @@ func taskTraceTeamFindMergeField(snapshots []TaskTraceTeamSnapshot, manifest *Ta
 		sort.Strings(authors)
 		options = append(options, TaskTraceTeamConflictOption{Author: strings.Join(authors, "、"), Value: stored})
 	}
-	sort.Slice(options, func(i, j int) bool { return options[i].Author < options[j].Author })
+	taskTraceTeamSortConflictOptions(options)
 	return value, options, len(options) > 1
 }

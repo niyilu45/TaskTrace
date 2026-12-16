@@ -1,0 +1,197 @@
+// Vikunja is a to-do list application to facilitate your life.
+// Copyright 2018-present Vikunja and contributors. All rights reserved.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package models
+
+import (
+	"slices"
+	"sort"
+	"strings"
+
+	"golang.org/x/net/html"
+)
+
+// Keep the existing whole-item wire format. Only split canonical values when
+// concurrent edits would otherwise conflict. An absent item is a deletion,
+// never an edit clearing each of its fields.
+const (
+	itemBody = iota
+	itemNote
+	itemCompletion
+	itemProgress
+	itemReminder
+	itemFields
+)
+
+type teamItemParts struct {
+	fields      [itemFields]string
+	completedAt string
+}
+
+func parseTeamItemParts(value string) teamItemParts {
+	var parts teamItemParts
+	content, state := taskTraceTeamOutstandingState(value)
+	parts.fields[itemBody], parts.fields[itemNote] = taskTraceReviewItemParts(taskTraceOutstandingItem{content: content})
+	_, nodes := taskTraceTeamOutstandingNodes(`<li data-id="item"` + state + `></li>`)
+	if len(nodes) != 0 {
+		li := nodes[0]
+		if taskTraceAttribute(li, "data-done") == "true" {
+			parts.fields[itemCompletion] = "true"
+			parts.completedAt = taskTraceAttribute(li, "data-completed-at")
+		}
+		parts.fields[itemProgress] = taskTraceAttribute(li, "data-progress")
+		// The time and recurrence rule describe one schedule.
+		for _, key := range []string{"data-reminder", "data-reminder-repeat"} {
+			if v := taskTraceAttribute(li, key); v != "" {
+				parts.fields[itemReminder] += " " + key + `="` + html.EscapeString(v) + `"`
+			}
+		}
+	}
+	return parts
+}
+
+func (p *teamItemParts) render() string {
+	state := `<span data-tasktrace-outstanding-state="true" hidden`
+	if p.fields[itemCompletion] == "true" {
+		state += ` data-done="true"`
+		if p.completedAt != "" {
+			state += ` data-completed-at="` + html.EscapeString(p.completedAt) + `"`
+		}
+	}
+	state += p.fields[itemReminder]
+	if progress := p.fields[itemProgress]; progress != "" {
+		state += ` data-progress="` + html.EscapeString(progress) + `"`
+	}
+	value := state + `></span>` + p.fields[itemBody]
+	if note := p.fields[itemNote]; note != "" {
+		value += `<aside data-tasktrace-outstanding-note="true" hidden>` + note + `</aside>`
+	}
+	return value
+}
+
+// Compare each writer with their own baseline, including a writer who has
+// missed intermediate syncs. New entries and deletions still use the existing
+// item identity and removal checks.
+func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, base string, local TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
+	if base == "" {
+		return "", nil, false
+	}
+	shared := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(local, field, base))
+	merged := shared
+	type edit struct {
+		author        string
+		before, after teamItemParts
+	}
+	var edits []edit
+	var disputed [itemFields]bool
+	concurrent := false
+	for _, snapshot := range snapshots {
+		task := taskTraceTeamTaskMap(snapshot)[node]
+		current := taskTraceTeamFieldValue(task, field)
+		previous := taskTraceTeamBaseValue(snapshot.Base[node], field)
+		if previous == "" && current != "" && taskTraceTeamCanonicalFieldValue(task, field, current) == taskTraceTeamCanonicalFieldValue(local, field, base) {
+			continue
+		}
+		if current == "" || previous == "" {
+			return "", nil, false
+		}
+		if current == previous {
+			continue
+		}
+		before := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(previous, base)))
+		after := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(current, base)))
+		edits = append(edits, edit{snapshot.Actor, before, after})
+		for i, value := range after.fields {
+			if value == before.fields[i] || value == shared.fields[i] {
+				continue
+			}
+			if shared.fields[i] != before.fields[i] {
+				concurrent = true
+				disputed[i] = true
+			} else if merged.fields[i] != shared.fields[i] && merged.fields[i] != value {
+				disputed[i] = true
+			}
+			merged.fields[i] = value
+			if i == itemCompletion && (merged.completedAt == "" || (after.completedAt != "" && after.completedAt < merged.completedAt)) {
+				merged.completedAt = after.completedAt
+			}
+		}
+	}
+	if !slices.Contains(disputed[:], true) {
+		return merged.render(), nil, true
+	}
+
+	// Project only disputed components onto every choice. Choosing either
+	// title must preserve another member's note, progress or schedule.
+	for i, conflict := range disputed {
+		if conflict {
+			merged.copyField(i, shared)
+		}
+	}
+	choices := map[string][]string{}
+	if concurrent {
+		choices[merged.render()] = []string{taskTraceTeamSharedVersion}
+	}
+	for _, change := range edits {
+		variant := merged
+		for i, conflict := range disputed {
+			if conflict && change.after.fields[i] != change.before.fields[i] && change.after.fields[i] != shared.fields[i] {
+				variant.copyField(i, change.after)
+			}
+		}
+		if variant.fields != merged.fields {
+			value := variant.render()
+			choices[value] = append(choices[value], change.author)
+		}
+	}
+	options := make([]TaskTraceTeamConflictOption, 0, len(choices))
+	for value, authors := range choices {
+		sort.Strings(authors)
+		options = append(options, TaskTraceTeamConflictOption{Author: strings.Join(authors, "、"), Value: value})
+	}
+	taskTraceTeamSortConflictOptions(options)
+	return merged.render(), options, true
+}
+
+func (p *teamItemParts) copyField(i int, source teamItemParts) {
+	p.fields[i] = source.fields[i]
+	if i == itemCompletion {
+		p.completedAt = source.completedAt
+	}
+}
+
+// A combined value may differ from every contributor's entire row. Acknowledge
+// the original fingerprint only if all of its changed components were accepted.
+func taskTraceItemDeltaAccepted(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field, current, accepted string) bool {
+	if !strings.HasPrefix(field, "outstanding:") || current == "" || accepted == "" {
+		return false
+	}
+	previous := taskTraceTeamBaseValue(snapshot.Base[task.NodeID], field)
+	if previous == "" {
+		return false
+	}
+	previous = taskTraceTeamCanonicalFieldValue(task, field, previous)
+	if previous == current {
+		return false
+	}
+	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
+	for i, value := range after.fields {
+		if value != before.fields[i] && value != result.fields[i] {
+			return false
+		}
+	}
+	return true
+}

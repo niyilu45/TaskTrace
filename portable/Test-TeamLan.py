@@ -261,7 +261,8 @@ log:
             )
         else:
             check(not error, f"{self.name}: sync failed: {error}")
-        check(len(result["conflicts"]) == conflicts, f"{self.name}: unexpected conflict count")
+        fields = [row["field"] for row in result["conflicts"]]
+        check(len(fields) == conflicts, f"{self.name}: expected {conflicts} conflicts, got {fields}")
         return result
 
     def upload(self, png):
@@ -715,6 +716,227 @@ def test_conflicts(server):
             check("bob-x" not in html and "alice-y" not in html, "rejected values resurfaced")
 
 
+def test_item_parallel_fields(server):
+    """Merge edits to the same row even when image IDs differ between devices."""
+    body_png, note_png = pixel((40, 80, 100)), pixel((140, 20, 60))
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("one", "Original", "memo")))
+        exchange(*peers)
+        owner.replace_list("Original", "Edited body" + owner.upload(body_png))
+        writer.replace_list("memo", "Edited note" + writer.upload(note_png))
+        reviewer.replace_list('data-progress="0"', 'data-progress="80"')
+
+        # All edits start from the same version. A second round must not undo
+        # an earlier merge or confuse two different authors' attachment IDs.
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check(html.count("<li ") == 1 and 'data-id="one"' in html, f"{peer.name}: wrong row")
+                check('data-progress="80"' in html, f"{peer.name}: lost manual progress")
+                body, marker, note = html.partition("<aside ")
+                check(
+                    marker and 'data-tasktrace-outstanding-note="true"' in note,
+                    f"{peer.name}: missing note",
+                )
+                check(
+                    body.count("Edited body") == 1 and note.count("Edited note") == 1,
+                    f"{peer.name}: lost or duplicated an edit",
+                )
+                peer.check_image(body, body_png)
+                peer.check_image(note, note_png)
+
+
+def test_item_concurrent_completion(server):
+    """Two people checking the same item must agree despite clock differences."""
+    with clients(server, "bob") as peers:
+        peers[0].post(checklist(item("one", "Complete once")))
+        exchange(*peers)
+        times = ("2026-12-10T10:00:00Z", "2026-12-10T10:00:09Z")
+        for peer, stamp in zip(peers, times):
+            peer.replace_list(
+                'data-id="one"', f'data-id="one" data-done="true" data-completed-at="{stamp}"'
+            )
+        observed = set()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check('data-done="true"' in html, f"{peer.name}: lost completion")
+                stamp, = re.findall(r'data-completed-at="([^"]+)"', html)
+                check(stamp in times, f"{peer.name}: unexpected completion date {stamp}")
+                observed.add(stamp)
+        check(len(observed) == 1, "completion timestamps did not converge")
+
+
+def change_task(peer, **fields):
+    peer.request("PATCH", f"/tasks/{peer.task_id}", fields)
+
+
+def check_task(peer, **fields):
+    task = peer.request("GET", f"/tasks/{peer.task_id}")
+    for key, expected in fields.items():
+        check(task[key] == expected, f"{peer.name}: expected {key}={expected!r}, got {task[key]!r}")
+
+
+def expect_title_conflict(peer, left, right):
+    conflict, = peer.sync(conflicts=1)["conflicts"]
+    check(conflict["field"] == "title", "expected a title conflict")
+    values = {opt["value"] for opt in conflict["options"]}
+    check(values == {left, right}, f"{peer.name}: wrong title choices {values!r}")
+    return conflict
+
+
+def competing_titles(owner, member):
+    change_task(owner, title="First title")
+    change_task(member, title="Second title")
+    owner.sync()
+    return expect_title_conflict(member, "First title", "Second title")
+
+
+def resolve_choice(member, conflict, value):
+    choice = dict(conflict_id=conflict["id"], value=value)
+    body = dict(share_id=conflict["share_id"], resolutions=[choice])
+    result = member.request("POST", RESOLVE, body, status=201)
+    check(not result["conflicts"], "conflict resolution failed")
+
+
+def test_title_conflict_persistence(server):
+    with clients(server, "bob") as (owner, member):
+        first = competing_titles(owner, member)
+        check_task(member, title="Second title")
+        for _ in range(2):
+            pending, = member.sync(conflicts=1)["conflicts"]
+            check(pending["id"] == first["id"], "pending conflict changed without edits")
+            check_task(member, title="Second title")
+        check_task(owner, title="First title")
+        resolve_choice(member, first, "First title")
+        exchange(owner, member)
+        for peer in (owner, member):
+            check_task(peer, title="First title")
+
+
+def test_title_after_resolution(server):
+    """An old resolution must not override a later edit or revive the conflict."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, _ = peers
+        conflict = competing_titles(owner, member)
+        resolve_choice(member, conflict, "Second title")
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, title="Second title")
+
+        change_task(owner, title="After resolution")
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, title="After resolution")
+
+
+def test_repeated_status_change(server):
+    """A new transition can match a previously acknowledged transition."""
+    with clients(server, "bob") as (owner, member):
+        def set_status(peer, status):
+            change_task(peer, status=status, done=status == "done")
+            check_task(peer, status=status)
+            peer.sync()
+            check_task(peer, status=status)
+
+        set_status(owner, "done")
+        set_status(owner, "to-do")
+        # The member has not synced since the initial to-do state.
+        set_status(member, "done")
+        owner.sync()
+        check_task(owner, status="done")
+        set_status(owner, "to-do")
+        exchange(owner, member)
+        for peer in (owner, member):
+            check_task(peer, status="to-do", done=False)
+
+
+def test_item_conflict_independent_fields(server):
+    """Choosing between competing titles must not discard unrelated fields."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("one", "Original", "Old note")))
+        exchange(*peers)
+        owner.replace_list("Original", "Title A")
+        writer.replace_list("Original", "Title B")
+        writer.replace_list("Old note", "Updated note")
+        reviewer.replace_list('data-progress="0"', 'data-progress="80"')
+
+        owner.sync()
+        writer.sync(conflicts=1)
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        check(conflict["field"] == "outstanding:one", "wrong item conflict")
+        choice, = [opt["value"] for opt in conflict["options"] if "Title A" in opt["value"]]
+        resolve_choice(reviewer, conflict, choice)
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check(html.count("<li ") == 1 and 'data-id="one"' in html, f"{peer.name}: wrong item")
+                body, _, note = html.partition("<aside ")
+                check(body.count("Title A") == 1 and "Title B" not in body, f"{peer.name}: wrong title")
+                check(
+                    note.count("Updated note") == 1 and "Old note" not in note,
+                    f"{peer.name}: resolution discarded the independent note",
+                )
+                check('data-progress="80"' in body, f"{peer.name}: resolution discarded progress")
+
+
+def test_offline_title_after_resolution(server):
+    """A peer with an unsent edit must get a new choice when it reconnects."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, offline = peers
+        # Save while the share is reachable, then disconnect before publishing.
+        change_task(offline, title="Offline title")
+        offline.stop()
+        first = competing_titles(owner, member)
+        resolve_choice(member, first, "Second title")
+        exchange(owner, member)
+        check_task(owner, title="Second title")
+
+        offline.start()
+        pending = expect_title_conflict(offline, "Second title", "Offline title")
+        check_task(offline, title="Offline title")
+        resolve_choice(offline, pending, "Offline title")
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, title="Offline title")
+
+
+def test_repeated_title_conflict(server):
+    """An old receipt cannot acknowledge a new, still disputed Y to X edit."""
+    with clients(server, "bob") as (owner, member):
+        original = "Shared"
+        change_task(owner, title="Y")
+        owner.sync()
+        change_task(owner, title=original)
+        owner.sync()
+        # The member first publishes Y from the original title. The owner
+        # imports it, then attempts Y -> original again while the member
+        # has already changed Y to Z on the shared repository.
+        change_task(member, title="Y")
+        member.sync()
+        owner.sync()
+        check_task(owner, title="Y")
+        change_task(member, title="Z")
+        member.sync()
+        change_task(owner, title=original)
+        first = expect_title_conflict(owner, original, "Z")
+        check_task(owner, title=original)
+        pending = expect_title_conflict(owner, original, "Z")
+        check(pending["id"] == first["id"], "old receipt invalidated the new conflict")
+        check_task(owner, title=original)
+        resolve_choice(owner, pending, original)
+        exchange(owner, member)
+        for peer in (owner, member):
+            check_task(peer, title=original)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -746,6 +968,14 @@ def main():
         test_revoked_access,
         test_notice_access,
         test_conflicts,
+        test_item_parallel_fields,
+        test_item_concurrent_completion,
+        test_title_conflict_persistence,
+        test_title_after_resolution,
+        test_repeated_status_change,
+        test_item_conflict_independent_fields,
+        test_offline_title_after_resolution,
+        test_repeated_title_conflict,
     )
     for test in tests:
         print("Running", test.__name__, flush=True)

@@ -175,16 +175,18 @@ type TaskTraceTeamBinding struct {
 	LastError             string                            `json:"last_error,omitempty"`
 	Conflicts             []TaskTraceTeamConflict           `json:"conflicts,omitempty"`
 	ResolutionAcks        map[string]string                 `json:"resolution_acks,omitempty"`
+	ConflictVersions      map[string][]string               `json:"conflict_versions,omitempty"`
 	LocalAttachments      map[string]int64                  `json:"local_attachments,omitempty"`
 	OutstandingPriorities map[string]int                    `json:"outstanding_priorities,omitempty"`
 }
 
 type taskTraceTeamResolutionRecord struct {
-	ID      string    `json:"id"`
-	NodeID  string    `json:"node_id"`
-	Field   string    `json:"field"`
-	Value   string    `json:"value"`
-	Updated time.Time `json:"updated"`
+	Compared []string  `json:"compared,omitempty"`
+	ID       string    `json:"id"`
+	NodeID   string    `json:"node_id"`
+	Field    string    `json:"field"`
+	Value    string    `json:"value"`
+	Updated  time.Time `json:"updated"`
 }
 
 type taskTraceTeamState struct {
@@ -1729,11 +1731,24 @@ func taskTraceTeamCanonicalFieldValue(task TaskTraceTeamTask, field, value strin
 	return value
 }
 
+// Two computers belonging to one member can produce different options with
+// the same author. Keep their order (and therefore the conflict ID) stable.
+func taskTraceTeamSortConflictOptions(options []TaskTraceTeamConflictOption) {
+	sort.Slice(options, func(i, j int) bool {
+		if options[i].Author == options[j].Author {
+			return options[i].Value < options[j].Value
+		}
+		return options[i].Author < options[j].Author
+	})
+}
+
 func taskTraceTeamConflictID(shareID, node, field string, options []TaskTraceTeamConflictOption) string {
 	b, _ := json.Marshal(options)
 	sum := sha256.Sum256(append([]byte(shareID+"\x00"+node+"\x00"+field+"\x00"), b...))
 	return hex.EncodeToString(sum[:16])
 }
+
+const taskTraceTeamSharedVersion = "已同步版本" //nolint:gosmopolitan // Shown as the source of an already synchronized edit.
 
 func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field string, base string, requiredResolution string, localTasks ...TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
 	type fieldValue struct {
@@ -1809,14 +1824,14 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 		}
 	}
 	if concurrentWithCanonical {
-		values[baseValue] = &fieldValue{value: base, actors: []string{"已同步版本"}}
+		values[baseValue] = &fieldValue{value: base, actors: []string{taskTraceTeamSharedVersion}}
 	}
 	options := make([]TaskTraceTeamConflictOption, 0, len(values))
 	for _, grouped := range values {
 		sort.Strings(grouped.actors)
 		options = append(options, TaskTraceTeamConflictOption{Author: strings.Join(grouped.actors, "、"), Value: grouped.value})
 	}
-	sort.Slice(options, func(i, j int) bool { return options[i].Author < options[j].Author })
+	taskTraceTeamSortConflictOptions(options)
 	return base, options, true
 }
 
@@ -1914,14 +1929,18 @@ func taskTraceTeamApplyResolution(s *xorm.Session, a web.Auth, binding *TaskTrac
 		}
 		id := strings.TrimPrefix(record.Field, "outstanding:")
 		index := taskTraceFindItem(list.items, id)
+		// LI attributes take precedence over the transport span. Keep the
+		// personal priority but replace all shared state with the chosen value.
+		content, metadata := taskTraceTeamOutstandingState(value)
 		if index >= 0 {
 			if value == "" {
 				list.items = append(list.items[:index], list.items[index+1:]...)
 			} else {
-				list.items[index].content = value
+				metadata += ` data-priority="` + taskTraceOutstandingItemAttribute(list.items[index], "data-priority") + `"`
+				list.items[index] = taskTraceOutstandingItem{id: id, content: content, metadata: metadata}
 			}
 		} else if value != "" {
-			list.items = append(list.items, taskTraceOutstandingItem{id: id, content: value})
+			list.items = append(list.items, taskTraceOutstandingItem{id: id, content: content, metadata: metadata})
 		}
 		if len(list.items) == 0 {
 			return taskTraceTeamUpsertOutstanding(s, a, taskID, "")
@@ -1962,7 +1981,8 @@ func taskTraceTeamApplyResolution(s *xorm.Session, a web.Auth, binding *TaskTrac
 	return taskTraceTeamApplyTaskFields(s, a, taskID, stored.Title, stored.Description, stored.Done, stored.Status, stored.PercentDone)
 }
 
-func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, records map[string]taskTraceTeamResolutionRecord) error {
+func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, records map[string]taskTraceTeamResolutionRecord, actor, device string) error {
+	var before TaskTraceTeamSnapshot
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
 	}
@@ -1975,6 +1995,21 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 		record := records[key]
 		if binding.ResolutionAcks[key] == record.ID {
 			continue
+		}
+		if len(record.Compared) > 0 {
+			if before.Base == nil {
+				var err error
+				before, err = taskTraceTeamBuildSnapshot(s, binding, actor, device)
+				if err != nil {
+					return err
+				}
+			}
+			if record.unseenEdit(before) {
+				// Acknowledge the decision but submit this offline edit against
+				// its original baseline. The normal merge decides if it overlaps.
+				binding.ResolutionAcks[key] = record.ID
+				continue
+			}
 		}
 		if err := taskTraceTeamApplyResolution(s, a, binding, record); err != nil {
 			return err
@@ -2485,6 +2520,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			}
 			binding.LastError = errTaskTraceMembershipRemoved.Error()
 			binding.Conflicts = nil
+			binding.ConflictVersions = nil
 			return taskTraceTeamApplyVisibility(s, a, state, binding, &TaskTraceTeamManifest{}, actor, map[string]bool{})
 		}
 		return fmt.Errorf("validate team membership: %w", err)
@@ -2504,7 +2540,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return err
 	}
 	pruned := removed.prunedNodes()
-	checkpoint, previousLocal, err := taskTraceTeamBeginSync(s, binding, actor, state.DeviceID, pruned, previousOverride...)
+	checkpoint, previousLocal, recovered, err := taskTraceTeamBeginSync(s, binding, actor, state.DeviceID, pruned, previousOverride...)
 	if err != nil {
 		return err
 	}
@@ -2521,7 +2557,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return err
 	}
-	if err := taskTraceTeamApplyPendingResolutions(s, a, binding, resolutions); err != nil {
+	if err := taskTraceTeamApplyPendingResolutions(s, a, binding, resolutions, actor, state.DeviceID); err != nil {
 		return err
 	}
 	local, err := taskTraceTeamBuildSnapshot(s, binding, actor, state.DeviceID)
@@ -2603,7 +2639,17 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	// the newest whole-task snapshot would silently discard the older device's
 	// independent field change. Comments and attachments are deduplicated below.
 	observedSnapshots := snapshots
-	snapshots = taskTraceTeamAcknowledgeSnapshots(snapshots, &manifest)
+	lastPublished := previousLocal
+	// Journal recovery and repository migration can supply a different
+	// baseline from the last published snapshot. Never discard its receipts.
+	if !localChanged || recovered || len(previousOverride) > 0 {
+		lastPublished = nil
+	}
+	receiptCount := len(manifest.AcceptedFields)
+	snapshots = taskTraceTeamAcknowledgeSnapshots(snapshots, &manifest, lastPublished)
+	if len(manifest.AcceptedFields) != receiptCount {
+		manifestBaseChanged = true
+	}
 	snapshots = taskTraceTeamFilterSnapshotsPermissions(snapshots, binding, &manifest)
 	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, &manifest, snapshots)
 	if err != nil {
@@ -2644,6 +2690,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	}
 	mergedBase := taskTraceTeamCopyBase(manifest.Base)
 	conflicts := []TaskTraceTeamConflict{}
+	compared := map[string][]string{}
 	unresolvedBases := map[string]map[string]string{}
 	for node, taskID := range binding.NodeTasks {
 		if taskTraceTeamTaskDeleted(binding, node) || excluded[node] {
@@ -2662,9 +2709,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			if resolution.NodeID != node || binding.ResolutionAcks[key] != resolution.ID {
 				continue
 			}
-			value := taskTraceTeamBaseValue(binding.Base[node], resolution.Field)
-			value = taskTraceTeamCanonicalFieldValue(localTask, resolution.Field, value)
-			taskTraceTeamSetBaseValue(&base, resolution.Field, value)
+			if taskTraceTeamAcceptResolution(&manifest, &base, key, resolution, observedSnapshots) {
+				manifestBaseChanged = true
+			}
 		}
 		stored, err := GetTaskByIDSimple(s, taskID)
 		if err != nil {
@@ -2681,7 +2728,6 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		base.Outstanding = taskTraceRetainOutstandingListCompletion(base.Outstanding, binding.Base[node].Outstanding)
 		title, description, status := base.Title, base.Description, base.Status
 		percentDone := base.PercentDone
-		completionConflict := false
 		fields := []string{"title", "description", "status", "percent_done"}
 		outstandingItems, outstandingOrder := taskTraceTeamOutstandingItems(base.Outstanding)
 		localOutstandingConflicts := map[string]string{}
@@ -2713,24 +2759,20 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			}
 			value, options, conflict := taskTraceTeamFindMergeField(snapshots, &manifest, node, field, taskTraceTeamBaseValue(base, field), required, localTask)
 			if conflict {
-				if field == "percent_done" {
-					completionConflict = true
-					percentDone = stored.PercentDone
-					if unresolvedBases[node] == nil {
-						unresolvedBases[node] = map[string]string{}
-					}
-					unresolvedBases[node][field] = taskTraceTeamBaseValue(local.Base[node], field)
-				}
-				if !strings.HasPrefix(field, "outstanding:") || taskTraceTeamCan(&manifest, node, strings.TrimPrefix(field, "outstanding:"), actor, false) {
-					conflicts = append(conflicts, TaskTraceTeamConflict{ID: taskTraceTeamConflictID(binding.ShareID, node, field, options), ShareID: binding.ShareID, NodeID: node, TaskID: taskID, TaskTitle: stored.Title, Field: field, Base: taskTraceTeamBaseValue(base, field), Options: options})
-				}
-				if hasLocalTask && strings.HasPrefix(field, "outstanding:") {
-					id := strings.TrimPrefix(field, "outstanding:")
-					localOutstandingConflicts[id] = taskTraceTeamCanonicalFieldValue(localTask, field, taskTraceTeamFieldValue(localTask, field))
+				if hasLocalTask {
 					if unresolvedBases[node] == nil {
 						unresolvedBases[node] = map[string]string{}
 					}
 					unresolvedBases[node][field] = taskTraceTeamCanonicalFieldValue(localTask, field, taskTraceTeamBaseValue(local.Base[node], field))
+				}
+				if !strings.HasPrefix(field, "outstanding:") || taskTraceTeamCan(&manifest, node, strings.TrimPrefix(field, "outstanding:"), actor, false) {
+					id := taskTraceTeamConflictID(binding.ShareID, node, field, options)
+					compared[id] = taskTraceTeamComparedVersions(snapshots, node, field, taskTraceTeamBaseValue(base, field), required)
+					conflicts = append(conflicts, TaskTraceTeamConflict{ID: id, ShareID: binding.ShareID, NodeID: node, TaskID: taskID, TaskTitle: stored.Title, Field: field, Base: value, Options: options})
+				}
+				if hasLocalTask && strings.HasPrefix(field, "outstanding:") {
+					id := strings.TrimPrefix(field, "outstanding:")
+					localOutstandingConflicts[id] = taskTraceTeamCanonicalFieldValue(localTask, field, taskTraceTeamFieldValue(localTask, field))
 				}
 				continue
 			}
@@ -2798,6 +2840,22 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			}
 		}
 		done := status == TaskStatusDone
+		merged := TaskTraceTeamBase{Title: title, Description: canonicalDescription, Done: done, Status: status, PercentDone: percentDone, CompletionKnown: true, Outstanding: canonicalOutstanding}
+		// Preserve this device's unresolved fields and their original baselines.
+		// Publishing the shared version locally would silently withdraw this edit
+		// and make the next sync appear to have resolved the conflict.
+		for field := range unresolvedBases[node] {
+			switch field {
+			case "title":
+				title = stored.Title
+			case "description":
+				description = stored.Description
+			case "status":
+				status, done = stored.Status, stored.Done
+			case "percent_done":
+				percentDone = stored.PercentDone
+			}
+		}
 		if stored.Title != title || stored.Description != description || stored.Done != done || stored.Status != status || stored.PercentDone != percentDone {
 			if err := taskTraceTeamApplyTaskFields(s, a, taskID, title, description, done, status, percentDone); err != nil {
 				return err
@@ -2824,11 +2882,6 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		if err := taskTraceTeamMergeComments(s, a, binding, node, actor, taskID, comments, &manifest); err != nil {
 			return fmt.Errorf("merge shared comments: %w", err)
 		}
-		mergedPercentDone := percentDone
-		if completionConflict {
-			mergedPercentDone = base.PercentDone
-		}
-		merged := TaskTraceTeamBase{Title: title, Description: canonicalDescription, Done: done, Status: status, PercentDone: mergedPercentDone, CompletionKnown: true, Outstanding: canonicalOutstanding}
 		if previous, exists := manifest.Base[node]; !exists || previous != merged {
 			manifestBaseChanged = true
 		}
@@ -2860,6 +2913,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			return err
 		}
 	}
+	binding.ConflictVersions = compared
 	binding.Conflicts = conflicts
 	binding.LastSync = time.Now().UTC()
 	binding.LastError = ""
@@ -3354,7 +3408,14 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 		if !valid {
 			return nil, errors.New("invalid conflict resolution")
 		}
-		planned = append(planned, taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC()})
+		versions := binding.ConflictVersions[conflict.ID]
+		if shared, exists := manifest.Base[node]; exists && len(versions) > 0 {
+			current := taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, conflict.Field, taskTraceTeamBaseValue(shared, conflict.Field))
+			if !slices.Contains(versions, taskTraceTeamVersion(current)) {
+				return nil, errors.New("collaboration conflict changed, sync before resolving")
+			}
+		}
+		planned = append(planned, taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC(), Compared: versions})
 	}
 	if len(planned) == 0 || len(planned) != len(choices) {
 		return nil, errors.New("collaboration conflict is no longer pending")
@@ -3400,6 +3461,18 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	}
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
+	}
+	before, err := taskTraceTeamBuildSnapshot(s, binding, u.Username, state.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, record := range planned {
+		if record.unseenEdit(before) {
+			return nil, errors.New("collaboration conflict changed locally, sync before resolving")
+		}
+	}
+	for _, choice := range request.Resolutions {
+		delete(binding.ConflictVersions, choice.ConflictID)
 	}
 	for _, record := range planned {
 		key := record.NodeID + ":" + record.Field

@@ -19,8 +19,90 @@ package models
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
+	"sort"
 	"strings"
 )
+
+// Compare the values that were actually present when the conflict was
+// shown. A resolution must not overwrite another device's unseen local edit.
+func taskTraceTeamVersion(value string) string {
+	hash := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(hash[:])
+}
+
+func taskTraceTeamComparedVersions(snapshots []TaskTraceTeamSnapshot, node, field, base, required string) []string {
+	versions := []string{taskTraceTeamVersion(taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, base))}
+	for _, snapshot := range snapshots {
+		if required != "" && snapshot.ResolutionAcks[node+":"+field] != required {
+			continue
+		}
+		task, ok := taskTraceTeamTaskMap(snapshot)[node]
+		if !ok {
+			continue
+		}
+		value := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field))
+		if before, ok := snapshot.Base[node]; ok && taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamBaseValue(before, field)) == value {
+			continue
+		}
+		versions = append(versions, taskTraceTeamVersion(value))
+	}
+	sort.Strings(versions)
+	return slices.Compact(versions)
+}
+
+func (record taskTraceTeamResolutionRecord) unseenEdit(snapshot TaskTraceTeamSnapshot) bool {
+	if len(record.Compared) == 0 {
+		return false
+	}
+	task, ok := taskTraceTeamTaskMap(snapshot)[record.NodeID]
+	if !ok {
+		return false
+	}
+	field := record.Field
+	current := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field))
+	if before, ok := snapshot.Base[record.NodeID]; ok && taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamBaseValue(before, field)) == current {
+		return false
+	}
+	return current != taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, record.Value) && !slices.Contains(record.Compared, taskTraceTeamVersion(current))
+}
+
+// Apply a decision to the shared baseline once, independently of when each
+// device acknowledges it. A later sync from a lagging device must never put
+// its own older baseline back into the manifest.
+func taskTraceTeamAcceptResolution(manifest *TaskTraceTeamManifest, base *TaskTraceTeamBase, key string, record taskTraceTeamResolutionRecord, snapshots []TaskTraceTeamSnapshot) bool {
+	receipt := "resolution:" + key
+	if manifest.AcceptedFields[receipt] == record.ID {
+		return false
+	}
+	if manifest.AcceptedFields == nil {
+		manifest.AcceptedFields = map[string]string{}
+	}
+	manifest.AcceptedFields[receipt] = record.ID
+
+	if len(record.Compared) > 0 {
+		taskTraceTeamSetBaseValue(base, record.Field, record.Value)
+		return true
+	}
+	// Older installations did not track this receipt. An acknowledged peer
+	// that already observed today's shared baseline is evidence of a later edit.
+	current := taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, record.Field, taskTraceTeamBaseValue(*base, record.Field))
+	for _, snapshot := range snapshots {
+		if snapshot.ResolutionAcks[key] != record.ID {
+			continue
+		}
+		prior, ok := snapshot.Base[record.NodeID]
+		if !ok {
+			continue
+		}
+		task := taskTraceTeamTaskMap(snapshot)[record.NodeID]
+		if taskTraceTeamCanonicalFieldValue(task, record.Field, taskTraceTeamBaseValue(prior, record.Field)) == current {
+			return true
+		}
+	}
+	taskTraceTeamSetBaseValue(base, record.Field, record.Value)
+	return true
+}
 
 func taskTraceTeamFieldReceipt(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field string) (key, fingerprint string) {
 	identity := sha256.Sum256([]byte(strings.Join([]string{strings.ToLower(snapshot.Actor), snapshot.DeviceID, task.NodeID, field}, "\x00")))
@@ -34,7 +116,13 @@ func taskTraceTeamFieldReceipt(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	return hex.EncodeToString(identity[:]), hex.EncodeToString(digest[:])
 }
 
-func taskTraceTeamAcknowledgeSnapshots(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest) []TaskTraceTeamSnapshot {
+func taskTraceTeamAcknowledgeSnapshots(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, previousLocal ...*TaskTraceTeamSnapshot) []TaskTraceTeamSnapshot {
+	var previous *TaskTraceTeamSnapshot
+	var previousTasks map[string]TaskTraceTeamTask
+	if len(previousLocal) > 0 && previousLocal[0] != nil {
+		previous = previousLocal[0]
+		previousTasks = taskTraceTeamTaskMap(*previous)
+	}
 	result := make([]TaskTraceTeamSnapshot, 0, len(snapshots))
 	for _, original := range snapshots {
 		snapshot := original
@@ -56,6 +144,16 @@ func taskTraceTeamAcknowledgeSnapshots(snapshots []TaskTraceTeamSnapshot, manife
 				if manifest.AcceptedFields[key] != fingerprint {
 					continue
 				}
+				// An identical transition (e.g. reopen, complete, reopen) is
+				// new if this device published a different state in between.
+				if previous != nil && original.DeviceID == previous.DeviceID && strings.EqualFold(original.Actor, previous.Actor) {
+					if prior, ok := previousTasks[task.NodeID]; ok {
+						if _, old := taskTraceTeamFieldReceipt(*previous, prior, field); old != fingerprint {
+							delete(manifest.AcceptedFields, key)
+							continue
+						}
+					}
+				}
 				base, exists := snapshot.Base[task.NodeID]
 				if !exists {
 					base = manifest.Base[task.NodeID]
@@ -73,7 +171,11 @@ func taskTraceTeamRememberAcceptedField(manifest *TaskTraceTeamManifest, snapsho
 	changed := false
 	for _, snapshot := range snapshots {
 		for _, task := range snapshot.Tasks {
-			if task.NodeID != node || taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field)) != accepted {
+			if task.NodeID != node {
+				continue
+			}
+			current := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field))
+			if current != accepted && !taskTraceItemDeltaAccepted(snapshot, task, field, current, accepted) {
 				continue
 			}
 			key, fingerprint := taskTraceTeamFieldReceipt(snapshot, task, field)

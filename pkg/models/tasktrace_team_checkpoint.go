@@ -47,9 +47,9 @@ type taskTraceTeamSyncJournal struct {
 	Previous   *TaskTraceTeamSnapshot `json:"previous,omitempty"`
 }
 
-func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, actor, device string, pruned map[string]bool, previousOverride ...*TaskTraceTeamSnapshot) (*TaskTraceTeamSyncCheckpoint, *TaskTraceTeamSnapshot, error) {
+func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, actor, device string, pruned map[string]bool, previousOverride ...*TaskTraceTeamSnapshot) (*TaskTraceTeamSyncCheckpoint, *TaskTraceTeamSnapshot, bool, error) {
 	if !s.IsInTx() {
-		return nil, nil, errors.New("team synchronization requires a database transaction")
+		return nil, nil, false, errors.New("team synchronization requires a database transaction")
 	}
 	digest := sha256.Sum256([]byte(binding.ShareID + "\x00" + device + "\x00" + strings.ToLower(actor)))
 	id := hex.EncodeToString(digest[:])
@@ -59,12 +59,12 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, acto
 	var journal taskTraceTeamSyncJournal
 	if err := taskTraceTeamReadJSON(path, &journal); err == nil {
 		if journal.ID != id || journal.Generation == "" || journal.Before.ShareID != binding.ShareID || journal.Before.RootTaskID != binding.RootTaskID {
-			return nil, nil, errors.New("team synchronization recovery journal does not match the local task")
+			return nil, nil, false, errors.New("team synchronization recovery journal does not match the local task")
 		}
 		var committed TaskTraceTeamSyncCheckpoint
 		found, err := s.ID(id).Get(&committed)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		if !found || committed.Generation != journal.Generation {
 			// Keep personal preferences and a relocated repository path. Only the
@@ -77,7 +77,7 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, acto
 			recovered = true
 		}
 	} else if !os.IsNotExist(err) {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if !recovered && len(previousOverride) > 0 {
 		// Reconnecting to a copied repository must compare against the local
@@ -89,16 +89,16 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, acto
 		if err := taskTraceTeamReadJSON(taskTraceTeamSnapshotPath(binding, actor, device), &stored); err == nil {
 			previous = &stored
 		} else if !os.IsNotExist(err) {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 	}
 	checkpoint := &TaskTraceTeamSyncCheckpoint{ID: id, Generation: uuid.NewString()}
 	journal = taskTraceTeamSyncJournal{ID: id, Generation: checkpoint.Generation, Before: *binding, Previous: previous}
 	taskTraceDropPrunedCheckpointRows(pruned, &journal)
 	if err := taskTraceTeamWriteJSON(path, &journal); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return checkpoint, previous, nil
+	return checkpoint, previous, recovered, nil
 }
 
 func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding) error {
