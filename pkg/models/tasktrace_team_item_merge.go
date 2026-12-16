@@ -255,11 +255,11 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 // A device may keep editing a losing version before receiving a decision.
 // Its original baseline describes edits made both before and after the review.
 // Use the exact version that this device published and the reviewer saw as the
-// baseline only for this field. Never infer a reviewed description from a
+// baseline only for this field. Never infer a reviewed task value from a
 // legacy decision that has no receipt for this exact device.
 func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTraceTeamBinding, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot) bool {
-	description := record.Field == "description" && len(record.ReviewedDevices) > 0 && len(record.Compared) > 0
-	if previous == nil || (!description && !strings.HasPrefix(record.Field, "outstanding:")) {
+	item := strings.HasPrefix(record.Field, "outstanding:")
+	if previous == nil || (!item && (len(record.ReviewedDevices) == 0 || len(record.Compared) == 0)) {
 		return false
 	}
 	node, field := record.NodeID, record.Field
@@ -293,7 +293,7 @@ func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTrac
 	if !record.reviewed(*previous, old, prior) {
 		return false
 	}
-	if description || edited != "" {
+	if !item || edited != "" {
 		taskTraceTeamSetBaseValue(&base, field, prior)
 		binding.Base[node] = base
 	}

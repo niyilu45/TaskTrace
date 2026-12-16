@@ -36,7 +36,7 @@ import (
 	"xorm.io/xorm"
 )
 
-func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ...taskTraceUndoMoveFiles) ([]int64, error) {
+func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, group ...*TaskTraceUndo) ([]int64, error) {
 	snap := &taskTraceUndoCapture{}
 	if err := json.Unmarshal([]byte(payload), snap); err != nil {
 		return nil, err
@@ -62,7 +62,12 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ..
 	}
 	var reverse *TaskTraceOutstandingMove
 	if snap.Kind == "outstanding" && snap.OutstandingID != "" {
-		reverse = &TaskTraceOutstandingMove{TaskID: snap.OtherTaskID, TargetTaskID: snap.TaskID, ItemID: snap.OutstandingID, ConfirmShare: true}
+		reverse = &TaskTraceOutstandingMove{
+			TaskID:       snap.OtherTaskID,
+			TargetTaskID: snap.TaskID,
+			ItemID:       snap.OutstandingID,
+			undoScope:    &snap.MoveScope,
+		}
 		allowed, err := reverse.CanCreate(s, a)
 		if err := taskTraceUndoRequire(allowed, err); err != nil {
 			return nil, err
@@ -79,6 +84,12 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ..
 	current, err := snap.readState(s)
 	if err != nil {
 		return nil, err
+	}
+	if reverse != nil && reverse.TaskID != reverse.TargetTaskID && len(group) != 0 {
+		group[0].reversals = append(group[0].reversals, reverse)
+		if err := snap.restoreTransfer(s, a, current, reverse); err != nil {
+			return nil, err
+		}
 	}
 	if err := snap.validateCurrent(current, reverse); err != nil {
 		return nil, err
@@ -104,18 +115,7 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, copies ..
 		}
 	}
 	if reverse != nil && reverse.TaskID != reverse.TargetTaskID {
-		// Restoring the lists alone looks like an independent deletion and
-		// insertion. Reverse the route in this transaction so pending moves
-		// cancel and concurrent edits follow an already-published move back.
-		if err := taskTraceQueueItemRemovals(s, reverse.TaskID, []string{reverse.ItemID}); err != nil {
-			return nil, err
-		}
-		if len(copies) > 0 {
-			for _, fileID := range snap.MoveFileIDs {
-				copies[0][fileID] = snap.OtherTaskID
-			}
-		}
-		if err := reverse.queueReverseMove(s); err != nil {
+		if err := snap.finishTransfer(s, reverse, group); err != nil {
 			return nil, err
 		}
 	}
@@ -172,6 +172,11 @@ func (snap *taskTraceUndoCapture) validateCurrent(current taskTraceUndoState, re
 	}
 	if slices.Contains(snap.Parts, "positions") {
 		snap.limitPositions(&current)
+	}
+	if reverse != nil && reverse.TaskID == reverse.TargetTaskID && !taskTraceUndoSame("comments", current.Parts["comments"], snap.After.Parts["comments"]) {
+		if err := snap.restoreItemOrder(current); err != nil {
+			return err
+		}
 	}
 	// Sync compacts the empty source checklist after its last item moves.
 	// Accept only that exact missing placeholder. All nonempty rows, added

@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/events"
 	"code.vikunja.io/api/pkg/files"
 	"code.vikunja.io/api/pkg/log"
@@ -65,6 +66,8 @@ type TaskTraceOutstandingMove struct {
 	web.Permissions `json:"-" xorm:"-"`
 	ConfirmShare    bool `json:"-" xorm:"-"`
 	shares          map[string]bool
+	moveScope       string
+	undoScope       *string
 	source          Task
 	target          Task
 	createdFiles    []int64
@@ -633,7 +636,7 @@ func (m *TaskTraceOutstandingMove) copyAttachment(s *xorm.Session, a web.Auth, o
 		return "", err
 	}
 	newFile, err := files.CreateWithMimeAndSession(s, temp, attachment.File.Name, attachment.File.Size, a, attachment.File.Mime, true)
-	if newFile != nil {
+	if newFile != nil && newFile.ID > 0 {
 		m.createdFiles = append(m.createdFiles, newFile.ID)
 	}
 	if err != nil {
@@ -654,7 +657,28 @@ func (m *TaskTraceOutstandingMove) copyAttachment(s *xorm.Session, a web.Auth, o
 
 // CleanupCreatedFiles must be called after a failed transaction, never after commit.
 func (m *TaskTraceOutstandingMove) CleanupCreatedFiles() {
+	if len(m.createdFiles) == 0 {
+		return
+	}
+
+	// SQLite can reuse a rolled-back ID immediately. Keep the writer reserved
+	// from the first row check through blob removal so an upload cannot claim
+	// the same ID between them. Closing rolls back the empty reservation.
+	s := db.NewSession()
+	defer s.Close()
+	if err := db.ReserveWrite(s); err != nil {
+		log.Errorf("Could not reserve TaskTrace move image cleanup: %s", err)
+		return
+	}
 	for _, id := range m.createdFiles {
+		exists, err := s.ID(id).Exist(&files.File{})
+		if err != nil {
+			log.Errorf("Could not check TaskTrace move image %d: %s", id, err)
+			return
+		}
+		if exists {
+			continue
+		}
 		if err := files.DeleteBlob(id); err != nil {
 			log.Errorf("Could not clean up TaskTrace move image %d: %s", id, err)
 		}

@@ -52,6 +52,7 @@ type taskTraceUndoCapture struct {
 	Version        int                `json:"version"`
 	Kind           string             `json:"kind"`
 	OutstandingID  string             `json:"outstanding_id,omitempty"`
+	MoveScope      string             `json:"move_scope,omitempty"`
 	MoveFileIDs    []int64            `json:"move_file_ids,omitempty"`
 	Method         string             `json:"method"`
 	TaskID         int64              `json:"task_id"`
@@ -477,6 +478,7 @@ func finishTaskTraceUndo(s *xorm.Session, a web.Auth, method string, model any, 
 	}
 	switch object := model.(type) {
 	case *TaskTraceOutstandingMove:
+		snap.MoveScope = object.moveScope
 		snap.MoveFileIDs = object.createdFiles
 	case *Task:
 		if method == "create" {

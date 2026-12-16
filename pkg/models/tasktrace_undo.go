@@ -61,6 +61,8 @@ type TaskTraceUndo struct {
 	AffectedTaskIDs []int64 `json:"affected_task_ids,omitempty" readOnly:"true" doc:"Tasks restored by this undo request."`
 	userID          int64
 	group           []*TaskTraceUndoEntry
+	detached        taskTraceUndoMoveFiles
+	reversals       []*TaskTraceOutstandingMove
 	web.CRUDable    `xorm:"-" json:"-"`
 	web.Permissions `xorm:"-" json:"-"`
 }
@@ -240,14 +242,23 @@ func (u *TaskTraceUndo) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
 	return err == nil, err
 }
 
+// CleanupCreatedFiles is used only after rolling back the whole undo group.
+func (u *TaskTraceUndo) CleanupCreatedFiles() {
+	for _, reverse := range u.reversals {
+		reverse.CleanupCreatedFiles()
+	}
+	u.reversals = nil
+}
+
 func (u *TaskTraceUndo) Create(s *xorm.Session, a web.Auth) error {
 	if u.userID == 0 || len(u.group) == 0 {
 		return ErrTaskTraceUndo{"请先读取最新撤销记录。"}
 	}
 	affected := map[int64]bool{}
-	copies := taskTraceUndoMoveFiles{}
+	u.detached = taskTraceUndoMoveFiles{}
+	u.reversals = nil
 	for _, entry := range u.group {
-		ids, err := restoreTaskTraceUndo(s, a, entry.Payload, copies)
+		ids, err := restoreTaskTraceUndo(s, a, entry.Payload, u)
 		if err != nil {
 			return err
 		}
@@ -260,7 +271,7 @@ func (u *TaskTraceUndo) Create(s *xorm.Session, a web.Auth) error {
 	if _, err := s.Where("user_id = ? AND id >= ? AND id <= ?", u.userID, oldest, newest).Delete(&TaskTraceUndoEntry{}); err != nil {
 		return err
 	}
-	if err := copies.detach(s, u.userID); err != nil {
+	if err := u.detached.detach(s, u.userID); err != nil {
 		return err
 	}
 	u.AffectedTaskIDs = []int64{}

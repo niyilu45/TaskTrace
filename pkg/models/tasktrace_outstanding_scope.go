@@ -17,8 +17,11 @@
 package models
 
 import (
+	"encoding/json"
 	"maps"
 	"net/http"
+	"slices"
+	"strings"
 
 	"code.vikunja.io/api/pkg/web"
 	"xorm.io/xorm"
@@ -39,6 +42,46 @@ func (e errTaskTraceItemMoveConfirmation) HTTPError() web.HTTPError {
 	return web.HTTPError{HTTPCode: http.StatusConflict, Code: 4101, Message: message}
 }
 
+// Store only a digest in undo history. Include both sides in move order:
+// a private-to-shared move must not authorize a later move the other way
+// around, even if the same share still exists. Ignore unrelated shares,
+// sync metadata, and changes to the ordering or spelling of member names.
+func (state *taskTraceTeamState) itemMoveScope(from, to map[string]bool) (string, error) {
+	var scopes []string
+	for i := range state.Bindings {
+		b := &state.Bindings[i]
+		if !from[b.ShareID] && !to[b.ShareID] {
+			continue
+		}
+		members := make(map[string]bool, len(b.Members))
+		for _, name := range b.Members {
+			if key := taskTraceTeamMembershipName(name); key != "" {
+				members[strings.ToLower(key)] = true
+			}
+		}
+		// JSON sorts map keys and escapes separators within account names.
+		entry, err := json.Marshal(struct {
+			Share, Repository, Owner, Token string
+			Source, Target                  bool
+			Members                         map[string]bool
+		}{
+			Share:      b.ShareID,
+			Repository: taskTraceTeamAccessCacheKey(b.Repository),
+			Owner:      strings.ToLower(taskTraceTeamMembershipName(b.Owner)),
+			Token:      taskTraceTeamTokenHash(b.Secret),
+			Source:     from[b.ShareID],
+			Target:     to[b.ShareID],
+			Members:    members,
+		})
+		if err != nil {
+			return "", err
+		}
+		scopes = append(scopes, string(entry))
+	}
+	slices.Sort(scopes)
+	return taskTraceTeamVersion(strings.Join(scopes, "\n")), nil
+}
+
 // A drag is a transfer of the actual item, not a change to the user's local
 // task tree. A move between two independent repositories cannot commit both
 // sides together. Do not turn it into an implicit copy followed by deletion.
@@ -46,20 +89,46 @@ func (e errTaskTraceItemMoveConfirmation) HTTPError() web.HTTPError {
 //nolint:gosmopolitan // Displayed in the desktop drag error.
 func (m *TaskTraceOutstandingMove) checkMoveScopes(s *xorm.Session) (bool, error) {
 	m.shares = nil
-	if m.TaskID == m.TargetTaskID || !taskTraceTeamEnabled() {
+	m.moveScope = ""
+	if m.TaskID == m.TargetTaskID {
 		return true, nil
 	}
-	state, err := taskTraceTeamLoadState()
-	if err != nil || len(state.Bindings) == 0 {
-		return err == nil, err
+	var state taskTraceTeamState
+	var err error
+	if taskTraceTeamEnabled() {
+		state, err = taskTraceTeamLoadState()
+		if err != nil {
+			return false, err
+		}
 	}
-	from, err := state.moveScopes(s, m.TaskID)
-	if err != nil {
-		return false, err
+	var from, to map[string]bool
+	if len(state.Bindings) != 0 {
+		from, err = state.moveScopes(s, m.TaskID)
+		if err != nil {
+			return false, err
+		}
+		to, err = state.moveScopes(s, m.TargetTaskID)
+		if err != nil {
+			return false, err
+		}
 	}
-	to, err := state.moveScopes(s, m.TargetTaskID)
-	if err != nil {
-		return false, err
+	if m.undoScope == nil {
+		m.moveScope, err = state.itemMoveScope(from, to)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		// Compare in the original direction before accepting even an equal
+		// pair of scopes. Both tasks may have been newly shared together.
+		// Legacy entries can only transfer between two private tasks.
+		legacyPrivate := *m.undoScope == "" && len(from) == 0 && len(to) == 0
+		expected, err := state.itemMoveScope(to, from)
+		if err != nil {
+			return false, err
+		}
+		if !legacyPrivate && *m.undoScope != expected {
+			return false, ErrTaskTraceUndoConflict{"无法确认两个任务的共享范围与移动时一致，已取消撤销。请检查共享成员后手动移动遗留事项。"}
+		}
 	}
 	if maps.Equal(from, to) {
 		m.shares = from
@@ -68,7 +137,7 @@ func (m *TaskTraceOutstandingMove) checkMoveScopes(s *xorm.Session) (bool, error
 	if len(from) > 0 && len(to) > 0 {
 		return false, ErrTaskTraceOutstandingMove{"两个任务的共享范围不同，无法直接移动遗留事项。原条目已保留。"}
 	}
-	if !m.ConfirmShare {
+	if !m.ConfirmShare && m.undoScope == nil {
 		return false, errTaskTraceItemMoveConfirmation{intoTeam: len(to) > 0}
 	}
 	return true, nil

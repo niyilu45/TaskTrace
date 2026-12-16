@@ -75,6 +75,13 @@ func taskTraceDraftReplace(path, content string) error {
 	if err != nil {
 		return err
 	}
+	return models.TaskTracePublishDraft(content, func() error {
+		return taskTraceDraftRename(path, tmpPath)
+	})
+}
+
+func taskTraceDraftRename(path, tmpPath string) error {
+	var err error
 	backup := path + ".bak"
 	_ = os.Remove(backup)
 	oldExists := false
@@ -229,6 +236,9 @@ func taskTraceDraftWrite(ctx context.Context, in *struct {
 		return nil, err
 	}
 	if err := taskTraceDraftReplace(path, in.Body.Content); err != nil {
+		if errors.Is(err, models.ErrTaskTraceDraftAttachmentMissing) {
+			return nil, huma.Error409Conflict("草稿中的附件已失效，请重新添加后再保存。") //nolint:gosmopolitan // Shown to desktop users.
+		}
 		return nil, huma.Error500InternalServerError("replace cached draft", err)
 	}
 	state := taskTraceDraftState{

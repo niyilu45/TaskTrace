@@ -70,6 +70,7 @@ func taskTraceUndoCreate(ctx context.Context, in *struct {
 	}
 	state := &models.TaskTraceUndo{ID: in.Body.ID}
 	if err := handler.DoCreate(ctx, state, a); err != nil {
+		state.CleanupCreatedFiles()
 		return nil, translateDomainError(err)
 	}
 	return &singleBody[models.TaskTraceUndo]{Body: state}, nil

@@ -310,43 +310,104 @@ func taskTraceRouteLocalPriorities(binding *TaskTraceTeamBinding, manifest *Task
 	}
 }
 
-// Incorporate the local drag only when this device changed its own order.
-// Preserve the slots of items unseen by this writer (private or concurrent).
+// Only the order seen on this device can be edited. Preserve the slots of
+// items that are private or were added elsewhere while this client was away.
 func taskTraceMergeItemOrder(shared []string, current, previous string) []string {
 	if len(shared) < 2 || current == "" || previous == "" {
 		return shared
 	}
-	items, after := taskTraceTeamOutstandingItems(current)
-	old, before := taskTraceTeamOutstandingItems(previous)
-	unchanged := make([]string, 0, len(after))
-	for _, id := range before {
-		if _, kept := items[id]; kept {
-			unchanged = append(unchanged, id)
-		}
-	}
-	for _, id := range after {
-		if _, existed := old[id]; !existed {
-			unchanged = append(unchanged, id)
-		}
-	}
-	if slices.Equal(unchanged, after) {
+	_, after := taskTraceTeamOutstandingItems(current)
+	_, before := taskTraceTeamOutstandingItems(previous)
+	return taskTraceApplyOrderChanges(shared, before, after)
+}
+
+func taskTraceApplyOrderChanges(shared, before, after []string) []string {
+	if len(before) == 0 || slices.Equal(before, after) || slices.Equal(shared, after) {
 		return shared
 	}
 	visible := make(map[string]bool, len(shared))
 	for _, id := range shared {
-		visible[id] = true
+		visible[id] = false
 	}
 	requested := make([]string, 0, len(after))
 	for _, id := range after {
-		if visible[id] {
+		if used, exists := visible[id]; exists && !used {
 			requested = append(requested, id)
-			delete(visible, id)
+			visible[id] = true
 		}
 	}
+	if len(requested) < 2 {
+		return shared
+	}
+
+	// A deletion or ordinary append changes no existing order. An insertion
+	// in the middle must move the new row, never the neighbor it precedes.
+	index := make(map[string]int, len(before))
+	for i, id := range before {
+		index[id] = i + 1
+	}
+	last := 0
+	for _, id := range requested {
+		pos := index[id]
+		if pos == 0 {
+			last = len(before) + 1
+			continue
+		}
+		if pos < last {
+			return taskTraceReorderVisible(shared, requested, index, visible)
+		}
+		last = pos
+	}
+	return shared
+}
+
+// Stable rows form a longest increasing subsequence of original positions.
+// Reinsert each moved block before its next stable anchor while keeping all
+// stable rows in the order already published by the other writers.
+func taskTraceReorderVisible(shared, requested []string, index map[string]int, visible map[string]bool) []string {
+	tails := make([]int, 0, len(requested))
+	ends := make([]int, 0, len(requested))
+	previous := make([]int, len(requested))
+	for i, id := range requested {
+		pos := index[id]
+		if pos == 0 {
+			continue
+		}
+		slot, _ := slices.BinarySearch(tails, pos)
+		previous[i] = -1
+		if slot > 0 {
+			previous[i] = ends[slot-1]
+		}
+		if slot == len(tails) {
+			tails = append(tails, pos)
+			ends = append(ends, i)
+		} else {
+			tails[slot], ends[slot] = pos, i
+		}
+	}
+	if len(ends) == 0 {
+		return shared
+	}
+	blocks := map[string][]string{}
+	end := len(requested)
+	anchor := ""
+	for i := ends[len(ends)-1]; i >= 0; i = previous[i] {
+		blocks[anchor] = requested[i+1 : end]
+		anchor, end = requested[i], i
+	}
+	blocks[anchor] = requested[:end]
+	merged := make([]string, 0, len(requested))
+	for _, id := range shared {
+		if block, stable := blocks[id]; stable {
+			merged = append(merged, block...)
+			merged = append(merged, id)
+		}
+	}
+	merged = append(merged, blocks[""]...)
 	ordered := slices.Clone(shared)
-	for i, id := range ordered {
-		if _, ok := items[id]; ok && len(requested) > 0 {
-			ordered[i], requested = requested[0], requested[1:]
+	for i, id := range shared {
+		if visible[id] && len(merged) > 0 {
+			ordered[i], merged = merged[0], merged[1:]
 		}
 	}
 	return ordered

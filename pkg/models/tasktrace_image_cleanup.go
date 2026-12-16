@@ -61,7 +61,8 @@ func taskTraceCleanupImages(now time.Time, removeBlob func(int64) error) error {
 }
 
 type taskTraceImageCleaner struct {
-	writeBudget time.Duration
+	writeBudget  time.Duration
+	draftVersion uint64
 }
 
 func (cleaner taskTraceImageCleaner) run(now time.Time, removeBlob func(int64) error) error {
@@ -94,6 +95,7 @@ func (cleaner taskTraceImageCleaner) run(now time.Time, removeBlob func(int64) e
 		taskTraceImageCleanupCursor = 0
 		return nil
 	}
+	cleaner.draftVersion = taskTraceDraftImageVersion.Load()
 	drafts, err := taskTraceCleanupDraftReferences()
 	if err != nil {
 		return err
@@ -129,6 +131,10 @@ func (cleaner taskTraceImageCleaner) run(now time.Time, removeBlob func(int64) e
 			continue
 		}
 		if err := cleaner.cleanImage(file.ID, now, drafts, removeBlob); err != nil {
+			if errors.Is(err, errTaskTraceDraftScanChanged) {
+				// Resume with a fresh draft scan before this file on the next run.
+				return nil
+			}
 			if !errors.Is(err, context.DeadlineExceeded) {
 				return fmt.Errorf("file %d: %w", file.ID, err)
 			}
@@ -339,7 +345,12 @@ func taskTraceCleanupDraftReferences() (map[int64]bool, error) {
 			if err != nil {
 				return err
 			}
-			taskTraceCleanupCollectReferences(string(content), references)
+			body := string(content)
+			taskTraceCleanupCollectReferences(body, references)
+			// Also protect legacy attachmentId-only drafts and escaped URL attributes.
+			for id := range taskTraceDraftImageLinks(body) {
+				references[id] = true
+			}
 			return nil
 		})
 		_ = directory.Close()
@@ -351,6 +362,7 @@ func taskTraceCleanupDraftReferences() (map[int64]bool, error) {
 }
 
 var errTaskTraceImageReferenced = errors.New("image remains referenced")
+var errTaskTraceDraftScanChanged = errors.New("draft image references changed during cleanup")
 
 func taskTraceImageReferenced(s *xorm.Session, attachmentID int64) (bool, error) {
 	covered, err := s.Where(builder.Eq{"cover_image_attachment_id": attachmentID}).Exist(&Task{})
@@ -561,6 +573,10 @@ func (cleaner taskTraceImageCleaner) cleanImage(fileID int64, now time.Time, dra
 	// safely be promoted after another editor commits.
 	if _, err := s.Table("users").Where(builder.In("id", []int64{})).Update(map[string]any{"id": int64(0)}); err != nil {
 		return err
+	}
+	// Check under the same writer reservation as the final draft rename.
+	if cleaner.draftVersion != taskTraceDraftImageVersion.Load() {
+		return errTaskTraceDraftScanChanged
 	}
 	// Team synchronization sometimes obtains its mutex before writing to SQLite.
 	// Never wait for it while holding the writer and create a lock inversion.

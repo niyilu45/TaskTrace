@@ -80,6 +80,38 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 	return nil
 }
 
+// Another reviewer can finish one row while we resolve another. Drop only
+// that reviewed version, without acknowledging a decision before the normal
+// sync has imported it. A local edit must keep its original point of comparison
+// before this request replaces the previous publication.
+func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]taskTraceTeamResolutionRecord, previous *TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, live []TaskTraceTeamSnapshot) {
+	if len(binding.Conflicts) == 0 || len(records) == 0 {
+		return
+	}
+	if previous != nil && (previous.DeviceID != local.DeviceID || !strings.EqualFold(previous.Actor, local.Actor) ||
+		previous.ShareID != binding.ShareID || binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash) {
+		previous = nil
+	}
+	binding.Conflicts = slices.DeleteFunc(binding.Conflicts, func(conflict TaskTraceTeamConflict) bool {
+		key := conflict.NodeID + ":" + conflict.Field
+		record := records[key]
+		if record.ID == "" || binding.ResolutionAcks[key] == record.ID || record.Field != conflict.Field || record.NodeID != conflict.NodeID {
+			return false
+		}
+		if record.pendingContentEdit(binding, previous, local) || record.unseenEdit(local) ||
+			len(record.Compared) == 0 || !slices.Equal(record.Compared, binding.ConflictVersions[conflict.ID]) {
+			return false
+		}
+		for _, snapshot := range live {
+			if record.unseenEdit(snapshot) {
+				return false
+			}
+		}
+		delete(binding.ConflictVersions, conflict.ID)
+		return true
+	})
+}
+
 // An older sender may still be editing the pre-move list. Once the user
 // resolves that edit at its destination, the old sender must also retire
 // the exact transition that was reviewed, even if its option lost. Never

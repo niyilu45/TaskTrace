@@ -497,8 +497,9 @@ func TestTaskTraceTeamProgressNotificationIsCreatedOncePerSavedContent(t *testin
 	current.Tasks[0].Comments[0].Body = taskTraceTeamAddMarker("<p>更正后的进展</p>", "progress", "alice")
 	current.Tasks[0].Comments[0].Updated = now.Add(time.Minute)
 
-	change := taskTraceTeamLatestProgressChange(&previous, current, "Alice")
-	require.NotNil(t, change)
+	changes := taskTraceTeamProgressChanges(&previous, current, "Alice")
+	require.Len(t, changes, 1)
+	change := &changes[0]
 	require.Equal(t, "具体事项", change.TaskTitle)
 	require.Equal(t, "progress", change.Comment.ID)
 	require.Equal(
@@ -512,7 +513,7 @@ func TestTaskTraceTeamProgressNotificationIsCreatedOncePerSavedContent(t *testin
 	unchanged.Tasks[0].Comments = append([]TaskTraceTeamComment(nil), current.Tasks[0].Comments...)
 	unchanged.Tasks[0].Comments[0].Body = taskTraceTeamAddMarker("<p>更正后的进展</p>", "progress", "alice")
 	unchanged.Tasks[0].Comments[0].Updated = now.Add(2 * time.Minute)
-	require.Nil(t, taskTraceTeamLatestProgressChange(&current, unchanged, "alice"), "同步标记或时间变化不能重复通知")
+	require.Nil(t, taskTraceTeamProgressChanges(&current, unchanged, "alice"), "sync markers or timestamps must not trigger duplicate notices")
 }
 
 func TestTaskTraceTeamProgressNotificationIgnoresOtherAuthors(t *testing.T) {
@@ -526,7 +527,7 @@ func TestTaskTraceTeamProgressNotificationIgnoresOtherAuthors(t *testing.T) {
 			ID: "bob-progress", Body: "<p>Bob 的进展</p>", Author: "bob", Created: now, Updated: now,
 		}},
 	}}
-	require.Nil(t, taskTraceTeamLatestProgressChange(&previous, current, "alice"), "同步到本机的他人进展不能再由本机重复通知")
+	require.Nil(t, taskTraceTeamProgressChanges(&previous, current, "alice"), "imported reports must not be announced again by the recipient")
 }
 
 func TestTaskTraceTeamSafeAvatarRejectsActiveContent(t *testing.T) {

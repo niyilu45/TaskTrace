@@ -169,6 +169,7 @@ type TaskTraceTeamConflict struct {
 }
 
 type TaskTraceTeamBinding struct {
+	PendingNotices        []taskTracePendingNotice          `json:"pending_notices,omitempty"`
 	WriterDeviceID        string                            `json:"writer_device_id,omitempty"`
 	PendingRootUID        string                            `json:"pending_root_uid,omitempty"`
 	DeniedRead            map[string]bool                   `json:"denied_read,omitempty"`
@@ -1289,44 +1290,47 @@ func taskTraceTeamCommentContent(body string) string {
 	return strings.TrimSpace(taskTraceTeamMarker.ReplaceAllString(body, ""))
 }
 
-func taskTraceTeamLatestProgressChange(previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, actor string) *taskTraceTeamProgressChange {
+func taskTraceTeamProgressChanges(previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, actor string) []taskTraceTeamProgressChange {
 	if previous == nil {
 		return nil
 	}
-	previousComments := map[string]string{}
-	for _, task := range previous.Tasks {
-		for _, comment := range task.Comments {
-			previousComments[task.NodeID+"\x00"+comment.ID] = taskTraceTeamCommentContent(comment.Body)
-		}
-	}
-	var latest *taskTraceTeamProgressChange
+	prior := taskTraceTeamTaskMap(*previous)
+	var changes []taskTraceTeamProgressChange
 	for _, task := range current.Tasks {
+		old := prior[task.NodeID]
+		seen := make(map[string]TaskTraceTeamComment, len(old.Comments))
+		for _, row := range old.Comments {
+			seen[row.ID] = row
+		}
 		for _, comment := range task.Comments {
-			if comment.Deleted {
+			if comment.Deleted || comment.ID == "" {
 				continue
 			}
-			key := task.NodeID + "\x00" + comment.ID
-			body := taskTraceTeamCommentContent(comment.Body)
-			if previousBody, exists := previousComments[key]; exists && previousBody == body {
-				continue
+			previousRow, exists := seen[comment.ID]
+			if exists {
+				before, after := taskTraceTeamCommentContent(previousRow.Body), taskTraceTeamCommentContent(comment.Body)
+				if before == after || taskTraceTeamCanonicalAttachmentPaths(before, old.Attachments) == taskTraceTeamCanonicalAttachmentPaths(after, task.Attachments) {
+					continue
+				}
 			}
-			// A revision of another member's progress keeps the original author
-			// for grouping. Only the editor's device should announce that revision.
+			// Progress revisions keep the original author. An in-place edit
+			// also keeps its existing marker, but advances this device's clock.
 			writer := comment.Author
 			if marker, ok := taskTraceTeamReadMarker(comment.Body); ok && marker.ID == comment.ID && strings.TrimSpace(marker.Editor) != "" {
 				writer = marker.Editor
 			}
-			if !taskTraceTeamMembersEqual(writer, actor) {
+			edited := exists && current.DeviceID != "" && comment.Edits[current.DeviceID] > previousRow.Edits[current.DeviceID]
+			if !edited && !taskTraceTeamMembersEqual(writer, actor) {
 				continue
 			}
-			candidate := &taskTraceTeamProgressChange{NodeID: task.NodeID, TaskTitle: task.Title, Comment: comment}
-			if latest == nil || candidate.Comment.Updated.After(latest.Comment.Updated) ||
-				(candidate.Comment.Updated.Equal(latest.Comment.Updated) && candidate.Comment.Created.After(latest.Comment.Created)) {
-				latest = candidate
-			}
+			changes = append(changes, taskTraceTeamProgressChange{
+				NodeID:    task.NodeID,
+				TaskTitle: task.Title,
+				Comment:   comment,
+			})
 		}
 	}
-	return latest
+	return changes
 }
 
 func taskTraceTeamProgressNotificationID(shareID, actor string, change *taskTraceTeamProgressChange) string {
@@ -1494,6 +1498,8 @@ func taskTraceTeamLatestActorSnapshots(snapshots []TaskTraceTeamSnapshot) []Task
 					}
 					tasks[task.NodeID] = task
 				} else {
+					// A move need not update the task itself. Devices are ordered by snapshot time.
+					previous.ParentNode = task.ParentNode
 					previous.Comments = append(previous.Comments, task.Comments...)
 					previous.Attachments = append(previous.Attachments, task.Attachments...)
 					tasks[task.NodeID] = previous
@@ -2264,7 +2270,7 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 				continue
 			}
 			pendingEdit := record.pendingContentEdit(binding, previous, before)
-			if pendingEdit && record.Field != "description" {
+			if pendingEdit && strings.HasPrefix(record.Field, "outstanding:") {
 				if err := record.rebasePendingMove(s, binding, previous, before); err != nil {
 					return err
 				}
@@ -2547,11 +2553,15 @@ func taskTraceTeamTaskOrderKey(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 // add a new child while another member still has more old nodes in their tree.
 func taskTraceTeamMissingTaskPlan(binding *TaskTraceTeamBinding, snapshots []TaskTraceTeamSnapshot) ([]TaskTraceTeamTask, error) {
 	type candidate struct {
-		task TaskTraceTeamTask
-		key  string
+		task       TaskTraceTeamTask
+		key        string
+		parentTime time.Time
+		parentKey  string
+		fromOwner  bool
 	}
 	candidates := map[string]candidate{}
 	for _, snapshot := range snapshots {
+		fromOwner := binding.Owner != "" && taskTraceTeamMembersEqual(snapshot.Actor, binding.Owner)
 		for _, task := range snapshot.Tasks {
 			if strings.TrimSpace(task.NodeID) == "" {
 				return nil, errors.New("shared task contains an empty node id")
@@ -2560,10 +2570,23 @@ func taskTraceTeamMissingTaskPlan(binding *TaskTraceTeamBinding, snapshots []Tas
 				continue
 			}
 			key := taskTraceTeamTaskOrderKey(snapshot, task)
-			previous, exists := candidates[task.NodeID]
-			if !exists || task.Updated.After(previous.task.Updated) || (task.Updated.Equal(previous.task.Updated) && key > previous.key) {
-				candidates[task.NodeID] = candidate{task: task, key: key}
+			entry, exists := candidates[task.NodeID]
+			// Choose placement independently of content. Mixing parent links from
+			// unrelated task edits can form a cycle even when each tree is valid.
+			parent := entry.task.ParentNode
+			if !exists || (fromOwner && !entry.fromOwner) || (fromOwner == entry.fromOwner &&
+				(snapshot.Updated.After(entry.parentTime) || (snapshot.Updated.Equal(entry.parentTime) && key > entry.parentKey))) {
+				parent = task.ParentNode
+				entry.parentTime = snapshot.Updated
+				entry.parentKey = key
+				entry.fromOwner = fromOwner
 			}
+			if !exists || task.Updated.After(entry.task.Updated) || (task.Updated.Equal(entry.task.Updated) && key > entry.key) {
+				entry.task = task
+				entry.key = key
+			}
+			entry.task.ParentNode = parent
+			candidates[task.NodeID] = entry
 		}
 	}
 
@@ -3339,45 +3362,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if deferredNodes > 0 {
 		binding.LastError += fmt.Sprintf("有 %d 个子任务在本机超过 %d 层，暂未导入。请调整父任务位置后重新同步。", deferredNodes, MaxTaskHierarchyDepth) //nolint:gosmopolitan // Local sync status.
 	}
-	var progressChange *taskTraceTeamProgressChange
-	if binding.Notify && localChanged {
-		// A newer edit in a concurrently deleted subtree cannot be opened
-		// by the recipient and must not mask an update on a visible task.
-		visible := local
-		if len(suspended) > 0 {
-			visible.Tasks = slices.DeleteFunc(slices.Clone(local.Tasks), func(task TaskTraceTeamTask) bool {
-				return suspended[task.NodeID]
-			})
-		}
-		progressChange = taskTraceTeamLatestProgressChange(previousLocal, visible, actor)
-	}
-	if progressChange != nil {
-		created := progressChange.Comment.Updated
-		if created.IsZero() {
-			created = progressChange.Comment.Created
-		}
-		if created.IsZero() {
-			created = time.Now().UTC()
-		}
-		notice := TaskTraceTeamNotification{
-			ID:              taskTraceTeamLocalNoticeID(s, binding, state.DeviceID, actor, progressChange),
-			ShareID:         binding.ShareID,
-			Actor:           actor,
-			Avatar:          local.Avatar,
-			TaskTitle:       progressChange.TaskTitle,
-			NodeID:          progressChange.NodeID,
-			SharedCommentID: progressChange.Comment.ID,
-			OutstandingID:   taskTraceActivityItem(progressChange.Comment.Body),
-			Created:         created.UTC(),
-		}
-		for _, member := range binding.Members {
-			if strings.EqualFold(member, actor) || !taskTraceTeamCan(&manifest, notice.NodeID, "", member, false) ||
-				(notice.OutstandingID != "" && !taskTraceTeamCan(&manifest, notice.NodeID, notice.OutstandingID, member, false)) {
-				continue
-			}
-			path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "notifications", strings.ToLower(member), notice.ID+".json")
-			_ = taskTraceTeamWriteJSON(path, &notice)
-		}
+	if localChanged || len(binding.PendingNotices) != 0 {
+		taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, actor, previousLocal, local, suspended)
 	}
 	// Rebuild after merging. The next sync must compare against the state the user
 	// now sees, otherwise a collaborator's imported change is reported as our own.
@@ -3964,6 +3950,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceCheckReviewedVersions(binding, &manifest, reviewed, planned, before, live, records); err != nil {
 		return nil, err
 	}
+	binding.retireResolvedConflicts(records, previous, before, live)
 	for _, choice := range request.Resolutions {
 		delete(binding.ConflictVersions, choice.ConflictID)
 	}
@@ -4028,6 +4015,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceTeamWriteSnapshot(binding, snapshot); err != nil {
 		return nil, err
 	}
+	taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, previous, snapshot, nil)
 	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(snapshot)
 	if err := taskTraceTeamSaveState(state); err != nil {
 		return nil, err
@@ -4057,6 +4045,7 @@ func TaskTraceTeamNotificationsDelete(s *xorm.Session, a web.Auth, request TaskT
 		}
 	}
 	archived := []taskTraceNotificationHistoryRecord{}
+	targets := taskTraceTeamNoticeIndex{}
 	paths := []string{}
 	for i := range state.Bindings {
 		dir := filepath.Join(taskTraceTeamShareDir(state.Bindings[i].Repository, state.Bindings[i].ShareID), "notifications", strings.ToLower(u.Username))
@@ -4078,7 +4067,7 @@ func TaskTraceTeamNotificationsDelete(s *xorm.Session, a web.Auth, request TaskT
 				return nil, err
 			}
 			notice.ID, notice.ShareID = id, state.Bindings[i].ShareID
-			taskTraceTeamResolveNotificationTarget(s, &state.Bindings[i], &notice)
+			targets.resolve(s, &state.Bindings[i], &notice)
 			archived = append(archived, taskTraceNotificationHistoryRecord{TaskTraceNotificationHistoryEntry: TaskTraceNotificationHistoryEntry{ID: taskTraceTeamNotificationHistoryKey(notice.ShareID, id), Team: &notice}})
 			paths = append(paths, path)
 		}
@@ -4095,28 +4084,50 @@ func TaskTraceTeamNotificationsDelete(s *xorm.Session, a web.Auth, request TaskT
 	return &status, err
 }
 
-func taskTraceTeamResolveNotificationTarget(s *xorm.Session, binding *TaskTraceTeamBinding, notice *TaskTraceTeamNotification) {
+type taskTraceTeamNoticeComment struct {
+	id   int64
+	item string
+}
+
+// Build at most one marker index per task per request, even when a single
+// offline batch produces many new notifications for that task.
+type taskTraceTeamNoticeIndex map[int64]map[string]taskTraceTeamNoticeComment
+
+func (index taskTraceTeamNoticeIndex) resolve(s *xorm.Session, binding *TaskTraceTeamBinding, notice *TaskTraceTeamNotification) {
 	if notice.NodeID == "" {
 		return
 	}
 	notice.TaskID = binding.NodeTasks[notice.NodeID]
+	notice.CommentID = 0
 	if notice.TaskID == 0 || notice.SharedCommentID == "" {
 		return
 	}
-	notice.CommentID = 0
-	var comments []*TaskComment
-	if err := s.Where("task_id = ?", notice.TaskID).Find(&comments); err != nil {
-		return
-	}
-	for _, comment := range comments {
-		if marker, ok := taskTraceTeamReadMarker(comment.Comment); ok && marker.ID == notice.SharedCommentID {
-			notice.CommentID = comment.ID
-			if notice.OutstandingID == "" {
-				notice.OutstandingID = taskTraceActivityItem(comment.Comment)
-			}
+	references, loaded := index[notice.TaskID]
+	if !loaded {
+		var comments []*TaskComment
+		if err := s.Cols("id", "comment").Where("task_id = ?", notice.TaskID).Find(&comments); err != nil {
 			return
 		}
+		references = make(map[string]taskTraceTeamNoticeComment, len(comments))
+		for _, comment := range comments {
+			if marker, ok := taskTraceTeamReadMarker(comment.Comment); ok {
+				references[marker.ID] = taskTraceTeamNoticeComment{
+					id:   comment.ID,
+					item: taskTraceActivityItem(comment.Comment),
+				}
+			}
+		}
+		index[notice.TaskID] = references
 	}
+	found := references[notice.SharedCommentID]
+	notice.CommentID = found.id
+	if notice.OutstandingID == "" {
+		notice.OutstandingID = found.item
+	}
+}
+
+func taskTraceTeamResolveNotificationTarget(s *xorm.Session, binding *TaskTraceTeamBinding, notice *TaskTraceTeamNotification) {
+	taskTraceTeamNoticeIndex{}.resolve(s, binding, notice)
 }
 
 func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, username string) []TaskTraceTeamNotification {
@@ -4128,6 +4139,7 @@ func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, 
 	read, _ := taskTraceTeamLoadNotificationReads(binding, username)
 	history, _ := taskTraceNotificationHistoryLoad(username)
 	result := []TaskTraceTeamNotification{}
+	targets := taskTraceTeamNoticeIndex{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
 			continue
@@ -4139,7 +4151,7 @@ func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, 
 			}
 			notice.Read = read[notice.ID] || history.ReadEvents[notice.ID]
 			notice.Avatar = taskTraceTeamSafeAvatar(notice.Avatar)
-			taskTraceTeamResolveNotificationTarget(s, binding, &notice)
+			targets.resolve(s, binding, &notice)
 			if taskTraceTeamNoticeVisible(binding, &notice) {
 				result = append(result, notice)
 			}

@@ -36,13 +36,14 @@ func TestTaskTraceTeamProgressNotificationUsesEditorOnly(t *testing.T) {
 	previous := TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{{NodeID: "root"}}}
 	comment := TaskTraceTeamComment{ID: "correction", Author: "user2", Body: taskTraceEditedProgressBody()}
 	current := TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{{NodeID: "root", Comments: []TaskTraceTeamComment{comment}}}}
-	change := taskTraceTeamLatestProgressChange(&previous, current, "USER1")
-	require.NotNil(t, change)
+	changes := taskTraceTeamProgressChanges(&previous, current, "USER1")
+	require.Len(t, changes, 1)
+	change := &changes[0]
 	require.Equal(t, comment, change.Comment)
 	for _, passive := range []string{"user2", "user3"} {
-		require.Nil(t, taskTraceTeamLatestProgressChange(&previous, current, passive))
+		require.Nil(t, taskTraceTeamProgressChanges(&previous, current, passive))
 	}
-	require.Nil(t, taskTraceTeamLatestProgressChange(&current, current, "user1"))
+	require.Nil(t, taskTraceTeamProgressChanges(&current, current, "user1"))
 }
 
 func TestTaskTraceTeamProgressNotificationSyncEditor(t *testing.T) {

@@ -3636,6 +3636,314 @@ def test_concurrent_item_moves(server):
                 exchange(late, writer, owner)
 
 
+def test_parallel_reorder_undo(server):
+    """Two disjoint drags and a third writer's edit survive either publication order."""
+    def reorder(peer, key, before, undo=False):
+        peer.request("POST", f"/tasks/{peer.task_id}/outstanding/move",
+                     dict(item_id=key, target_task_id=peer.task_id, before_item_id=before), undo=undo)
+
+    def verify(peers, expected):
+        for peer in peers:
+            text = peer.current_list()["comment"]
+            check(re.findall(r'data-id="([^"]+)"', text) == list(expected), "lost a reorder on " + peer.name)
+            check(text.count("item-third") == 1, "reorder overwrote an independent edit")
+
+    for reverse in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, other = peers
+            owner.post(checklist(*(item(key, "item-" + key) for key in "abcdefg")))
+            exchange(*peers)
+            reorder(owner, "b", "a", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            reorder(writer, "e", "d")
+            other.replace_list("item-c", "item-third")
+            for peer in reversed(peers) if reverse else peers:
+                peer.sync()
+            exchange(*peers)
+            verify(peers, "bacedfg")
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            for _ in range(2):
+                exchange(*peers)
+                verify(peers, "abcedfg")
+
+
+def test_undo_unpublished_transfer_after_edit(server):
+    """A remaining activity at an intermediate stop must keep the item's visibility rules."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, limited = peers
+        image = pixel((27, 89, 88))
+        owner.post(checklist(item("entry", "Private title", "Private note" + owner.upload(image))))
+        owner.sync()
+        change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+        exchange(*peers)
+        root, child = writer.task_id, node_id(writer, "child")
+        transfer(writer, root, child, undo=True)
+        step = writer.request("GET", "/tasktrace/undo")["id"]
+        writer.task_id = child
+        writer.replace_list("Private note", "Another private edit")
+        writer.task_id = root
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        for _ in range(2):
+            exchange(*peers)
+            for peer in (writer, owner):
+                entry, = task_entries(peer, peer.task_id)
+                check("Another private edit" in entry, "undo lost an edit")
+                peer.check_image(entry, image)
+                check(not task_entries(peer, node_id(peer, "child")), "left a duplicate")
+            for key in ("root", "child"):
+                task = node_id(limited, key)
+                rows = limited.request("GET", f"/tasks/{task}/comments?per_page=100")["items"]
+                check(not any("private" in row["comment"].lower() for row in rows), "hidden history became visible")
+                check(not limited.request("GET", f"/tasks/{task}").get("attachments"), "hidden image became visible")
+
+
+def test_undo_transfer_after_sync(server):
+    """Undo a transfer after new source, destination and moved-item edits, including an image."""
+    image = pixel((13, 110, 45))
+    for empty in (False, True):
+        with clients(server, "bob") as peers:
+            owner, writer = peers
+            source, target = owner.task_id, node_id(owner, "child")
+            entry = item("entry", "Entry", "Note")
+            owner.post(checklist(entry) if empty else checklist(entry, item("keep", "Keep")))
+            if not empty:
+                owner.request("POST", f"/tasks/{target}/comments", {"comment": checklist(item("n", "Neighbor"))})
+            exchange(*peers)
+            transfer(owner, source, target, undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            exchange(*peers)
+            if empty:
+                writer.post(checklist(item("extra", "Source update")))
+            else:
+                writer.replace_list("Keep", "Source update")
+            writer.task_id = node_id(writer, "child")
+            if empty:
+                writer.replace_list("</ul>", item("newrow", "Destination update") + "</ul>")
+            else:
+                writer.replace_list("Neighbor", "Destination update")
+            writer.replace_list("Note", "Edited" + writer.upload(image))
+            writer.task_id = node_id(writer, "root")
+            exchange(*peers)
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    moved, = task_entries(peer, peer.task_id)
+                    check("Edited" in moved and "Source update" in peer.current_list()["comment"], "lost source edit")
+                    peer.check_image(moved, image)
+                    child = node_id(peer, "child")
+                    check(not task_entries(peer, child), "undo left a duplicate")
+                    rows = peer.request("GET", f"/tasks/{child}/comments?per_page=100")["items"]
+                    check(any(CHECKLIST in r["comment"] and "Destination update" in r["comment"] for r in rows),
+                          "undo overwrote a destination edit")
+
+
+def test_import_after_owner_reparent(server):
+    """Late imports should not assemble a cycle from separate edits in two valid trees."""
+    def expect_parent(peer, node, expected):
+        task = peer.request("GET", f"/tasks/{node_id(peer, node)}")
+        parents = [row["id"] for row in (task["related_tasks"] or {}).get("parenttask", [])]
+        check(parents == [node_id(peer, expected)], f"{peer.name}: wrong parent for {node}")
+
+    with clients(server, "bob", "carol") as peers:
+        owner, member, recipient = peers
+        first = node_id(owner, "child")
+        second = owner.task("Second", first)
+        exchange(*peers)
+        mapping = owner.state["bindings"][0]["node_tasks"]
+        branch, = [key for key, value in mapping.items() if value == second]
+
+        # The owner swaps root -> first -> second to root -> second -> first.
+        # Separate the edits by database seconds to interleave the item clocks.
+        move_tree(owner, second, owner.task_id)
+        move_tree(owner, first, second)
+        time.sleep(1.05 - time.time() % 1)
+        member.request("PATCH", f"/tasks/{node_id(member, branch)}", {"is_favorite": True})
+        member.sync()
+        time.sleep(1.05 - time.time() % 1)
+        owner.request("PATCH", f"/tasks/{first}", {"title": "Renamed first"})
+        owner.sync()
+
+        fresh = Peer(server, recipient.root / "new-device", recipient.name)
+        try:
+            fresh.start()
+            fresh.project = fresh.request("POST", "/projects", {"title": "Late import"})["id"]
+            fresh.import_from(owner)
+            exchange(owner, member, fresh)
+            expect_parent(fresh, branch, "root")
+            expect_parent(fresh, "child", branch)
+            expect_parent(member, "child", "root")
+            expect_parent(member, branch, "child")
+            for peer in (owner, member, fresh):
+                task = peer.request("GET", f"/tasks/{node_id(peer, 'child')}")
+                check(task["title"] == "Renamed first", "lost a content edit during the move")
+        finally:
+            fresh.stop()
+
+
+def test_partial_review_restart(server):
+    """Keep independent choices after a restart and retire only the fields another reviewer resolved."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, other = peers
+        owner.post(checklist(item("one", "Initial", "Keep")))
+        exchange(*peers)
+        for writer, status, progress_value in ((owner, "hold", 0.4), (member, "doing", 0.7)):
+            change_task(writer, title="Title " + writer.name, description=f"<p>{writer.name}</p>",
+                        status=status, percent_done=progress_value)
+            writer.replace_list("Initial", "Entry " + writer.name)
+        owner.sync()
+        decisions = {}
+        for reader in (member, other, owner):
+            result = reader.sync(conflicts=5)
+            decisions[reader] = {entry["field"]: entry for entry in result["conflicts"]}
+        pending = set(decisions[owner])
+        for reviewer, field, selected in (
+            (owner, "title", "Title bob"),
+            (member, "description", "<p>alice</p>"),
+            (other, "status", "doing"),
+            (owner, "percent_done", "0.4"),
+            (member, "outstanding:one", "Entry bob"),
+        ):
+            reviewer.stop()
+            reviewer.start()
+            row = decisions[reviewer][field]
+            value, = [opt["value"] for opt in row["options"] if selected in opt["value"]]
+            decision = dict(share_id=row["share_id"], resolutions=[dict(conflict_id=row["id"], value=value)])
+            result = reviewer.request("POST", RESOLVE, decision, status=201)
+            pending.remove(field)
+            for source in (result, result["bindings"][0], reviewer.state["bindings"][0]):
+                current = {entry["field"] for entry in source.get("conflicts", [])}
+                check(current == pending, f"{reviewer.name}: expected {pending} after {field}, got {current}")
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, title="Title bob", description="<p>alice</p>", status="doing", percent_done=0.4)
+                text = peer.current_list()["comment"]
+                check(text.count("Entry bob") == text.count("Keep") == 1, "shared item lost or duplicated")
+
+
+def test_task_changes_before_receiving_resolution(server):
+    """Editing the selected version back to the original value is still an intentional edit."""
+    for resolve_another in (False, True):
+        with clients(server, "bob") as peers:
+            owner, member = peers
+            change_task(owner, title="Owner", status="hold", percent_done=0.4, description="First")
+            change_task(member, title="Member", status="doing", percent_done=0.8, description="Second")
+            owner.sync()
+            pending = member.sync(conflicts=4)["conflicts"]
+            conflicts = owner.sync(conflicts=4)["conflicts"]
+            choices = []
+            for conflict in conflicts:
+                if resolve_another and conflict["field"] == "description":
+                    continue
+                selected, = [opt["value"] for opt in conflict["options"] if opt["author"] == member.name]
+                choices.append(dict(conflict_id=conflict["id"], value=selected))
+            owner.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+            change_task(member, title="Shared", status="to-do", percent_done=0)
+            if resolve_another:
+                row, = [c for c in pending if c["field"] == "description"]
+                choice = dict(conflict_id=row["id"], value="Second")
+                member.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]), status=201)
+            member.stop()
+            member.start()
+            owner.sync()
+            member.sync()
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, title="Shared", status="to-do", percent_done=0, description="Second")
+
+
+def test_notice_batch(server):
+    """Every saved entry in one offline batch has its own stable, local target."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+        for peer in (owner, writer):
+            peer.post(progress(peer.name, "First report"))
+            peer.post(progress(peer.name, "Second report").replace("2026-12-10", "2026-12-11"))
+            peer.request("POST", f"/tasks/{node_id(peer, 'child')}/comments",
+                         {"comment": progress(peer.name, "Child report")})
+        owner.post(checklist(item("a", "One"), item("b", "Two")))
+        exchange(*peers)
+        reader_ids = set()
+        for peer, expected in ((owner, 3), (writer, 5), (reader, 8)):
+            notices = peer.sync()["notifications"]
+            ids = {notice["id"] for notice in notices}
+            if peer is reader:
+                reader_ids = ids
+            check(len(ids) == len(notices) == expected, f"{peer.name}: missing or duplicate batch notifications")
+            check(sum(n["node_id"] == "child" for n in notices) == (2 if peer is reader else 1),
+                  "parent notification masked a child update")
+            targets = set()
+            for notice in notices:
+                task = node_id(peer, notice["node_id"])
+                check(notice["actor"] != peer.name and notice.get("task_id") == task, "incorrect task or sender")
+                comment = notice.get("comment_id")
+                check(comment, "unresolved activity")
+                rows = peer.request("GET", f"/tasks/{task}/comments?per_page=100")["items"]
+                row, = [row for row in rows if row["id"] == comment]
+                if notice.get("outstanding_id"):
+                    check('data-item-id="' + notice["outstanding_id"] + '"' in row["comment"], "wrong item")
+                else:
+                    check("report" in row["comment"], "incorrect report")
+                targets.add((task, comment))
+            check(len(targets) == expected, "multiple notices point to the same saved entry")
+            peer.stop()
+            peer.start()
+            current = peer.sync()["notifications"]
+            check(len(current) == expected and {n["id"] for n in current} == ids, "batch changed on restart")
+
+        # A revision on another member's progress belongs to the editor.
+        owner.post(progress(writer.name, "Edited report", owner.name))
+        exchange(*peers)
+        fresh, = [n for n in reader.sync()["notifications"] if n["id"] not in reader_ids]
+        check(fresh["actor"] == owner.name and fresh["comment_id"], "correction lost editor or target")
+
+
+def test_notice_retry(server):
+    """Failure to write one inbox never replays notifications to the others."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+        blocked = owner.folder / "notifications" / reader.name
+        blocked.parent.mkdir(exist_ok=True)
+        blocked.write_text("simulate temporary inbox outage", encoding="utf8")
+        owner.post(progress(owner.name, "Pending"))
+        owner.request("POST", f"/tasks/{node_id(owner, 'child')}/comments", {"comment": "<p>Private</p>"})
+        owner.sync()
+        sent = writer.sync()["notifications"]
+        check(len(sent) == 2, "working inbox missed updates")
+        writer.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+        owner.stop()
+        blocked.unlink()
+        change_access(owner, reader, "child", False, readable=False)
+        owner.start()
+        exchange(*peers)
+        pending, = reader.sync()["notifications"]
+        check(pending["node_id"] == "root" and pending.get("comment_id"), "retry did not check live access")
+        check(not list((owner.folder / "notifications" / writer.name).glob("*.json")), "successful inbox retried")
+        change_access(owner, reader, "child", True)
+        exchange(*peers)
+        check([n["id"] for n in reader.sync()["notifications"]] == [pending["id"]], "stale retry survived revocation")
+
+
+def test_notice_during_resolution(server):
+    """Resolving a conflict also publishes comments saved since the conflict opened."""
+    with clients(server, "bob") as (owner, writer):
+        conflict = competing_titles(owner, writer)
+        writer.post(progress(writer.name, "Report during review"))
+        resolve_choice(writer, conflict, "Second title")
+        exchange(owner, writer)
+        notice, = owner.sync()["notifications"]
+        check(notice["actor"] == writer.name and notice.get("comment_id"), "resolution swallowed a report")
+        writer.request("PUT", "/tasktrace/team/configure", {"share_id": owner.share, "notify": False})
+        writer.post(progress(writer.name, "Silent update"))
+        exchange(owner, writer)
+        writer.request("PUT", "/tasktrace/team/configure", {"share_id": owner.share, "notify": True})
+        writer.post("<p>Next update</p>")
+        exchange(owner, writer)
+        others = [n for n in owner.sync()["notifications"] if n["id"] != notice["id"]]
+        check(len(others) == 1 and others[0].get("comment_id"), "turning on notices replayed muted reports")
+
+
 def test_reorder_and_undo_move(server):
     with clients(server, "bob", "carol") as peers:
         owner, writer, other = peers
@@ -5382,6 +5690,15 @@ def main():
         test_move_permissions,
         test_move_and_edit,
         test_concurrent_item_moves,
+        test_parallel_reorder_undo,
+        test_undo_unpublished_transfer_after_edit,
+        test_undo_transfer_after_sync,
+        test_import_after_owner_reparent,
+        test_partial_review_restart,
+        test_task_changes_before_receiving_resolution,
+        test_notice_batch,
+        test_notice_retry,
+        test_notice_during_resolution,
         test_reorder_and_undo_move,
         test_moved_item_conflict,
         test_move_image_round_trip,
