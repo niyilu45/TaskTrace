@@ -39,7 +39,7 @@ func (errTaskTraceStaleResolution) HTTPError() web.HTTPError {
 // withdrawn an option while the dialog was open, without changing manifest.Base.
 // Check the reviewed field values again under the same share lock as the write.
 // Unrelated fields, new comments and attachment preview URLs must not block it.
-func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, planned []taskTraceTeamResolutionRecord, local TaskTraceTeamSnapshot, snapshots []TaskTraceTeamSnapshot) error {
+func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, planned []taskTraceTeamResolutionRecord, local TaskTraceTeamSnapshot, snapshots []TaskTraceTeamSnapshot, previous map[string]taskTraceTeamResolutionRecord) error {
 	states := taskTraceTeamTaskStatesFromSnapshots(binding, manifest, snapshots)
 	for i := range snapshots {
 		if snapshots[i].DeviceID == local.DeviceID && strings.EqualFold(snapshots[i].Actor, local.Actor) {
@@ -49,7 +49,8 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 	}
 	current := taskTraceTeamAcknowledgeSnapshots(snapshots, manifest)
 	current = taskTraceTeamFilterSnapshotsPermissions(current, binding, manifest)
-	for _, record := range planned {
+	for i := range planned {
+		record := &planned[i]
 		if states[record.NodeID].Deleted || record.unseenEdit(local) {
 			return errTaskTraceStaleResolution{}
 		}
@@ -63,6 +64,50 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 		if !slices.Equal(versions, record.Compared) {
 			return errTaskTraceStaleResolution{}
 		}
+		record.rememberReviewedDevices(previous[key], current)
 	}
 	return nil
+}
+
+// Bind a reviewed change to its author, device, before/after values and the
+// previous decision that the device had already read. The same text entered
+// by another member or deliberately re-entered later is a distinct edit.
+func (record taskTraceTeamResolutionRecord) deviceReceipt(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask) (key, fingerprint string) {
+	key, fingerprint = taskTraceTeamFieldReceipt(snapshot, task, record.Field)
+	ack := snapshot.ResolutionAcks[record.NodeID+":"+record.Field]
+	return key, taskTraceTeamVersion(ack + "\x00" + fingerprint)
+}
+
+func (record taskTraceTeamResolutionRecord) reviewed(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, value string) bool {
+	if record.ReviewedDevices == nil {
+		// Older decisions only recorded the set of compared values.
+		return slices.Contains(record.Compared, taskTraceTeamVersion(value))
+	}
+	key, fingerprint := record.deviceReceipt(snapshot, task)
+	return record.ReviewedDevices[key] == fingerprint
+}
+
+// Only the newest decision per field is stored. Keep at most one receipt per
+// published device, including a device still waiting for an earlier decision.
+// Never add a stale device's value to the new dialog's set of reviewed choices.
+func (record *taskTraceTeamResolutionRecord) rememberReviewedDevices(previous taskTraceTeamResolutionRecord, snapshots []TaskTraceTeamSnapshot) {
+	record.ReviewedDevices = map[string]string{}
+	fieldKey := record.NodeID + ":" + record.Field
+	for _, snapshot := range snapshots {
+		task, ok := taskTraceTeamTaskMap(snapshot)[record.NodeID]
+		if !ok {
+			continue
+		}
+		key, fingerprint := record.deviceReceipt(snapshot, task)
+		if previous.ID != "" && snapshot.ResolutionAcks[fieldKey] != previous.ID {
+			if previous.ReviewedDevices[key] == fingerprint {
+				record.ReviewedDevices[key] = fingerprint
+			}
+			continue
+		}
+		value := taskTraceTeamCanonicalFieldValue(task, record.Field, taskTraceTeamFieldValue(task, record.Field))
+		if slices.Contains(record.Compared, taskTraceTeamVersion(value)) {
+			record.ReviewedDevices[key] = fingerprint
+		}
+	}
 }

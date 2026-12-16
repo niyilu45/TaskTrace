@@ -43,6 +43,18 @@ internal sealed partial class FloatingWindow {
             if(ReadFloatingTeamMarker((string)DailyHistory(notes).Single()["comment"]).id!="combined")
                 throw new Exception("Saving the reviewed day resurrected its source branches");
         }
+        const string empty="tasktrace-empty-day-v1";
+        var firstSaves=new List<Dictionary<string,object>>{
+            ProgressTestRecord(1,day,"member","Z","",empty,time),
+            ProgressTestRecord(2,day,"member","A","",empty,time),
+            ProgressTestRecord(3,day,"other","B","",empty,time)
+        };
+        var displayed=DailyHistory(firstSaves);
+        var firstDay=displayed.Single(row=>row is ConcurrentProgress);
+        if(displayed.Count!=2 || ProgressBody((string)firstDay["comment"])!="<p>A</p><p>Z</p>" ||
+            ProgressBaseVersion(firstDay)!=CommentDigest((string)firstSaves[0]["comment"]))
+            throw new Exception("The shared empty day lost a first save or combined different authors");
+
         var left=ProgressTestRecord(8,day,"member","left","","missing",time);
         var right=ProgressTestRecord(7,day,"member","right","","missing",time);
         var history=new List<Dictionary<string,object>>{left,right};

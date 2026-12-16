@@ -1,0 +1,262 @@
+// Vikunja is a to-do list application to facilitate your life.
+// Copyright 2018-present Vikunja and contributors. All rights reserved.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package models
+
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/net/html"
+)
+
+// An ordinary discussion is edited in place by its author or the owner.
+// Track only actual changes since publication, never the receiving device's
+// local row ID, attachment URLs, clock or the number of polls.
+type taskTraceDiscussionEdits map[string]uint64
+
+func (edits taskTraceDiscussionEdits) next(device string) taskTraceDiscussionEdits {
+	if device == "" {
+		return edits
+	}
+	next := make(taskTraceDiscussionEdits, len(edits)+1)
+	maps.Copy(next, edits)
+	next[device]++
+	return next
+}
+
+func (edits taskTraceDiscussionEdits) includes(other taskTraceDiscussionEdits) bool {
+	for device, counter := range other {
+		if edits[device] < counter {
+			return false
+		}
+	}
+	return true
+}
+
+func taskTraceDiscussionBody(body string) bool {
+	if taskTraceActivityItem(body) != "" || taskTraceTeamIsOutstanding(body) {
+		return false
+	}
+	_, date := taskTraceProgressVersionHeading(body)
+	return date == ""
+}
+
+// Report an edit reverted before publication. The later SQLite timestamp
+// must not supersede a remote edit or deletion of the unchanged original.
+func (row *TaskTraceTeamComment) trackDiscussionChange(old TaskTraceTeamComment, files, priorFiles []TaskTraceTeamAttachment, device string, now time.Time) bool {
+	changed := row.Body != old.Body && taskTraceTeamCanonicalAttachmentPaths(row.Body, files) != taskTraceTeamCanonicalAttachmentPaths(old.Body, priorFiles)
+	if !changed && !old.Updated.IsZero() {
+		reverted := row.Updated.After(old.Updated)
+		row.Updated = old.Updated
+		return reverted
+	}
+	if changed && taskTraceDiscussionBody(row.Body) && taskTraceDiscussionBody(old.Body) {
+		row.Edits = old.Edits.next(device)
+	}
+	if changed && !row.Updated.After(old.Updated) {
+		row.Updated = taskTraceNextCommentTime(old.Updated, now)
+	}
+	return false
+}
+
+// Use the same observed event time when applying the merge to SQLite.
+func (projection taskTraceTeamCommentProjection) eventTime(id string, stored time.Time) time.Time {
+	if prior, ok := projection.revertedTimes[id]; ok {
+		return prior
+	}
+	return stored
+}
+
+type taskTraceDiscussionHeads []TaskTraceTeamComment
+
+// Keep only independent edits. In particular, a stale third device may still
+// carry one side of an edit that two other devices already combined.
+func (heads taskTraceDiscussionHeads) add(change TaskTraceTeamComment) taskTraceDiscussionHeads {
+	for i, head := range heads {
+		if head.Edits.includes(change.Edits) {
+			if change.Edits.includes(head.Edits) && taskTraceTeamCommentEventSupersedes(change, head) {
+				heads[i] = change
+			}
+			return heads
+		}
+	}
+	heads = slices.DeleteFunc(heads, func(head TaskTraceTeamComment) bool {
+		return change.Edits.includes(head.Edits)
+	})
+	return append(heads, change)
+}
+
+// A legacy peer cannot supply a revision vector. Its newer publication
+// can still be distinguished from this device's unsent edit when both
+// started after the same last observed version. Do not infer concurrency
+// from an old copy, or when this device only received an update.
+func (heads taskTraceDiscussionHeads) withLegacy(base, remote TaskTraceTeamComment, device string) (taskTraceDiscussionHeads, bool) {
+	if device == "" || base.Deleted || !remote.Updated.After(base.Updated) ||
+		remote.Body == base.Body || !taskTraceDiscussionBody(base.Body) ||
+		(!remote.Deleted && !taskTraceDiscussionBody(remote.Body)) {
+		return heads, false
+	}
+	for _, head := range heads {
+		if head.Edits[device] > base.Edits[device] && head.Edits.includes(base.Edits) {
+			remote.Edits = base.Edits.next("legacy")
+			return heads.add(remote), true
+		}
+	}
+	return heads, false
+}
+
+func (heads taskTraceDiscussionHeads) merge(latest, base TaskTraceTeamComment) TaskTraceTeamComment {
+	// Unversioned writers retain their prior timestamp-based ordering.
+	if len(heads) < 2 || len(latest.Edits) == 0 {
+		return latest
+	}
+	// File enumeration order and local attachment IDs differ across PCs.
+	sort.Slice(heads, func(i, j int) bool {
+		a, _ := json.Marshal(heads[i].Edits)
+		b, _ := json.Marshal(heads[j].Edits)
+		return string(a) < string(b)
+	})
+	result := latest
+	result.Edits = taskTraceDiscussionEdits{}
+	// Advance past all input clocks, including an offline client ahead of us.
+	result.Updated = latest.Updated.Truncate(time.Second).Add(time.Second)
+	bodies := make([]string, 0, len(heads))
+	for _, head := range heads {
+		for device, version := range head.Edits {
+			result.Edits[device] = max(result.Edits[device], version)
+		}
+		if head.Deleted {
+			result.Deleted = true
+		}
+		if !head.Edits.includes(base.Edits) || base.Deleted {
+			base = TaskTraceTeamComment{}
+		}
+		body := taskTraceTeamCommentContent(head.Body)
+		if !slices.Contains(bodies, body) {
+			bodies = append(bodies, body)
+		}
+	}
+	// Do not recreate an explicitly removed discussion from a concurrent
+	// offline edit. An intentional undo receives a new revision.
+	if result.Deleted {
+		result.Body = ""
+		return result
+	}
+	merged := taskTraceCombineDiscussion(taskTraceTeamCommentContent(base.Body), bodies)
+	result.Body = taskTraceTeamAddMarker(merged, result.ID, result.Author)
+	return result
+}
+
+// Only split complete top-level elements. A table, list or formatted
+// paragraph is indivisible. Never splice raw HTML at a byte offset.
+func taskTraceDiscussionBlocks(body string) ([]string, bool) {
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return nil, false
+	}
+	var container *html.Node
+	taskTraceWalk(doc, func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "body" {
+			container = n
+		}
+	})
+	if container == nil {
+		return nil, false
+	}
+	var blocks []string
+	for n := container.FirstChild; n != nil; n = n.NextSibling {
+		if n.Type == html.TextNode && strings.TrimSpace(n.Data) == "" {
+			continue
+		}
+		if n.Type != html.ElementNode {
+			return nil, false
+		}
+		var block strings.Builder
+		if html.Render(&block, n) != nil {
+			return nil, false
+		}
+		blocks = append(blocks, block.String())
+	}
+	return blocks, len(blocks) > 0
+}
+
+type taskTraceDiscussionChange struct {
+	start, end  int
+	replacement []string
+}
+
+func taskTraceChangedBlocks(base, blocks []string) taskTraceDiscussionChange {
+	first, last, tail := 0, len(base), len(blocks)
+	for first < last && first < tail && base[first] == blocks[first] {
+		first++
+	}
+	for last > first && tail > first && base[last-1] == blocks[tail-1] {
+		last--
+		tail--
+	}
+	return taskTraceDiscussionChange{first, last, blocks[first:tail]}
+}
+
+func taskTraceCombineDiscussion(original string, bodies []string) string {
+	if len(bodies) == 1 {
+		return bodies[0]
+	}
+	base, valid := taskTraceDiscussionBlocks(original)
+	var changes []taskTraceDiscussionChange
+	var alternatives [][]string
+	for _, body := range bodies {
+		blocks, ok := taskTraceDiscussionBlocks(body)
+		if !ok {
+			return strings.Join(bodies, "<br>")
+		}
+		alternatives = append(alternatives, blocks)
+		if valid && !slices.Equal(base, blocks) {
+			changes = append(changes, taskTraceChangedBlocks(base, blocks))
+		}
+	}
+	// If there is no known common body, preserve the different paragraphs
+	// from each writer once, in a stable order.
+	if !valid || len(changes) == 0 {
+		return taskTraceMarkdownMergeBlocks(alternatives, true)
+	}
+	sort.SliceStable(changes, func(i, j int) bool {
+		if changes[i].start == changes[j].start {
+			return changes[i].end < changes[j].end
+		}
+		return changes[i].start < changes[j].start
+	})
+	start := 0
+	var result []string
+	for _, change := range changes {
+		if change.start < start {
+			return taskTraceMarkdownMergeBlocks(alternatives, true)
+		}
+		result = append(result, base[start:change.start]...)
+		result = append(result, change.replacement...)
+		start = change.end
+	}
+	result = append(result, base[start:]...)
+	if len(result) == 0 {
+		// Complementary removals must not leave only an invisible marker.
+		return taskTraceMarkdownMergeBlocks(alternatives, true)
+	}
+	return strings.Join(result, "")
+}

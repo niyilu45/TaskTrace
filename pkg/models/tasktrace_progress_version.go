@@ -138,5 +138,55 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 	if !tc.matchesCommentDigest(previous) || !index.reviewed(submitted, heads) {
 		return errTaskTraceCommentConflict{}
 	}
+	// An offline first save cannot name a real parent. Only a guarded write
+	// against a genuinely empty day may claim this origin. Imported history,
+	// local saves and older unguarded revisions keep their existing semantics.
+	if len(matching) == 0 && tc.ExpectedCommentSHA256 != "" && taskTraceTeamEnabled() &&
+		len(taskTraceParentVersions(submitted)) == 0 && strings.TrimSpace(taskTraceAttribute(submitted, "data-tasktrace-merged")) == "" {
+		marker, marked := taskTraceTeamReadMarker(tc.Comment)
+		if !marked || strings.HasPrefix(marker.ID, "local-progress-") {
+			return nil
+		}
+		shared, err := taskTraceCommentOnTeamTask(s, tc.TaskID)
+		if err != nil {
+			return err
+		}
+		if shared {
+			tc.Comment = taskTraceFirstProgressOrigin(tc.Comment)
+		}
+	}
 	return nil
+}
+
+// Lineage is scoped to a task, date and author. A missing parent is already
+// understood by the web, floating and export readers. Change only the opening
+// tag so image markup, whitespace, references and the retry ID stay intact.
+func taskTraceFirstProgressOrigin(body string) string {
+	const attr = "data-tasktrace-team-merged"
+	const origin = "tasktrace-empty-day-v1"
+	z := html.NewTokenizer(strings.NewReader(body))
+	offset := 0
+	for {
+		kind := z.Next()
+		if kind == html.ErrorToken {
+			return body
+		}
+		start := offset
+		offset += len(z.Raw())
+		if kind != html.StartTagToken {
+			continue
+		}
+		token := z.Token()
+		if token.Data != "h3" {
+			continue
+		}
+		for i, a := range token.Attr {
+			if a.Key == attr {
+				token.Attr[i].Val = origin
+				return body[:start] + token.String() + body[offset:]
+			}
+		}
+		token.Attr = append(token.Attr, html.Attribute{Key: attr, Val: origin})
+		return body[:start] + token.String() + body[offset:]
+	}
 }

@@ -550,6 +550,308 @@ def test_same_account_discussions(server):
             second.stop()
 
 
+def test_offline_comment_revert(server):
+    """A temporary edit reverted before sync must not overrule a newer remote change."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+
+        def edit(peer, index, text):
+            row, = [r for r in peer.rows() if index in r["comment"]]
+            peer.request("PUT", f'{peer.comments}/{row["id"]}', {"comment": f"<p>{index} {text}</p>"},
+                         previous=row["comment"])
+
+        writer.post("<p>ONE original</p>")
+        writer.post("<p>TWO original</p>")
+        exchange(*peers)
+        edit(owner, "ONE", "newer")
+        row, = [r for r in owner.rows() if "TWO" in r["comment"]]
+        owner.request("DELETE", f'{owner.comments}/{row["id"]}', previous=row["comment"])
+        owner.sync()
+        # Advance past both the SQLite second and the monotonic event time.
+        time.sleep(2.1)
+        for index in ("ONE", "TWO"):
+            edit(writer, index, "temporary")
+            edit(writer, index, "original")
+        writer.sync()
+        exchange(writer, reader, owner)
+        for peer in peers:
+            text, = peer.history()
+            check("ONE newer" in text, f"{peer.name}: local no-op reversed a remote edit")
+
+
+def test_concurrent_discussion_edits(server):
+    """Author and owner modify one discussion before either receives the other edit."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+
+        def edit(peer, text):
+            row, = peer.rows()
+            peer.request("PUT", f'{peer.comments}/{row["id"]}', {"comment": text}, previous=row["comment"])
+
+        def read(peer):
+            row, = peer.rows()
+            return row["comment"].split("<!--tasktrace-team:", 1)[0]
+
+        writer.post("<p>Old first</p><p>Old second</p>")
+        exchange(*peers)
+        edit(owner, "<p>New first</p><p>Old second</p>")
+        edit(writer, "<p>Old first</p><p>New second</p>")
+        writer.stop()
+        writer.start()
+        exchange(owner, writer)
+        exchange(*peers)
+        for peer in peers:
+            check(read(peer) == "<p>New first</p><p>New second</p>", "lost an independent paragraph")
+
+        edit(owner, "<p>Owner edit</p>")
+        edit(writer, "<p>Writer edit</p>")
+        writer.sync()
+        owner.sync()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                body = read(peer)
+                check(body == read(reader) and body.count("Owner edit") == body.count("Writer edit") == 1,
+                      f"{peer.name}: overlapping edit lost or duplicated")
+        edit(writer, "<p>Reviewed</p>")
+        exchange(*peers)
+        for peer in peers:
+            check(read(peer) == "<p>Reviewed</p>", "stale discussion came back")
+
+        # A late deletion still applies to the single original discussion.
+        row, = owner.rows()
+        owner.request("DELETE", f'{owner.comments}/{row["id"]}', previous=row["comment"], undo=True)
+        undo_id = owner.request("GET", "/tasktrace/undo")["id"]
+        edit(writer, "<p>Still offline</p>")
+        exchange(*peers)
+        for peer in peers:
+            check(not peer.rows(), "concurrent offline edit undid a deletion")
+        owner.request("POST", "/tasktrace/undo", {"id": undo_id})
+        exchange(*peers)
+        for peer in peers:
+            check(read(peer) == "<p>Reviewed</p>", "intentional undo did not restore the discussion")
+
+
+def test_concurrent_first_daily_revisions(server):
+    """Two offline devices start the same author's day with no prior comment."""
+    with clients(server, "bob") as (owner, first):
+        second = Peer(server, first.root / "second-device", first.name)
+        try:
+            second.start()
+            second.project = second.request("POST", "/projects", {"title": "Second device"})["id"]
+            second.import_from(owner)
+            second.sync()
+            check(second.state["device_id"] != first.state["device_id"], "test needs two device IDs")
+            peers = (owner, first, second)
+
+            def save(peer, key, text, parents="", previous="", status=201, undo=False):
+                meta = {"id": key, "author": first.name}
+                marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+                attr = f' data-tasktrace-team-merged="{parents}"' if parents else ""
+                body = f'<h3{attr}>每日进展 · 2026-12-16</h3><p>{text}</p><!--tasktrace-team:{marker}-->'
+                return peer.request("POST", peer.comments, {"comment": body},
+                                    previous=previous, status=status, undo=undo)
+
+            def markdown(peer):
+                return peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+
+            def check_both():
+                for peer in peers:
+                    result = markdown(peer)
+                    check(len(peer.rows()) == 2 and result.count("A-FIRST") == result.count("Z-FIRST") == 1,
+                          f"{peer.name}: missing or duplicated a first contribution")
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a = pool.submit(save, first, "aaa", "A-FIRST")
+                b = pool.submit(save, second, "zzz", "Z-FIRST")
+                left, right = a.result(), b.result()
+            check(left["id"] == save(first, "aaa", "A-FIRST")["id"], "first save retry duplicated a row")
+            check(right["id"] == save(second, "zzz", "Z-FIRST")["id"], "second save retry duplicated a row")
+            exchange(*peers)
+            check_both()
+
+            heads = [(row, "aaa" if "A-FIRST" in row["comment"] else "zzz") for row in first.rows()]
+            primary, key = max(heads, key=lambda pair: (datetime.fromisoformat(
+                pair[0]["created"].replace("Z", "+00:00")).timestamp(), pair[1]))
+            save(first, "stale", "STALE", key, primary["comment"], 409)
+            save(first, "both", "REVIEWED", "aaa,zzz", primary["comment"], undo=True)
+            step = first.request("GET", "/tasktrace/undo")["id"]
+            exchange(*peers)
+            for peer in peers:
+                result = markdown(peer)
+                check(result.count("REVIEWED") == 1 and "A-FIRST" not in result and "Z-FIRST" not in result,
+                      f"{peer.name}: reviewed day still displays old revisions")
+            first.request("POST", "/tasktrace/undo", {"id": step})
+            exchange(*peers)
+            check_both()
+        finally:
+            second.stop()
+
+
+def test_item_edit_before_receiving_resolution(server):
+    """Only edits made since a reviewed local row should compete with a decision."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("one", "Original", "Old note"), item("keep", "Unrelated")))
+        exchange(*peers)
+
+        def decide(original, left, right):
+            owner.replace_list(original, left)
+            writer.replace_list(original, right)
+            owner.sync()
+            writer.sync(conflicts=1)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            choice, = [opt["value"] for opt in conflict["options"] if left in opt["value"]]
+            resolve_choice(reviewer, conflict, choice)
+
+        decide("Original", "Title A", "Title B")
+        # Bob's last publication proposed Title B. He has not yet read the
+        # decision about that title and makes two edits only to the note.
+        writer.replace_list("Old note", "Intermediate")
+        writer.replace_list("Intermediate", "New note")
+        writer.sync()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check("Title A" in html and "Title B" not in html and "New note" in html,
+                      f"{peer.name}: stale title returned or the independent note disappeared")
+
+        decide("Title A", "Title C", "Title D")
+        # Deliberately reverting to the pre-conflict title is a real new
+        # change even though it matches the stale local merge baseline.
+        writer.replace_list("Title D", "Title A")
+        conflict, = writer.sync(conflicts=1)["conflicts"]
+        choices = [opt["value"] for opt in conflict["options"]]
+        check(len(choices) == 2 and all(any(title in value for value in choices)
+                                      for title in ("Title C", "Title A")),
+              "a fresh title reversal was silently replaced by the old decision")
+        resolve_choice(writer, conflict, next(value for value in choices if "Title C" in value))
+        exchange(*peers)
+
+        decide("Title C", "Title E", "Title F")
+        remove_item(writer, "one")
+        conflict, = writer.sync(conflicts=1)["conflicts"]
+        values = [opt["value"] for opt in conflict["options"]]
+        check("" in values and any("Title E" in value for value in values),
+              "an explicit deletion or the competing edit disappeared")
+        resolve_choice(writer, conflict, "")
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check('data-id="one"' not in html and "Unrelated" in html,
+                      f"{peer.name}: deleted item returned or unrelated item lost")
+
+
+def test_item_multiple_decisions_while_offline(server):
+    """A rejected edit must not return after two decisions; a new equal edit must survive."""
+    with clients(server, "bob", "carol", "dave") as peers:
+        owner, offline, reviewer, other = peers
+        owner.post(checklist(item("one", "Original", "Old note")))
+        exchange(*peers)
+        owner.replace_list("Original", "First winner")
+        offline.replace_list("Original", "First rejected")
+        owner.sync()
+        offline.sync(conflicts=1)
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        choice, = [opt["value"] for opt in conflict["options"] if "First winner" in opt["value"]]
+        resolve_choice(reviewer, conflict, choice)
+        exchange(owner, reviewer)
+
+        owner.replace_list("First winner", "Second rejected")
+        reviewer.replace_list("First winner", "Second winner")
+        owner.sync()
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        choice, = [opt["value"] for opt in conflict["options"] if "Second winner" in opt["value"]]
+        resolve_choice(reviewer, conflict, choice)
+        exchange(owner, reviewer)
+
+        # Bob has never read either decision and made no further edit.
+        offline.sync()
+        exchange(offline, owner, reviewer)
+        for peer in (offline, owner, reviewer):
+            check("Second winner" in peer.current_list()["comment"],
+                  f"{peer.name}: rejected proposal returned after two decisions")
+
+        # Dave had not even proposed an edit. The same text as a rejected
+        # choice on Alice's computer is a new, independent proposal here.
+        other.replace_list("Original", "Second rejected")
+        conflict, = other.sync(conflicts=1)["conflicts"]
+        values = [opt["value"] for opt in conflict["options"]]
+        check(len(values) == 2 and all(any(text in value for value in values)
+                                      for text in ("Second rejected", "Second winner")),
+              "a new edit by another member was suppressed by an old receipt")
+        resolve_choice(other, conflict, next(value for value in values if "Second rejected" in value))
+        exchange(*peers)
+        for peer in peers:
+            check("Second rejected" in peer.current_list()["comment"],
+                  f"{peer.name}: latest choice was rolled back")
+
+
+def test_reattached_image(server):
+    """A stale attachment ID must not replace the user's newly uploaded image."""
+    image = pixel((60, 30, 250))
+    different = pixel((45, 10, 180))
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        first = writer.upload(image)
+        writer.post(checklist(item("x", "Headline", "Original image " + first)))
+        writer.post(progress(writer.name, "Saved progress " + first))
+        exchange(*peers)
+        old_url = writer.check_image(writer.current_list()["comment"], image)
+        writer.request("DELETE", old_url)
+        current = writer.upload(image)
+        current_url = writer.check_image(current, image)
+        check(old_url != current_url, "test requires a replacement ID")
+        old = re.search(r"Original image <img[^>]*>", writer.current_list()["comment"])
+        writer.replace_list(old.group(0), "New image " + current)
+        reviewer.post(progress(reviewer.name, "Other image " + reviewer.upload(different)))
+        missing = owner.folder.with_name("temporarily-offline")
+        owner.folder.rename(missing)
+        try:
+            writer.sync(offline=True)
+            writer.stop()
+            writer.start()
+        finally:
+            missing.rename(owner.folder)
+        exchange(writer, reviewer, owner)
+        for peer in peers:
+            note = peer.current_list()["comment"]
+            check("New image" in note, f"{peer.name}: lost note change")
+            local = peer.check_image(note, image)
+            if peer is writer:
+                check(local == current_url, "replaced an existing local image")
+            attachments = peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]
+            check(len(attachments) == 2, f"{peer.name}: duplicated the same image")
+            for label, expected in (("Saved progress", image), ("Other image", different)):
+                report, = [html for html in peer.history() if label in html]
+                peer.check_image(report, expected)
+
+
+def test_referenced_again(server):
+    """Only a new active reference should recover a deleted local file."""
+    pic, other = pixel((60, 30, 250)), pixel((45, 10, 180))
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        image = owner.upload(pic)
+        owner.upload(other)
+        exchange(*peers)
+        files = writer.request("GET", f"/tasks/{writer.task_id}")["attachments"]
+        check(len(files) == 2, "expected two distinct images")
+        for row in files:
+            writer.request("DELETE", f'/tasks/{writer.task_id}/attachments/{row["id"]}')
+        owner.post(progress(owner.name, "Reused image " + image))
+        owner.sync()
+        writer.sync()
+        exchange(*peers)
+        for peer in peers:
+            report, = [html for html in peer.history() if "Reused image" in html]
+            peer.check_image(report, pic)
+        check(len(writer.request("GET", f"/tasks/{writer.task_id}")["attachments"]) == 1,
+              "revived an unreferenced attachment")
+
+
 def test_concurrent_daily_revisions(server):
     """Both editors started from one shared daily update before seeing each other."""
     with clients(server, "bob", "carol") as peers:
@@ -1354,6 +1656,13 @@ def main():
         test_images_and_restart,
         test_disconnect,
         test_comment_access,
+        test_offline_comment_revert,
+        test_concurrent_discussion_edits,
+        test_concurrent_first_daily_revisions,
+        test_item_edit_before_receiving_resolution,
+        test_item_multiple_decisions_while_offline,
+        test_reattached_image,
+        test_referenced_again,
         test_concurrent_daily_revisions,
         test_item_access,
         test_pending_access,

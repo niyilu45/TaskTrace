@@ -195,3 +195,52 @@ func taskTraceItemDeltaAccepted(snapshot TaskTraceTeamSnapshot, task TaskTraceTe
 	}
 	return true
 }
+
+// A device may keep editing a losing version before receiving a decision.
+// Its original baseline describes edits made both before and after the review.
+// Use the exact version that this device published and the reviewer saw as the
+// baseline for the outstanding item only. The regular three-way merge then
+// keeps later changes to independent fields and flags fresh competing edits.
+func (record taskTraceTeamResolutionRecord) pendingItemEdit(binding *TaskTraceTeamBinding, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot) bool {
+	if previous == nil || !strings.HasPrefix(record.Field, "outstanding:") {
+		return false
+	}
+	node, field := record.NodeID, record.Field
+	old, ok := taskTraceTeamTaskMap(*previous)[node]
+	if !ok {
+		return false
+	}
+	local, ok := taskTraceTeamTaskMap(current)[node]
+	if !ok {
+		return false
+	}
+	prior := taskTraceTeamCanonicalFieldValue(old, field, taskTraceTeamFieldValue(old, field))
+	edited := taskTraceTeamCanonicalFieldValue(local, field, taskTraceTeamFieldValue(local, field))
+	if prior == "" || edited == prior || edited == taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, record.Value) {
+		return false
+	}
+	// An intervening sync, restore or resolution must not rebase an unrelated
+	// edit against a snapshot from another state.
+	key := node + ":" + field
+	base, exists := binding.Base[node]
+	if !exists || previous.ResolutionAcks[key] != current.ResolutionAcks[key] ||
+		taskTraceTeamCanonicalFieldValue(old, field, taskTraceTeamBaseValue(previous.Base[node], field)) !=
+			taskTraceTeamCanonicalFieldValue(local, field, taskTraceTeamBaseValue(base, field)) {
+		return false
+	}
+	if len(record.Compared) == 0 {
+		// Legacy decisions lack a reviewed set. Let an edit since our last
+		// publication compete against the original baseline, never clear it.
+		return true
+	}
+	if !record.reviewed(*previous, old, prior) {
+		return false
+	}
+	if edited != "" {
+		taskTraceTeamSetBaseValue(&base, field, prior)
+		binding.Base[node] = base
+	}
+	// Keep the original deletion baseline: its fingerprint is also the
+	// checkpoint authorizing a removal after activity comments are cleared.
+	return true
+}

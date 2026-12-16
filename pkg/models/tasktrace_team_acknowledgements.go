@@ -64,7 +64,7 @@ func (record taskTraceTeamResolutionRecord) unseenEdit(snapshot TaskTraceTeamSna
 	if before, ok := snapshot.Base[record.NodeID]; ok && taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamBaseValue(before, field)) == current {
 		return false
 	}
-	return current != taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, record.Value) && !slices.Contains(record.Compared, taskTraceTeamVersion(current))
+	return current != taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, record.Value) && !record.reviewed(snapshot, task, current)
 }
 
 // Apply a decision to the shared baseline once, independently of when each

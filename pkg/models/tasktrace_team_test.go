@@ -577,7 +577,7 @@ func TestTaskTraceTeamCommentDeletionEventsSurviveRefreshAndAllowRestore(t *test
 	require.False(t, restored.Tasks[0].Comments[0].Deleted)
 	require.Equal(t, restoredAt, restored.Tasks[0].Comments[0].Updated, "an Undo restore must supersede the deletion event")
 
-	latest := taskTraceTeamLatestCommentEventSnapshot([]TaskTraceTeamSnapshot{previous, current, restored})
+	latest := taskTraceTeamLatestCommentEventSnapshot([]TaskTraceTeamSnapshot{previous, current, restored}, nil, nil)
 	require.Len(t, latest.Tasks, 1)
 	require.False(t, latest.Tasks[0].Comments[0].Deleted)
 	require.Equal(t, restoredAt, latest.Tasks[0].Comments[0].Updated)
@@ -589,7 +589,7 @@ func TestTaskTraceTeamCommentDeletionWinsTimestampTie(t *testing.T) {
 	deleted := TaskTraceTeamSnapshot{Actor: "owner", Tasks: []TaskTraceTeamTask{{NodeID: "node", Comments: []TaskTraceTeamComment{{ID: "progress", Author: "member", Updated: updated, Deleted: true}}}}}
 
 	for _, snapshots := range [][]TaskTraceTeamSnapshot{{active, deleted}, {deleted, active}} {
-		latest := taskTraceTeamLatestCommentEventSnapshot(snapshots)
+		latest := taskTraceTeamLatestCommentEventSnapshot(snapshots, nil, nil)
 		require.Len(t, latest.Tasks, 1)
 		require.Len(t, latest.Tasks[0].Comments, 1)
 		require.True(t, latest.Tasks[0].Comments[0].Deleted, "the owner's deletion must not depend on snapshot read order")

@@ -6,12 +6,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"code.vikunja.io/api/pkg/db"
+	"code.vikunja.io/api/pkg/files"
 	"code.vikunja.io/api/pkg/user"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -109,4 +112,94 @@ func TestTaskTraceTeamAttachmentSameURLAcrossDevices(t *testing.T) {
 		require.Contains(t, merged, "tasktrace-team-attachment:remote-photo")
 		require.Contains(t, taskTraceTeamRewriteAttachments(merged, 42, []TaskTraceTeamAttachment{a, b}, binding), "/tasks/42/attachments/7")
 	}
+}
+
+func TestTaskTraceTeamAttachmentReupload(t *testing.T) {
+	binding := &TaskTraceTeamBinding{LocalAttachments: map[string]int64{"node:picture": 9, "node:hidden": 12, "other:picture": 1}}
+	fresh := func(id int64) TaskTraceTeamAttachment {
+		return TaskTraceTeamAttachment{ID: "picture", SourceTaskID: 42, SourceAttachmentID: id, localSource: &files.File{}}
+	}
+	rows := taskTraceTeamRefreshAttachmentBindings(binding, "node", []TaskTraceTeamAttachment{fresh(11), fresh(10)})
+	require.Equal(t, map[string]int64{"node:picture": 10, "node:hidden": 12, "other:picture": 1}, binding.LocalAttachments)
+	require.Len(t, rows, 3)
+	require.Nil(t, rows[2].localSource, "the previous URL must not re-upload the file")
+	replacements := taskTraceTeamLocalReplacements(42, rows)
+	require.Equal(t, "/api/v1/tasks/42/attachments/10", replacements["/api/v1/tasks/42/attachments/9"])
+	require.Equal(t, "/api/v2/tasks/42/attachments/10", replacements["/api/v2/tasks/42/attachments/9"])
+	require.Empty(t, taskTraceTeamLocalReplacements(4, rows))
+	rows = taskTraceTeamRefreshAttachmentBindings(binding, "node", []TaskTraceTeamAttachment{fresh(8), fresh(10)})
+	require.EqualValues(t, 10, binding.LocalAttachments["node:picture"], "prefer a still-valid local ID")
+	require.Len(t, rows, 2)
+	require.Empty(t, taskTraceTeamLocalReplacements(42, rows))
+}
+
+func TestTaskTraceTeamAttachmentRepairMergedReferencesOnly(t *testing.T) {
+	db.LoadAndAssertFixtures(t)
+	s := db.NewSession()
+	t.Cleanup(func() { _ = s.Close() })
+	actor := &user.User{ID: 1, Username: "user1"}
+	task := &Task{Title: "Repair local references", ProjectID: 1}
+	require.NoError(t, task.Create(s, actor))
+	content := []byte("reused content")
+	sum := sha256.Sum256(content)
+	digest := hex.EncodeToString(sum[:])
+	key := taskTraceTeamLocalAttachmentKey("root", digest)
+	binding := &TaskTraceTeamBinding{Repository: t.TempDir(), ShareID: "share", NodeTasks: map[string]int64{"root": task.ID}, LocalAttachments: map[string]int64{key: 999999}}
+	path := taskTraceTeamAttachmentBlobPath(binding, digest)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, content, 0o600))
+	missing, err := taskTraceTeamMissingAttachments(s, binding)
+	require.NoError(t, err)
+	require.EqualValues(t, 999999, missing["root"][digest])
+	file := TaskTraceTeamAttachment{ID: digest, Name: "shared.txt", SourceTaskID: 22, SourceAttachmentID: 123}
+	previous := fmt.Sprintf("/api/v2/tasks/%d/attachments/999999", task.ID)
+	edited := TaskTraceTeamTask{NodeID: "root", Attachments: []TaskTraceTeamAttachment{file, file}, Comments: []TaskTraceTeamComment{
+		{Deleted: true, Body: previous},
+		{Body: `<p data-tasktrace-comment-type="item-activity" data-item-id="x">` + previous + "</p>"},
+	}}
+	replacements := map[string]string{}
+	require.NoError(t, taskTraceTeamRepairAttachments(s, actor, binding, edited, missing["root"], replacements))
+	require.Empty(t, replacements)
+	count, err := s.Where("task_id = ?", task.ID).Count(&TaskAttachment{})
+	require.NoError(t, err)
+	require.Zero(t, count, "stale metadata or an activity must not restore a removed file")
+	edited.Comments = append(edited.Comments, TaskTraceTeamComment{Body: `<a href="` + previous + `">shared</a>`})
+	require.NoError(t, taskTraceTeamRepairAttachments(s, actor, binding, edited, missing["root"], replacements))
+	require.NotEqualValues(t, 999999, binding.LocalAttachments[key])
+	require.Contains(t, edited.Comments[2].Body, fmt.Sprintf("/api/v2/tasks/%d/attachments/%d", task.ID, binding.LocalAttachments[key]))
+	count, err = s.Where("task_id = ?", task.ID).Count(&TaskAttachment{})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+	missing, err = taskTraceTeamMissingAttachments(s, binding)
+	require.NoError(t, err)
+	require.Empty(t, missing)
+	binding.NodeTasks["root"] = task.ID + 1
+	missing, err = taskTraceTeamMissingAttachments(s, binding)
+	require.NoError(t, err)
+	require.Equal(t, binding.LocalAttachments[key], missing["root"][digest], "a file ID on another task cannot satisfy the mapping")
+}
+
+func TestTaskTraceTeamAttachmentRenameCommentTie(t *testing.T) {
+	db.LoadAndAssertFixtures(t)
+	s := db.NewSession()
+	t.Cleanup(func() { _ = s.Close() })
+	actor := &user.User{ID: 1, Username: "user1"}
+	task := &Task{Title: "Progress before photo replacement", ProjectID: 1}
+	require.NoError(t, task.Create(s, actor))
+	body := func(id int64) string {
+		return taskTraceTeamAddMarker(fmt.Sprintf(`<p><img src="/api/v1/tasks/%d/attachments/%d"></p>`, task.ID, id), "daily", "user2")
+	}
+	stamp := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	original := &TaskComment{TaskID: task.ID, Comment: body(9), Created: stamp, Updated: stamp}
+	require.NoError(t, original.CreateWithTimestamps(s, actor))
+	event := TaskTraceTeamComment{ID: "daily", Author: "user2", Body: body(10), Created: stamp, Updated: stamp}
+	projection := taskTraceTeamCommentProjection{manifest: &TaskTraceTeamManifest{}, replacements: map[string]string{}}
+	taskTraceTeamRegisterReplacement(projection.replacements, task.ID, 9, 10)
+	require.NoError(t, taskTraceTeamMergeComments(s, actor, &TaskTraceTeamBinding{}, "root", "user1", task.ID, []TaskTraceTeamComment{event}, projection))
+	var stored TaskComment
+	found, err := s.ID(original.ID).Get(&stored)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Contains(t, stored.Comment, "/attachments/10")
+	require.True(t, stored.Updated.Equal(stamp))
 }

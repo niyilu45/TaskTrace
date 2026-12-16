@@ -17,6 +17,7 @@
 package models
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -95,4 +96,123 @@ func TestTaskTraceTeamOldResolutionDoesNotRollbackNewerValue(t *testing.T) {
 	base.Title = "subsequent"
 	require.False(t, taskTraceTeamAcceptResolution(manifest, &base, key, record, nil))
 	require.Equal(t, "subsequent", base.Title)
+}
+
+// Only the rejected fields already present at review time should disappear.
+// Subsequent changes, including a deliberate return to an older value, must
+// still go through the ordinary three-way merge.
+func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
+	const field = "outstanding:one"
+	list := func(body, note string) string {
+		items := map[string]string{"keep": "Unrelated"}
+		if body != "" {
+			items["one"] = body + `<aside data-tasktrace-outstanding-note="true" hidden><p>` + note + `</p></aside>`
+		}
+		return taskTraceTeamOutstandingHTML(items, nil)
+	}
+	canonical := func(body, note string) string {
+		item := TaskTraceTeamTask{Outstanding: list(body, note)}
+		return taskTraceTeamCanonicalFieldValue(item, field, taskTraceTeamFieldValue(item, field))
+	}
+	peer := func(body, note string) TaskTraceTeamSnapshot {
+		return TaskTraceTeamSnapshot{
+			Actor: "writer", DeviceID: "device",
+			Base:  map[string]TaskTraceTeamBase{"root": {Outstanding: list("Original", "Old")}},
+			Tasks: []TaskTraceTeamTask{{NodeID: "root", Outstanding: list(body, note)}},
+		}
+	}
+	previous := peer("B", "Old")
+	reviewed := taskTraceTeamResolutionRecord{
+		NodeID: "root", Field: field, Value: canonical("A", "Old"),
+		Compared: []string{taskTraceTeamVersion(canonical("A", "Old")), taskTraceTeamVersion(canonical("B", "Old"))},
+	}
+	t.Run("IndependentNote", func(t *testing.T) {
+		local := peer("B", "New")
+		binding := &TaskTraceTeamBinding{Base: local.Base}
+		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		require.Contains(t, binding.Base["root"].Outstanding, "Unrelated")
+		value, _, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, reviewed.Value, "", local.Tasks[0])
+		require.False(t, conflict)
+		require.Equal(t, canonical("A", "New"), taskTraceTeamCanonicalFieldValue(local.Tasks[0], field, value))
+	})
+	t.Run("CompetingNote", func(t *testing.T) {
+		local := peer("B", "My note")
+		binding := &TaskTraceTeamBinding{Base: local.Base}
+		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, canonical("A", "Their note"), "", local.Tasks[0])
+		require.True(t, conflict)
+		var options []string
+		for _, choice := range choices {
+			options = append(options, taskTraceTeamCanonicalFieldValue(local.Tasks[0], field, choice.Value))
+		}
+		require.ElementsMatch(t, []string{canonical("A", "My note"), canonical("A", "Their note")}, options)
+	})
+	t.Run("RevertedTitle", func(t *testing.T) {
+		local := peer("Original", "Old")
+		binding := &TaskTraceTeamBinding{Base: local.Base}
+		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, reviewed.Value, "", local.Tasks[0])
+		require.True(t, conflict)
+		require.Len(t, choices, 2)
+	})
+	t.Run("UnseenOrUnchanged", func(t *testing.T) {
+		local := peer("B", "New")
+		binding := &TaskTraceTeamBinding{Base: local.Base}
+		unseen := peer("Unreviewed", "Old")
+		require.False(t, reviewed.pendingItemEdit(binding, &unseen, local))
+		require.False(t, reviewed.pendingItemEdit(binding, nil, local))
+		require.False(t, reviewed.pendingItemEdit(binding, &previous, previous))
+		require.True(t, reviewed.unseenEdit(local))
+		require.Equal(t, list("Original", "Old"), binding.Base["root"].Outstanding)
+	})
+	t.Run("DeletionAndOldDecisionKeepTheirOriginalBase", func(t *testing.T) {
+		local := peer("", "")
+		binding := &TaskTraceTeamBinding{Base: local.Base}
+		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		legacy := reviewed
+		legacy.Compared = nil
+		require.True(t, legacy.pendingItemEdit(binding, &previous, peer("B", "New")))
+		require.Equal(t, list("Original", "Old"), binding.Base["root"].Outstanding)
+	})
+}
+
+// Device receipts survive only as long as that device's reviewed version is
+// still published, regardless of how many decisions it missed.
+func TestTaskTraceTeamPendingReviewReceipts(t *testing.T) {
+	const node, field = "root", "title"
+	offline := TaskTraceTeamSnapshot{
+		Actor: "writer", DeviceID: "desktop",
+		Base:  map[string]TaskTraceTeamBase{node: {Title: "Original"}},
+		Tasks: []TaskTraceTeamTask{{NodeID: node, Title: "Proposed"}},
+	}
+	decision := taskTraceTeamResolutionRecord{
+		ID: "first", NodeID: node, Field: field, Value: "First winner",
+		Compared: []string{taskTraceTeamVersion("Proposed"), taskTraceTeamVersion("First winner")},
+	}
+	decision.rememberReviewedDevices(taskTraceTeamResolutionRecord{}, []TaskTraceTeamSnapshot{offline})
+	require.Len(t, decision.ReviewedDevices, 1)
+	require.False(t, decision.unseenEdit(offline))
+	other := offline
+	other.DeviceID = "laptop"
+	require.True(t, decision.unseenEdit(other), "the same account may submit a fresh edit on another computer")
+	for i := range 10 {
+		next := taskTraceTeamResolutionRecord{
+			ID: "revision-" + strconv.Itoa(i), NodeID: node, Field: field, Value: "New winner",
+			Compared: []string{taskTraceTeamVersion("New winner"), taskTraceTeamVersion("Other")},
+		}
+		next.rememberReviewedDevices(decision, []TaskTraceTeamSnapshot{offline, other})
+		require.Len(t, next.ReviewedDevices, 1)
+		require.False(t, next.unseenEdit(offline))
+		require.True(t, next.unseenEdit(other))
+		decision = next
+	}
+	resubmitted := offline
+	resubmitted.ResolutionAcks = map[string]string{node + ":" + field: "first"}
+	require.True(t, decision.unseenEdit(resubmitted), "same device may propose an old value again after reading a decision")
+	changed := offline
+	changed.Tasks = []TaskTraceTeamTask{{NodeID: node, Title: "New proposal"}}
+	require.True(t, decision.unseenEdit(changed))
+	next := taskTraceTeamResolutionRecord{NodeID: node, Field: field}
+	next.rememberReviewedDevices(decision, []TaskTraceTeamSnapshot{changed})
+	require.Empty(t, next.ReviewedDevices)
 }

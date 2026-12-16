@@ -293,6 +293,22 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes([...history, next]).map(note => note.progress)).toEqual(['<p>reviewed</p>'])
 	})
 
+	it('combines concurrent first saves while keeping other authors and unguarded history separate', () => {
+		const origin = 'tasktrace-empty-day-v1'
+		const history = [
+			revision(1, 'Z', '<p>second</p>', origin),
+			revision(2, 'A', '<p>first</p>', origin),
+			revision(3, 'other', '<p>other</p>', origin, '01.000', 'bob'),
+		]
+		const selected = mergedDay(history, day, 'alice')
+		expect(selected.html).toBe('<p>first</p><p>second</p>')
+		expect(selected.teamId).toBe('Z')
+		expect(selected.mergedTeamIds).toEqual(['A', origin])
+		expect(finalProgressNotes(history).map(note => note.progress).sort()).toEqual([selected.html, '<p>other</p>'])
+		const legacy = [revision(4, 'old', '<p>old</p>', '', '00.000'), revision(5, 'final', '<p>final</p>', '')]
+		expect(mergedDay(legacy, day, 'alice').html).toBe('<p>final</p>')
+	})
+
 	it('follows indirect common ancestors and preserves millisecond order despite missing base comments', () => {
 		const notes = [
 			revision(45, 'early', '<p>previous</p>', 'base', '03.000'),

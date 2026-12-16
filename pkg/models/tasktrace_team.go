@@ -80,12 +80,13 @@ type TaskTraceTeamManifest struct {
 }
 
 type TaskTraceTeamComment struct {
-	ID      string    `json:"id"`
-	Body    string    `json:"body"`
-	Author  string    `json:"author"`
-	Created time.Time `json:"created"`
-	Updated time.Time `json:"updated"`
-	Deleted bool      `json:"deleted,omitempty"`
+	Edits   taskTraceDiscussionEdits `json:"edits,omitempty"`
+	ID      string                   `json:"id"`
+	Body    string                   `json:"body"`
+	Author  string                   `json:"author"`
+	Created time.Time                `json:"created"`
+	Updated time.Time                `json:"updated"`
+	Deleted bool                     `json:"deleted,omitempty"`
 }
 
 type TaskTraceTeamAttachment struct {
@@ -182,12 +183,13 @@ type TaskTraceTeamBinding struct {
 }
 
 type taskTraceTeamResolutionRecord struct {
-	Compared []string  `json:"compared,omitempty"`
-	ID       string    `json:"id"`
-	NodeID   string    `json:"node_id"`
-	Field    string    `json:"field"`
-	Value    string    `json:"value"`
-	Updated  time.Time `json:"updated"`
+	ReviewedDevices map[string]string `json:"reviewed_devices"`
+	Compared        []string          `json:"compared,omitempty"`
+	ID              string            `json:"id"`
+	NodeID          string            `json:"node_id"`
+	Field           string            `json:"field"`
+	Value           string            `json:"value"`
+	Updated         time.Time         `json:"updated"`
 }
 
 type taskTraceTeamState struct {
@@ -968,15 +970,12 @@ func taskTraceTeamExportAttachments(s *xorm.Session, binding *TaskTraceTeamBindi
 		if readErr != nil {
 			return nil, readErr
 		}
-		key := taskTraceTeamLocalAttachmentKey(nodeID, id)
-		if binding.LocalAttachments[key] == 0 {
-			binding.LocalAttachments[key] = attachment.ID
-		}
 		// Keep every source id even when multiple attachments have identical
 		// bytes. HTML may reference any of them and every source must be
 		// rewritten to the one local attachment selected above.
 		result = append(result, TaskTraceTeamAttachment{localSource: attachment.File, ID: id, Name: attachment.File.Name, Mime: attachment.File.Mime, Size: size, SourceTaskID: taskID, SourceAttachmentID: attachment.ID})
 	}
+	result = taskTraceTeamRefreshAttachmentBindings(binding, nodeID, result)
 	sort.Slice(result, func(i, j int) bool {
 		return taskTraceTeamAttachmentSourceKey(result[i]) < taskTraceTeamAttachmentSourceKey(result[j])
 	})
@@ -1465,14 +1464,15 @@ func taskTraceNextCommentTime(previous, now time.Time) time.Time {
 // tombstones another member's older snapshot would recreate a deleted comment
 // during the next merge. A restored comment receives a newer event timestamp so
 // Undo can intentionally supersede the tombstone.
-func taskTraceTeamReconcileLocalCommentEvents(current *TaskTraceTeamSnapshot, previous *TaskTraceTeamSnapshot, now time.Time) {
-	taskTraceTeamReconcileCommentEvents(current, previous, now, true)
+func taskTraceTeamReconcileLocalCommentEvents(current *TaskTraceTeamSnapshot, previous *TaskTraceTeamSnapshot, now time.Time) map[string]map[string]time.Time {
+	return taskTraceTeamReconcileCommentEvents(current, previous, now, true)
 }
 
-func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapshot, now time.Time, localEdits bool) {
+func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapshot, now time.Time, localEdits bool) map[string]map[string]time.Time {
 	if current == nil || previous == nil {
-		return
+		return nil
 	}
+	var reverted map[string]map[string]time.Time
 	previousTasks := taskTraceTeamTaskMap(*previous)
 	for taskIndex := range current.Tasks {
 		task := &current.Tasks[taskIndex]
@@ -1486,11 +1486,17 @@ func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapsho
 		}
 		for _, old := range oldTask.Comments {
 			index, stillPresent := currentByID[old.ID]
+			if stillPresent {
+				task.Comments[index].Edits = old.Edits
+			}
 			if old.Deleted {
 				if !stillPresent {
 					task.Comments = append(task.Comments, old)
 					currentByID[old.ID] = len(task.Comments) - 1
 					continue
+				}
+				if localEdits && !task.Comments[index].Deleted && taskTraceDiscussionBody(task.Comments[index].Body) {
+					task.Comments[index].Edits = old.Edits.next(current.DeviceID)
 				}
 				if !task.Comments[index].Deleted && !task.Comments[index].Updated.After(old.Updated) {
 					task.Comments[index].Updated = taskTraceNextCommentTime(old.Updated, now)
@@ -1498,18 +1504,20 @@ func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapsho
 				continue
 			}
 			if stillPresent {
-				// Only compare against this device's own last published copy.
-				// Merging another device's attachment URLs is not a local edit.
 				row := &task.Comments[index]
-				if localEdits && !row.Deleted && !row.Updated.After(old.Updated) {
-					// Resolving a conflict may have published a newer event clock
-					// before the next merge can persist that clock locally.
-					row.Updated = old.Updated
-					if row.Body != old.Body && taskTraceTeamCanonicalAttachmentPaths(row.Body, task.Attachments) != taskTraceTeamCanonicalAttachmentPaths(old.Body, oldTask.Attachments) {
-						row.Updated = taskTraceNextCommentTime(old.Updated, now)
+				if localEdits && !row.Deleted && row.trackDiscussionChange(old, task.Attachments, oldTask.Attachments, current.DeviceID, now) {
+					if reverted == nil {
+						reverted = map[string]map[string]time.Time{}
 					}
+					if reverted[task.NodeID] == nil {
+						reverted[task.NodeID] = map[string]time.Time{}
+					}
+					reverted[task.NodeID][row.ID] = old.Updated
 				}
 				continue
+			}
+			if localEdits && taskTraceDiscussionBody(old.Body) {
+				old.Edits = old.Edits.next(current.DeviceID)
 			}
 			old.Body = ""
 			old.Deleted = true
@@ -1518,19 +1526,59 @@ func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapsho
 			currentByID[old.ID] = len(task.Comments) - 1
 		}
 	}
+	return reverted
 }
 
-func taskTraceTeamLatestCommentEventSnapshot(snapshots []TaskTraceTeamSnapshot) TaskTraceTeamSnapshot {
+// Compute the body and edit history once. Applying one winner to SQLite and
+// reconciling against a different set of events would lose edit ancestry.
+func taskTraceTeamLatestCommentEventSnapshot(snapshots []TaskTraceTeamSnapshot, binding *TaskTraceTeamBinding, prior *TaskTraceTeamSnapshot) TaskTraceTeamSnapshot {
 	tasks := map[string]map[string]TaskTraceTeamComment{}
+	type identity struct{ node, id string }
+	heads := map[identity]taskTraceDiscussionHeads{}
+	legacy := map[identity]TaskTraceTeamComment{}
 	for _, snapshot := range snapshots {
 		for _, task := range snapshot.Tasks {
 			if tasks[task.NodeID] == nil {
 				tasks[task.NodeID] = map[string]TaskTraceTeamComment{}
 			}
 			for _, comment := range task.Comments {
+				if binding != nil {
+					comment.Body = taskTraceTeamRewriteAttachments(comment.Body, binding.NodeTasks[task.NodeID], task.Attachments, binding)
+				}
+				if len(comment.Edits) > 0 {
+					key := identity{task.NodeID, comment.ID}
+					heads[key] = heads[key].add(comment)
+				} else if prior != nil && comment.Updated.After(comment.Created) {
+					key := identity{task.NodeID, comment.ID}
+					if old, exists := legacy[key]; !exists || taskTraceTeamCommentEventSupersedes(comment, old) {
+						legacy[key] = comment
+					}
+				}
 				previous, exists := tasks[task.NodeID][comment.ID]
 				if !exists || taskTraceTeamCommentEventSupersedes(comment, previous) {
 					tasks[task.NodeID][comment.ID] = comment
+				}
+			}
+		}
+	}
+	bases := map[identity]TaskTraceTeamComment{}
+	if prior != nil && len(heads) > 0 {
+		for _, task := range prior.Tasks {
+			for _, comment := range task.Comments {
+				key := identity{task.NodeID, comment.ID}
+				if len(heads[key]) > 1 || (len(heads[key]) > 0 && legacy[key].Updated.After(comment.Updated)) {
+					if binding != nil {
+						comment.Body = taskTraceTeamRewriteAttachments(comment.Body, binding.NodeTasks[task.NodeID], task.Attachments, binding)
+					}
+					bases[key] = comment
+					if seen, ok := heads[key].withLegacy(comment, legacy[key], prior.DeviceID); ok {
+						heads[key] = seen
+						winner := tasks[key.node][key.id]
+						if len(winner.Edits) == 0 {
+							winner.Edits = comment.Edits.next("legacy")
+							tasks[key.node][key.id] = winner
+						}
+					}
 				}
 			}
 		}
@@ -1539,7 +1587,8 @@ func taskTraceTeamLatestCommentEventSnapshot(snapshots []TaskTraceTeamSnapshot) 
 	for nodeID, comments := range tasks {
 		task := TaskTraceTeamTask{NodeID: nodeID, Comments: make([]TaskTraceTeamComment, 0, len(comments))}
 		for _, comment := range comments {
-			task.Comments = append(task.Comments, comment)
+			key := identity{nodeID, comment.ID}
+			task.Comments = append(task.Comments, heads[key].merge(comment, bases[key]))
 		}
 		result.Tasks = append(result.Tasks, task)
 	}
@@ -2002,7 +2051,7 @@ func taskTraceTeamApplyResolution(s *xorm.Session, a web.Auth, binding *TaskTrac
 	return taskTraceTeamApplyTaskFields(s, a, taskID, stored.Title, stored.Description, stored.Done, stored.Status, stored.PercentDone)
 }
 
-func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, records map[string]taskTraceTeamResolutionRecord, actor, device string, pruned map[string]bool) error {
+func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, records map[string]taskTraceTeamResolutionRecord, actor, device string, pruned map[string]bool, previous *TaskTraceTeamSnapshot) error {
 	var before TaskTraceTeamSnapshot
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
@@ -2026,6 +2075,12 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 	if err != nil {
 		return err
 	}
+	// Only a publication that this exact installation committed is a safe
+	// anchor. The share can contain another copy after recovery or migration.
+	if previous != nil && (previous.DeviceID != device || !strings.EqualFold(previous.Actor, actor) ||
+		previous.ShareID != binding.ShareID || binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash) {
+		previous = nil
+	}
 	sort.Strings(keys)
 	for _, key := range keys {
 		record := records[key]
@@ -2034,7 +2089,7 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 		if suspended[record.NodeID] {
 			continue
 		}
-		if len(record.Compared) > 0 {
+		if len(record.Compared) > 0 || (previous != nil && strings.HasPrefix(record.Field, "outstanding:")) {
 			if before.Base == nil {
 				var err error
 				before, err = taskTraceTeamBuildSnapshot(s, binding, actor, device)
@@ -2042,9 +2097,9 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 					return err
 				}
 			}
-			if record.unseenEdit(before) {
-				// Acknowledge the decision but submit this offline edit against
-				// its original baseline. The normal merge decides if it overlaps.
+			if record.pendingItemEdit(binding, previous, before) || record.unseenEdit(before) {
+				// Submit the remaining local changes to the normal merge.
+				// Acknowledging the decision must not discard them.
 				binding.ResolutionAcks[key] = record.ID
 				continue
 			}
@@ -2157,10 +2212,14 @@ func taskTraceTeamLocalCommentsByID(binding *TaskTraceTeamBinding, nodeID, actor
 	return byID, duplicates
 }
 
-func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, nodeID, actor string, taskID int64, remote []TaskTraceTeamComment, access ...*TaskTraceTeamManifest) error {
+func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, nodeID, actor string, taskID int64, remote []TaskTraceTeamComment, access ...taskTraceTeamCommentProjection) error {
 	var local []*TaskComment
 	if err := s.Where("task_id = ?", taskID).Find(&local); err != nil {
 		return err
+	}
+	var projection taskTraceTeamCommentProjection
+	if len(access) > 0 {
+		projection = access[0]
 	}
 	// Outstanding lists are merged per item above, never through the ordinary
 	// comment stream. Legacy snapshots (including tombstones without a body)
@@ -2168,7 +2227,7 @@ func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceT
 	protected := map[string]bool{}
 	ordinary := make([]*TaskComment, 0, len(local))
 	for _, comment := range local {
-		if len(access) != 0 && taskTraceRestrictedActivity(comment.Comment, nodeID, actor, access[0]) {
+		if projection.manifest != nil && taskTraceRestrictedActivity(comment.Comment, nodeID, actor, projection.manifest) {
 			// This is a local projection change. The filtered event stream
 			// must not publish a deletion to the other collaborators.
 			if err := taskTraceTeamDeleteSyncedComment(s, a, comment); err != nil {
@@ -2198,7 +2257,7 @@ func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceT
 			continue
 		}
 		if shared.Deleted {
-			if existing := byID[shared.ID]; existing != nil && !existing.Updated.After(shared.Updated) {
+			if existing := byID[shared.ID]; existing != nil && !projection.eventTime(shared.ID, existing.Updated).After(shared.Updated) {
 				if err := taskTraceTeamDeleteSyncedComment(s, a, existing); err != nil {
 					return err
 				}
@@ -2213,7 +2272,12 @@ func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceT
 			if marked {
 				author = marker.Author
 			}
-			current := TaskTraceTeamComment{ID: shared.ID, Body: taskTraceTeamAddMarker(existing.Comment, shared.ID, author), Author: author, Created: existing.Created, Updated: existing.Updated}
+			current := TaskTraceTeamComment{ID: shared.ID, Body: taskTraceTeamAddMarker(existing.Comment, shared.ID, author), Author: author, Created: existing.Created, Updated: projection.eventTime(shared.ID, existing.Updated)}
+			// Replacing an image is not a text edit. Normalize the known old
+			// local URL before the timestamp tie-breaker (e.g. ID 9 -> 10).
+			if len(projection.replacements) > 0 {
+				current.Body = taskTraceTeamReplaceAttachments(current.Body, projection.replacements)
+			}
 			candidate := shared
 			candidate.Body = body
 			if taskTraceTeamCommentEventSupersedes(candidate, current) {
@@ -2587,7 +2651,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return err
 	}
-	if err := taskTraceTeamApplyPendingResolutions(s, a, binding, &manifest, resolutions, actor, state.DeviceID, pruned); err != nil {
+	if err := taskTraceTeamApplyPendingResolutions(s, a, binding, &manifest, resolutions, actor, state.DeviceID, pruned, previousLocal); err != nil {
 		return err
 	}
 	local, err := taskTraceTeamBuildSnapshot(s, binding, actor, state.DeviceID)
@@ -2652,7 +2716,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if len(pruned) != 0 {
 		local = *taskTraceKeepRemoteViewRows(pruned, &local, previousLocal)
 	}
-	taskTraceTeamReconcileLocalCommentEvents(&local, previousLocal, time.Now().UTC())
+	revertedTimes := taskTraceTeamReconcileLocalCommentEvents(&local, previousLocal, time.Now().UTC())
 	localHash := taskTraceTeamSnapshotHash(local)
 	localChanged := binding.LastSnapshotHash != "" && binding.LastSnapshotHash != localHash
 	if err := taskTraceTeamWriteSnapshot(binding, local); err != nil {
@@ -2721,9 +2785,15 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := restricted.apply(s, binding, beforeProtection, excluded); err != nil {
 		return fmt.Errorf("update shared attachment visibility: %w", err)
 	}
+	missingFiles, err := taskTraceTeamMissingAttachments(s, binding)
+	if err != nil {
+		return err
+	}
 	if err := taskTraceTeamEnsureAttachments(s, a, binding, views, excluded); err != nil {
 		return fmt.Errorf("import shared attachments: %w", err)
 	}
+	latestCommentEvents := taskTraceTeamLatestCommentEventSnapshot(views, binding, previousLocal)
+	eventsByNode := taskTraceTeamTaskMap(latestCommentEvents)
 	allByNode := map[string][]struct {
 		actor string
 		task  TaskTraceTeamTask
@@ -2857,7 +2927,6 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		attachments := taskTraceTeamAllAttachments(rows)
 		canonicalDescription := taskTraceTeamCanonicalHTML(description, attachments)
 		canonicalOutstanding := taskTraceTeamCanonicalHTML(outstanding, attachments)
-		description = taskTraceTeamRewriteAttachments(canonicalDescription, taskID, attachments, binding)
 		// Visibility affects only this member's local list, never the shared
 		// merge baseline. Otherwise a restricted reader deletes others' items.
 		visibleItems, visibleOrder := taskTraceTeamOutstandingItems(canonicalOutstanding)
@@ -2878,7 +2947,15 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 				delete(visibleItems, id)
 			}
 		}
-		outstanding = taskTraceTeamRewriteAttachments(taskTraceTeamOutstandingHTML(visibleItems, visibleOrder), taskID, attachments, binding)
+		visibleList := taskTraceTeamOutstandingHTML(visibleItems, visibleOrder)
+		comments := eventsByNode[node].Comments
+		replacements := taskTraceTeamLocalReplacements(taskID, localTask.Attachments)
+		visible := TaskTraceTeamTask{NodeID: node, Description: canonicalDescription, Outstanding: visibleList, Comments: comments, Attachments: attachments}
+		if err := taskTraceTeamRepairAttachments(s, a, binding, visible, missingFiles[node], replacements); err != nil {
+			return fmt.Errorf("restore referenced attachment: %w", err)
+		}
+		description = taskTraceTeamRewriteAttachments(canonicalDescription, taskID, attachments, binding)
+		outstanding = taskTraceTeamRewriteAttachments(visibleList, taskID, attachments, binding)
 		outstanding = taskTraceTeamApplyOutstandingPriorities(outstanding, localPriorities)
 		if status == "" {
 			if base.Done {
@@ -2914,20 +2991,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		if err := taskTraceTeamUpsertOutstanding(s, a, taskID, outstanding); err != nil {
 			return err
 		}
-		commentByID := map[string]TaskTraceTeamComment{}
-		for _, row := range rows {
-			for _, comment := range row.task.Comments {
-				comment.Body = taskTraceTeamRewriteAttachments(comment.Body, taskID, row.task.Attachments, binding)
-				if previous, ok := commentByID[comment.ID]; !ok || taskTraceTeamCommentEventSupersedes(comment, previous) {
-					commentByID[comment.ID] = comment
-				}
-			}
-		}
-		comments := make([]TaskTraceTeamComment, 0, len(commentByID))
-		for _, comment := range commentByID {
-			comments = append(comments, comment)
-		}
-		if err := taskTraceTeamMergeComments(s, a, binding, node, actor, taskID, comments, &manifest); err != nil {
+		projection := taskTraceTeamCommentProjection{manifest: &manifest, replacements: replacements, revertedTimes: revertedTimes[node]}
+		if err := taskTraceTeamMergeComments(s, a, binding, node, actor, taskID, comments, projection); err != nil {
 			return fmt.Errorf("merge shared comments: %w", err)
 		}
 		if previous, exists := manifest.Base[node]; !exists || previous != merged {
@@ -3039,7 +3104,6 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if len(pruned) != 0 {
 		final = *taskTraceKeepRemoteViewRows(pruned, &final, &local)
 	}
-	latestCommentEvents := taskTraceTeamLatestCommentEventSnapshot(views)
 	// A skipped node never imported the new comments. Reconciling against
 	// them would announce a deletion on behalf of a reader who never saw them.
 	latestCommentEvents.Tasks = slices.DeleteFunc(latestCommentEvents.Tasks, func(task TaskTraceTeamTask) bool {
@@ -3550,7 +3614,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
-	if err := taskTraceCheckReviewedVersions(binding, &manifest, planned, before, live); err != nil {
+	if err := taskTraceCheckReviewedVersions(binding, &manifest, planned, before, live, records); err != nil {
 		return nil, err
 	}
 	for _, choice := range request.Resolutions {
