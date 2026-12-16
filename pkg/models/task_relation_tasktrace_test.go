@@ -46,7 +46,17 @@ func TestTaskRelationImportedCollaborationSubtaskPermissions(t *testing.T) {
 			require.True(t, canCreate, "the imported project is locally writable even when its shared task is not")
 			require.NoError(t, child.Create(s, actor))
 			relation := &TaskRelation{TaskID: 1, OtherTaskID: child.ID, RelationKind: RelationKindSubtask}
+			// The public relation API cannot silently share an existing local
+			// task, even when the member is allowed to create new children.
 			allowed, err := relation.CanCreate(s, actor)
+			require.False(t, allowed)
+			if write {
+				require.ErrorAs(t, err, &ErrTaskTraceMoveShareConfirmation{})
+			} else {
+				require.NoError(t, err)
+			}
+			// Atomic child creation still enforces the parent's write access.
+			allowed, err = relation.canLinkTasks(s, actor)
 			require.NoError(t, err)
 			require.Equal(t, write, allowed, "local project ownership must not bypass the shared parent's permission")
 			if !write {

@@ -1208,7 +1208,7 @@ func createTasks(s *xorm.Session, projectID int64, tasks []*Task, a web.Auth, up
 			continue
 		}
 		relation := &TaskRelation{TaskID: task.ParentTaskID, OtherTaskID: task.ID, RelationKind: RelationKindSubtask}
-		allowed, checkErr := relation.CanCreate(s, a)
+		allowed, checkErr := relation.canLinkTasks(s, a)
 		if checkErr != nil {
 			return ErrInvalidTaskInBulkCreation{Index: index, Err: checkErr}
 		}

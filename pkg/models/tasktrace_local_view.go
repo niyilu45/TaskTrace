@@ -128,7 +128,7 @@ func taskTraceRestoreLocalViewFromRepository(s *xorm.Session, a web.Auth, rootID
 			return err
 		}
 	}
-	previous, err := plan.hydrate(s, a, binding, actor.Username, state.DeviceID)
+	previous, err := plan.hydrate(s, a, binding, actor.Username, binding.writerDevice(state.DeviceID))
 	if err != nil {
 		return err
 	}

@@ -186,18 +186,13 @@ func taskTraceTeamImport(ctx context.Context, in *struct {
 func taskTraceTeamSync(ctx context.Context, in *struct {
 	Compact bool `query:"compact" doc:"Return only synchronization results for the desktop client, without reloading notifications or profiles."`
 }) (*singleBody[models.TaskTraceTeamStatus], error) {
-	s, a, err := taskTraceTeamWriteSession(ctx)
+	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer s.Close()
-	defer events.CleanupPending(s)
-	status, err := models.TaskTraceTeamSync(s, a, in.Compact)
+	status, err := models.TaskTraceTeamSyncNow(ctx, a, in.Compact)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("synchronize team tasks", err)
-	}
-	if err := s.Commit(); err != nil {
-		return nil, huma.Error500InternalServerError("save synchronized team tasks", err)
 	}
 	return &singleBody[models.TaskTraceTeamStatus]{Body: status}, nil
 }

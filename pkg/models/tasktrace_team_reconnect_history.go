@@ -70,6 +70,7 @@ func taskTraceReconnectJournal(s *xorm.Session, binding *TaskTraceTeamBinding, a
 		// BeginSync owns recovery of an interrupted transaction.
 		return nil, nil
 	}
+	journal.verifyLegacyPublication(binding)
 	return &journal, nil
 }
 
@@ -110,8 +111,12 @@ func taskTraceReconnectPrevious(journal *taskTraceTeamSyncJournal, binding *Task
 			return nil, fmt.Errorf("read original collaboration history before reconnecting: %w", err)
 		}
 	}
+	return taskTraceReconnectDeleteReceipts(journal, binding, manifest, actor, device), nil
+}
+
+func taskTraceReconnectDeleteReceipts(journal *taskTraceTeamSyncJournal, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor, device string) *TaskTraceTeamSnapshot {
 	if journal == nil || journal.PublishedHash == "" || journal.PublishedHash != binding.LastSnapshotHash {
-		return nil, nil
+		return nil
 	}
 	previous := &TaskTraceTeamSnapshot{Schema: taskTraceTeamSchema, ShareID: binding.ShareID, Actor: actor, DeviceID: device}
 	for node, rows := range journal.ReconnectDeleted {
@@ -131,9 +136,9 @@ func taskTraceReconnectPrevious(journal *taskTraceTeamSyncJournal, binding *Task
 		}
 	}
 	if len(previous.Tasks) == 0 {
-		return nil, nil
+		return nil
 	}
-	return previous, nil
+	return previous
 }
 
 // A destination may retain the manifest but not this device's actor file.

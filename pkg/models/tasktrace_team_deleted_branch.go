@@ -95,3 +95,165 @@ func taskTraceTeamSuspendedBranches(s *xorm.Session, binding *TaskTraceTeamBindi
 	}
 	return suspended, nil
 }
+
+// A parent can disappear while a member is publishing a deletion. The final
+// snapshot must omit the entire branch, but discarding the deletion with it
+// would let an offline replica bring that comment back on undo. Keep only the
+// previously published events, without bodies, files or hidden task rows.
+func taskTraceTeamKeepSuspendedDeletes(current, previous *TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, suspended map[string]bool) {
+	if previous == nil || (len(current.TaskStates) == 0 && len(previous.SuspendedDeletes) == 0) ||
+		previous.ShareID != current.ShareID || previous.DeviceID != current.DeviceID ||
+		!taskTraceTeamMembersEqual(previous.Actor, current.Actor) {
+		return
+	}
+	save := func(node string, rows []TaskTraceTeamComment) {
+		if !taskTraceTeamCan(manifest, node, "", current.Actor, true) {
+			return
+		}
+		for _, row := range rows {
+			if !taskTraceTeamSuspendedTombstone(row) {
+				continue
+			}
+			if current.SuspendedDeletes == nil {
+				current.SuspendedDeletes = map[string][]TaskTraceTeamComment{}
+			}
+			current.SuspendedDeletes[node] = append(current.SuspendedDeletes[node], row)
+		}
+	}
+	for _, task := range previous.Tasks {
+		if current.TaskStates[task.NodeID].Deleted || suspended[task.NodeID] {
+			save(task.NodeID, task.Comments)
+		}
+	}
+	if len(previous.SuspendedDeletes) == 0 {
+		return
+	}
+	active := make(map[string]*TaskTraceTeamTask, len(current.Tasks))
+	for i := range current.Tasks {
+		active[current.Tasks[i].NodeID] = &current.Tasks[i]
+	}
+	for node, rows := range previous.SuspendedDeletes {
+		task := active[node]
+		if task == nil {
+			// Only the final snapshot has the full suspended set. An interim
+			// publication must keep events while deleted ancestors are hidden.
+			if suspended == nil || suspended[node] {
+				save(node, rows)
+			}
+			continue
+		}
+		if !taskTraceTeamCan(manifest, node, "", current.Actor, true) {
+			continue
+		}
+		// The author is back online. Resume ordinary reconciliation without
+		// mistaking an explicit subsequent restore for another deletion.
+		ids := make(map[string]bool, len(task.Comments))
+		for _, row := range task.Comments {
+			ids[row.ID] = true
+		}
+		for _, row := range rows {
+			if taskTraceTeamSuspendedTombstone(row) && !ids[row.ID] {
+				task.Comments = append(task.Comments, row)
+				ids[row.ID] = true
+			}
+		}
+	}
+}
+
+func taskTraceTeamSuspendedTombstone(row TaskTraceTeamComment) bool {
+	return row.Deleted && row.ID != "" && row.Body == "" && !row.Updated.IsZero()
+}
+
+// Use suspended events only as inputs to the comment merge, never to create
+// a node, alter its fields or recover an attachment. Recheck write access when
+// the branch is restored: the member could be offline or have lost access.
+func taskTraceTeamResumeSuspendedDeletes(views []TaskTraceTeamSnapshot, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, excluded map[string]bool) []TaskTraceTeamSnapshot {
+	var events TaskTraceTeamSnapshot
+	for _, snapshot := range views {
+		if snapshot.ShareID != binding.ShareID || snapshot.DeviceID == "" {
+			continue
+		}
+		for node, rows := range snapshot.SuspendedDeletes {
+			if excluded[node] || binding.NodeTasks[node] == 0 || taskTraceTeamTaskDeleted(binding, node) ||
+				!taskTraceTeamCan(manifest, node, "", snapshot.Actor, true) {
+				continue
+			}
+			task := TaskTraceTeamTask{NodeID: node}
+			for _, row := range rows {
+				if taskTraceTeamSuspendedTombstone(row) {
+					task.Comments = append(task.Comments, row)
+				}
+			}
+			if len(task.Comments) > 0 {
+				events.Tasks = append(events.Tasks, task)
+			}
+		}
+	}
+	if len(events.Tasks) == 0 {
+		return views
+	}
+	return append(views[:len(views):len(views)], events)
+}
+
+// The owner may delete a comment and its task before the next poll. Soft
+// deleting a task keeps its comments intact, so compare their IDs exactly
+// once, against the last committed publication. Never interpret a missing
+// task, a removed local view or a copied actor file as a comment deletion.
+func taskTraceTeamCaptureBranchDeletes(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, current, previous *TaskTraceTeamSnapshot) error {
+	if previous == nil || len(current.TaskStates) == 0 || !taskTraceTeamMembersEqual(current.Actor, manifest.Owner) ||
+		binding.LastSnapshotHash == "" || !taskTraceReconnectIdentity(previous, binding, current.Actor, current.DeviceID) {
+		return nil
+	}
+	verified := false
+	for _, prior := range previous.Tasks {
+		node := prior.NodeID
+		state := current.TaskStates[node]
+		id := binding.NodeTasks[node]
+		if !state.Deleted || previous.TaskStates[node].Deleted || !taskTraceTeamMembersEqual(state.Actor, current.Actor) ||
+			len(prior.Comments) == 0 || id == 0 || binding.DeniedRead[node] {
+			continue
+		}
+		if !verified {
+			if taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash {
+				return nil
+			}
+			verified = true
+		}
+		var stored Task
+		found, err := s.Unscoped().ID(id).Get(&stored)
+		if err != nil {
+			return err
+		}
+		if !found || stored.DeletedAt.IsZero() || stored.TaskTraceViewPruned || stored.TaskTraceHiddenBy != 0 {
+			continue
+		}
+		rows, _, _, err := getAllCommentsForTasksWithoutPermissionCheck(s, []int64{id}, "", 0, 0, "asc")
+		if err != nil {
+			return err
+		}
+		present := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			author := current.Actor
+			if row.Author != nil && row.Author.Username != "" {
+				author = row.Author.Username
+			}
+			present[taskTraceTeamCommentID(binding.ShareID, node, row, author)] = true
+		}
+		for _, old := range prior.Comments {
+			if old.Deleted || old.ID == "" || present[old.ID] {
+				continue
+			}
+			if taskTraceDiscussionBody(old.Body) {
+				old.Edits = old.Edits.next(current.DeviceID)
+			}
+			old.Body = ""
+			old.Deleted = true
+			old.Updated = taskTraceNextCommentTime(old.Updated, state.Updated)
+			if current.SuspendedDeletes == nil {
+				current.SuspendedDeletes = map[string][]TaskTraceTeamComment{}
+			}
+			current.SuspendedDeletes[node] = append(current.SuspendedDeletes[node], old)
+		}
+	}
+	return nil
+}

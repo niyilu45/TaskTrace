@@ -134,11 +134,13 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 	var previous *TaskTraceTeamSnapshot
 	recovered := false
 	var journal taskTraceTeamSyncJournal
+	var committedJournal *taskTraceTeamSyncJournal
 	// A fresh import allocated the entire tree in this transaction. Any
 	// earlier attempt's numeric IDs were rolled back and must not be replayed.
 	if binding.PendingRootUID == "" {
 		if err := taskTraceTeamReadJSON(path, &journal); err == nil {
-			if journal.ID != id || journal.Generation == "" || journal.Before.ShareID != binding.ShareID || journal.Before.RootTaskID != binding.RootTaskID {
+			if journal.ID != id || journal.Generation == "" || journal.Before.ShareID != binding.ShareID ||
+				journal.Before.RootTaskID != binding.RootTaskID || !taskTraceValidWriterID(journal.Before.WriterDeviceID) {
 				return nil, nil, false, errors.New("team synchronization recovery journal does not match the local task")
 			}
 			var committed TaskTraceTeamSyncCheckpoint
@@ -158,21 +160,18 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 				*binding = before
 				previous = journal.Previous
 				recovered = true
+			} else {
+				journal.verifyLegacyPublication(binding)
+				committedJournal = &journal
 			}
 		} else if !os.IsNotExist(err) {
 			return nil, nil, false, err
 		}
 	}
-	if !recovered && len(previousOverride) > 0 {
-		// Reconnecting to a copied repository must compare against the local
-		// history actually observed at the old endpoint, not a different copy's
-		// snapshot that may contain comments this installation has never seen.
-		previous = previousOverride[0]
-	} else if !recovered && (binding.LastSnapshotHash != "" || !binding.LastSync.IsZero()) {
-		var stored TaskTraceTeamSnapshot
-		if err := taskTraceTeamReadJSON(taskTraceTeamSnapshotPath(binding, actor, device), &stored); err == nil {
-			previous = &stored
-		} else if !os.IsNotExist(err) {
+	if !recovered {
+		var err error
+		previous, err = taskTraceTeamWriterBaseline(binding, manifest, actor, device, committedJournal, previousOverride)
+		if err != nil {
 			return nil, nil, false, err
 		}
 	}
@@ -186,16 +185,36 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 	return checkpoint, previous, recovered, nil
 }
 
-func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, final TaskTraceTeamSnapshot, excluded map[string]bool) error {
+func taskTraceTeamCheckpointGeneration(binding *TaskTraceTeamBinding) (string, error) {
 	stable := *binding
 	stable.PendingRootUID = ""
 	stable.LastSync = time.Time{}
 	content, err := json.Marshal(stable)
 	if err != nil {
-		return err
+		return "", err
 	}
 	digest := sha256.Sum256(content)
-	checkpoint.Generation = hex.EncodeToString(digest[:16])
+	return hex.EncodeToString(digest[:16]), nil
+}
+
+// Older journals recorded the digest of the entire post-sync binding in
+// SQLite, including LastSnapshotHash. Only upgrade an in-memory receipt after
+// matching the committed SQLite generation and reconstructing that digest.
+func (j *taskTraceTeamSyncJournal) verifyLegacyPublication(binding *TaskTraceTeamBinding) {
+	if j.PublishedHash != "" || binding.LastSnapshotHash == "" || j.Generation == "" {
+		return
+	}
+	if generation, err := taskTraceTeamCheckpointGeneration(binding); err == nil && generation == j.Generation {
+		j.PublishedHash = binding.LastSnapshotHash
+	}
+}
+
+func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, final TaskTraceTeamSnapshot, excluded map[string]bool) error {
+	generation, err := taskTraceTeamCheckpointGeneration(binding)
+	if err != nil {
+		return err
+	}
+	checkpoint.Generation = generation
 	path := taskTraceTeamJournalPath(checkpoint.ID)
 	var journal taskTraceTeamSyncJournal
 	if err := taskTraceTeamReadJSON(path, &journal); err != nil {

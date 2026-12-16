@@ -32,7 +32,6 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/net/html"
 	"xorm.io/xorm"
-	"xorm.io/xorm/schemas"
 )
 
 const taskTraceTeamSchema = 1
@@ -129,6 +128,9 @@ type TaskTraceTeamSnapshot struct {
 	ResolutionAcks map[string]string                 `json:"resolution_acks,omitempty"`
 	Base           map[string]TaskTraceTeamBase      `json:"base,omitempty"`
 	Tasks          []TaskTraceTeamTask               `json:"tasks"`
+
+	// Bodyless comment tombstones temporarily held across a subtree deletion.
+	SuspendedDeletes map[string][]TaskTraceTeamComment `json:"suspended_deletes,omitempty"`
 }
 
 type TaskTraceTeamBase struct {
@@ -160,6 +162,7 @@ type TaskTraceTeamConflict struct {
 }
 
 type TaskTraceTeamBinding struct {
+	WriterDeviceID        string                            `json:"writer_device_id,omitempty"`
 	PendingRootUID        string                            `json:"pending_root_uid,omitempty"`
 	DeniedRead            map[string]bool                   `json:"denied_read,omitempty"`
 	TaskStates            map[string]TaskTraceTeamTaskState `json:"task_states,omitempty"`
@@ -418,7 +421,7 @@ func taskTraceTeamAcquireShareLockWithin(binding *TaskTraceTeamBinding, wait tim
 			}
 		}
 		if time.Now().After(deadline) {
-			return nil, errors.New("another computer is updating this collaborative task; retry shortly")
+			return nil, errTaskTraceShareBusy
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -443,6 +446,9 @@ func taskTraceTeamLoadState() (taskTraceTeamState, error) {
 	// A rolled-back root ID can be reused by an unrelated private task.
 	for i := len(state.Bindings) - 1; i >= 0; i-- {
 		b := &state.Bindings[i]
+		if !taskTraceValidWriterID(b.WriterDeviceID) {
+			return state, errors.New("invalid collaboration writer identity")
+		}
 		if b.PendingRootUID == "" {
 			continue
 		}
@@ -1077,7 +1083,7 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 		value.Outstanding = taskTraceTeamStripOutstandingPriorities(value.Outstanding)
 		base[node] = value
 	}
-	snapshot := TaskTraceTeamSnapshot{TaskStates: taskTraceTeamCopyTaskStates(binding.TaskStates), Schema: taskTraceTeamSchema, ShareID: binding.ShareID, Actor: actor, DeviceID: device, Updated: time.Now().UTC(), Avatar: taskTraceTeamAvatarDataURI(s, actor), ResolutionAcks: acks, Base: base, Tasks: []TaskTraceTeamTask{}}
+	snapshot := TaskTraceTeamSnapshot{TaskStates: taskTraceTeamCopyTaskStates(binding.TaskStates), Schema: taskTraceTeamSchema, ShareID: binding.ShareID, Actor: actor, DeviceID: binding.writerDevice(device), Updated: time.Now().UTC(), Avatar: taskTraceTeamAvatarDataURI(s, actor), ResolutionAcks: acks, Base: base, Tasks: []TaskTraceTeamTask{}}
 	for _, taskID := range ids {
 		task, err := GetTaskByIDSimple(s, taskID)
 		if err != nil {
@@ -2115,7 +2121,7 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 	}
 	// Only a publication that this exact installation committed is a safe
 	// anchor. The share can contain another copy after recovery or migration.
-	if previous != nil && (previous.DeviceID != device || !strings.EqualFold(previous.Actor, actor) ||
+	if previous != nil && (previous.DeviceID != binding.writerDevice(device) || !strings.EqualFold(previous.Actor, actor) ||
 		previous.ShareID != binding.ShareID || binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash) {
 		previous = nil
 	}
@@ -2668,6 +2674,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return err
 	}
 	pruned := removed.prunedNodes()
+	// A copied installation has no pruned rows at its new writer path yet.
+	publishedWriter := binding.writerDevice(state.DeviceID)
 	checkpoint, previousLocal, recovered, err := taskTraceTeamBeginSync(s, binding, &manifest, actor, state.DeviceID, pruned, previousOverride...)
 	if err != nil {
 		return err
@@ -2678,7 +2686,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := taskTraceTeamPruneMissingTaskMappings(s, binding); err != nil {
 		return err
 	}
-	snapshots, err := taskTraceTeamPrepareRestores(s, a, binding, &manifest, actor, state.DeviceID)
+	snapshots, err := taskTraceTeamPrepareRestores(s, a, binding, &manifest, actor, binding.writerDevice(state.DeviceID))
 	if err != nil {
 		return fmt.Errorf("prepare restored collaboration data: %w", err)
 	}
@@ -2697,7 +2705,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return fmt.Errorf("prepare local collaboration data: %w", err)
 	}
 	if len(pruned) != 0 {
-		published, err := taskTraceTeamReadPublishedView(binding, actor, state.DeviceID)
+		published, err := taskTraceTeamReadPublishedView(binding, actor, publishedWriter)
 		if err != nil {
 			return err
 		}
@@ -2755,6 +2763,10 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		local = *taskTraceKeepRemoteViewRows(pruned, &local, previousLocal)
 	}
 	revertedTimes := taskTraceTeamReconcileLocalCommentEvents(&local, previousLocal, time.Now().UTC())
+	if err := taskTraceTeamCaptureBranchDeletes(s, binding, &manifest, &local, previousLocal); err != nil {
+		return err
+	}
+	taskTraceTeamKeepSuspendedDeletes(&local, previousLocal, &manifest, nil)
 	localHash := taskTraceTeamSnapshotHash(local)
 	localChanged := binding.LastSnapshotHash != "" && binding.LastSnapshotHash != localHash
 	if err := taskTraceJournalNewChildren(checkpoint, binding, local); err != nil {
@@ -2833,7 +2845,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := taskTraceTeamEnsureAttachments(s, a, binding, views, excluded); err != nil {
 		return fmt.Errorf("import shared attachments: %w", err)
 	}
-	latestCommentEvents := taskTraceTeamLatestCommentEventSnapshot(views, binding, previousLocal)
+	commentViews := taskTraceTeamResumeSuspendedDeletes(views, binding, &manifest, excluded)
+	latestCommentEvents := taskTraceTeamLatestCommentEventSnapshot(commentViews, binding, previousLocal)
 	eventsByNode := taskTraceTeamTaskMap(latestCommentEvents)
 	allByNode := map[string][]struct {
 		actor string
@@ -3151,6 +3164,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return excluded[task.NodeID]
 	})
 	taskTraceTeamReconcileCommentEvents(&final, &latestCommentEvents, time.Now().UTC(), false)
+	taskTraceTeamKeepSuspendedDeletes(&final, &local, &manifest, suspended)
 	if err := taskTraceTeamWriteSnapshot(binding, final); err != nil {
 		return err
 	}
@@ -3473,68 +3487,86 @@ func taskTracePrepareImportedTree(s *xorm.Session, a web.Auth, binding *TaskTrac
 func TaskTraceTeamSync(s *xorm.Session, a web.Auth, compact ...bool) (*TaskTraceTeamStatus, error) {
 	taskTraceTeamMu.Lock()
 	defer taskTraceTeamMu.Unlock()
+	state, err := taskTraceSyncBindings(s, a, nil)
+	if err != nil {
+		return nil, err
+	}
+	return taskTraceSyncStatus(s, a, state, len(compact) > 0 && compact[0])
+}
+
+func taskTraceSyncBindings(s *xorm.Session, a web.Auth, pass *taskTraceSyncPass) (taskTraceTeamState, error) {
 	if !taskTraceTeamEnabled() {
-		return nil, errors.New("TaskTrace team sync is unavailable")
+		return taskTraceTeamState{}, errors.New("TaskTrace team sync is unavailable")
 	}
 	u, err := user.GetFromAuth(a)
 	if err != nil {
-		return nil, err
+		return taskTraceTeamState{}, err
 	}
 	state, err := taskTraceTeamLoadState()
 	if err != nil {
-		return nil, err
+		return taskTraceTeamState{}, err
 	}
-	var mergeStarted bool
+	var mergeStarted, changed bool
 	for i := range state.Bindings {
 		binding := &state.Bindings[i]
+		if pass != nil && pass.selected != nil && !pass.selected[binding.ShareID] {
+			continue
+		}
+		release, lockErr := pass.acquire(s, binding, mergeStarted)
+		if lockErr != nil {
+			binding.LastError = lockErr.Error()
+			changed = true
+			continue
+		}
+		if release == nil {
+			continue
+		}
+		changed = true
 		backupBytes, cloneErr := json.Marshal(binding)
 		if cloneErr != nil {
-			return nil, cloneErr
+			release()
+			return taskTraceTeamState{}, cloneErr
 		}
 		var backup TaskTraceTeamBinding
 		if cloneErr = json.Unmarshal(backupBytes, &backup); cloneErr != nil {
-			return nil, cloneErr
-		}
-		wait := taskTraceTeamLockWait
-		if mergeStarted && s.Engine().Dialect().URI().DBType == schemas.SQLITE {
-			// The first merge may hold SQLite's sole writer until the outer
-			// commit. Defer a contended share instead of blocking local saves.
-			wait = 0
-		}
-		release, lockErr := taskTraceTeamAcquireShareLockWithin(binding, wait)
-		if lockErr != nil {
-			binding.LastError = lockErr.Error()
-			continue
+			release()
+			return taskTraceTeamState{}, cloneErr
 		}
 		savepoint := fmt.Sprintf("tasktrace_team_sync_%d", i)
 		eventCheckpoint := events.PendingCheckpoint(s)
 		if _, err := s.Exec("SAVEPOINT " + savepoint); err != nil {
 			release()
-			return nil, fmt.Errorf("start team task synchronization: %w", err)
+			return taskTraceTeamState{}, fmt.Errorf("start team task synchronization: %w", err)
 		}
 		mergeStarted = true
 		mergeErr := taskTraceTeamMergeBinding(s, a, &state, binding, u.Username)
 		release()
 		if mergeErr != nil {
 			if _, rollbackErr := s.Exec("ROLLBACK TO SAVEPOINT " + savepoint); rollbackErr != nil {
-				return nil, fmt.Errorf("rollback failed team task synchronization: %w", rollbackErr)
+				return taskTraceTeamState{}, fmt.Errorf("rollback failed team task synchronization: %w", rollbackErr)
 			}
 			events.RollbackPendingTo(s, eventCheckpoint)
 			if _, releaseErr := s.Exec("RELEASE SAVEPOINT " + savepoint); releaseErr != nil {
-				return nil, fmt.Errorf("release failed team task synchronization: %w", releaseErr)
+				return taskTraceTeamState{}, fmt.Errorf("release failed team task synchronization: %w", releaseErr)
 			}
 			*binding = backup
 			binding.LastError = mergeErr.Error()
 			continue
 		}
 		if _, err := s.Exec("RELEASE SAVEPOINT " + savepoint); err != nil {
-			return nil, fmt.Errorf("finish team task synchronization: %w", err)
+			return taskTraceTeamState{}, fmt.Errorf("finish team task synchronization: %w", err)
 		}
 	}
-	if err := taskTraceTeamSaveState(state); err != nil {
-		return nil, err
+	if changed || pass == nil || len(pass.waiting) == 0 {
+		if err := taskTraceTeamSaveState(state); err != nil {
+			return taskTraceTeamState{}, err
+		}
 	}
-	if len(compact) > 0 && compact[0] {
+	return state, nil
+}
+
+func taskTraceSyncStatus(s *xorm.Session, a web.Auth, state taskTraceTeamState, compact bool) (*TaskTraceTeamStatus, error) {
+	if compact {
 		status := &TaskTraceTeamStatus{Enabled: true, Bindings: make([]TaskTraceTeamBindingStatus, 0, len(state.Bindings))}
 		for _, binding := range state.Bindings {
 			conflicts := make([]TaskTraceTeamConflict, len(binding.Conflicts))
@@ -3683,6 +3715,13 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
 	}
+	previous, err := taskTraceTeamReadPublishedView(binding, u.Username, binding.writerDevice(state.DeviceID))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := taskTraceCheckWriterBeforeResolve(s, binding, &manifest, u.Username, state.DeviceID, previous); err != nil {
+		return nil, err
+	}
 	before, err := taskTraceTeamBuildSnapshot(s, binding, u.Username, state.DeviceID)
 	if err != nil {
 		return nil, err
@@ -3708,10 +3747,6 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	// Conflict resolution also replaces this device's entire snapshot.
 	// Rebuilding from database rows alone would discard deletion events and
 	// let an offline member bring withdrawn progress back on reconnect.
-	previous, err := taskTraceTeamReadPublishedView(binding, u.Username, state.DeviceID)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
 	raw := snapshot
 	taskTraceTeamProtectSnapshotPermissions(&snapshot, previous, &manifest, u.Username)
 	pending := map[string]bool{}
@@ -3719,6 +3754,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 		snapshot = *taskTraceKeepRemoteViewRows(pending, &snapshot, previous)
 	}
 	taskTraceTeamReconcileLocalCommentEvents(&snapshot, previous, time.Now().UTC())
+	taskTraceTeamKeepSuspendedDeletes(&snapshot, previous, &manifest, nil)
 	if err := taskTraceTeamWriteResolutions(binding, records); err != nil {
 		return nil, err
 	}

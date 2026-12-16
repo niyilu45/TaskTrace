@@ -184,12 +184,14 @@ log:
             self.process.terminate()
             self.process.wait(timeout=15)
 
-    def request(self, method, path, body=None, *, status=None, previous=None, content_type=None, undo=False):
+    def request(self, method, path, body=None, *, status=None, previous=None, content_type=None, undo=False, confirm_share=False):
         if not content_type:
             content_type = "application/merge-patch+json" if method == "PATCH" else "application/json"
         headers = {"Content-Type": content_type}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
+        if confirm_share:
+            headers["X-TaskTrace-Confirm-Share"] = "true"
         if undo:
             headers["X-TaskTrace-Undo"] = "1"
         if previous is not None:
@@ -860,6 +862,335 @@ def test_overlapping_share_notifications(server):
         rows = member.request("GET", history)
         check(len(rows) == 2 and {r["team"]["id"] for r in rows} == {event, second["id"]},
               "missing or duplicate history after clear all")
+
+
+def add_other_share(owner, member):
+    other = owner.task("Other project work")
+    state = owner.state
+    original, = state["bindings"]
+    share = str(uuid.uuid4())
+    folder = owner.team / "tasks" / share
+    folder.mkdir(parents=True)
+    manifest = read_json(owner.folder / "manifest.json")
+    base = {"root": dict(manifest["base"]["root"], title="Other project work")}
+    manifest.update(share_id=share, root_node="root", base=base, permissions={"root": manifest["permissions"]["root"]})
+    write_json(folder / "manifest.json", manifest)
+    state["bindings"].append({
+        "owner": owner.name, "members": original["members"], "repository": str(owner.team),
+        "share_id": share, "secret": original["secret"], "root_task_id": other, "project_id": owner.project,
+        "node_tasks": {"root": other}, "base": base, "notify": True,
+    })
+    write_json(owner.data / "team-sync.json", state)
+    status = owner.request("POST", SYNC)
+    binding, = [b for b in status["bindings"] if b["share_id"] == share]
+    result = member.request("POST", "/tasktrace/team/import", dict(link=binding["link"], project_id=member.project))
+    received, = [b for b in result["bindings"] if b["share_id"] == share]
+    return other, received["root_task_id"], folder
+
+
+def test_busy_share_retry(server):
+    """Attempt every available share and wait for only busy shares outside SQLite."""
+    with clients(server, "bob") as (owner, member):
+        other, received, folder = add_other_share(owner, member)
+        for index, locked in enumerate((folder, owner.folder)):
+            value = f"Revision {index}"
+            change_task(owner, title=value)
+            owner.request("PATCH", f"/tasks/{other}", {"title": value})
+            owner.request("POST", SYNC)
+            lock = locked / ".tasktrace-write.lock"
+            ready, busy = (member.task_id, received) if index == 0 else (received, member.task_id)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                # A different member is publishing, with the busy task first or last.
+                lock.write_text("other-writer")
+                try:
+                    endpoint = SYNC if index == 0 else SYNC + "?compact=true"
+                    attempt = pool.submit(member.request, "POST", endpoint)
+                    deadline = time.monotonic() + 5
+                    while member.request("GET", f"/tasks/{ready}")["title"] != value:
+                        check(time.monotonic() < deadline, "busy task held up an unrelated merge")
+                        time.sleep(0.03)
+                    check(not attempt.done(), "sync skipped a contended task without retrying")
+                    check(member.request("GET", f"/tasks/{busy}")["title"] != value, "lock was ignored")
+                    report = progress("bob", f"Saved while waiting {index}")
+                    write = pool.submit(member.request, "POST", f"/tasks/{ready}/comments", {"comment": report})
+                    write.result(timeout=3)
+                    check(not attempt.done(), "local save had to wait for synchronization to finish")
+                finally:
+                    lock.unlink()
+                status = attempt.result(timeout=5)
+            check(len(status["bindings"]) == 2, "retry omitted a completed share")
+            check(not any(b.get("last_error") for b in status["bindings"]), "temporary lock became an error")
+            check(member.request("GET", f"/tasks/{busy}")["title"] == value, "busy share stayed stale")
+            member.request("POST", SYNC)
+            owner.request("POST", SYNC)
+            target = owner.task_id if index == 0 else other
+            rows = owner.request("GET", f"/tasks/{target}/comments")["items"]
+            check(sum(f"Saved while waiting {index}" in r["comment"] for r in rows) == 1,
+                  "a write during retry was lost or repeated")
+
+
+def move_tree(peer, child, parent, *, project=None, status=None, confirm=False):
+    project = project or peer.project
+    with closing(sqlite3.connect(peer.database.as_uri() + "?mode=ro", uri=True)) as conn:
+        view, = conn.execute("SELECT id FROM project_views WHERE project_id=? ORDER BY id LIMIT 1",
+                             (project,)).fetchone()
+    body = dict(project_id=project, project_view_id=view, parent_id=parent)
+    return peer.request("POST", f"/tasks/{child}/move", body, status=status, confirm_share=confirm)
+
+
+def test_share_personal_subtree(server):
+    """Only explicit consent can attach existing personal history to a collaboration."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, reviewer = peers
+        parent = member.state["bindings"][0]["node_tasks"]["child"]
+        new_parent = member.task("Pending shared child", parent)
+        private = member.task("Personal tree")
+        nested = member.task("Personal nested", private)
+        image = pixel((3, 40, 200))
+        original = member.task_id
+        member.task_id = private
+        member.post(progress(member.name, "Personal report " + member.upload(image)))
+        member.task_id = original
+        for target in (parent, new_parent):
+            failure = move_tree(member, private, target, status=409)
+            check(failure["code"] == 4100, "missing share confirmation")
+            for child, other, kind in ((private, target, "parenttask"), (target, private, "subtask")):
+                member.request("POST", f"/tasks/{child}/relations",
+                               dict(other_task_id=other, relation_kind=kind), status=409)
+        exchange(*peers)
+        for peer in peers:
+            ids = peer.state["bindings"][0]["node_tasks"]
+            check(len(ids) == 3, "unconfirmed personal tasks published")
+            if peer is member:
+                check(private not in ids.values() and nested not in ids.values(), "private tree attached")
+            for tid in ids.values():
+                check("Personal" not in peer.request("GET", f"/tasks/{tid}")["title"], "private title shared")
+        check(not (owner.folder / "attachments" / hashlib.sha256(image).hexdigest()).exists(),
+              "unconfirmed image published")
+        move_tree(member, private, parent, confirm=True)
+        exchange(*peers)
+        for peer in (owner, reviewer):
+            ids = peer.state["bindings"][0]["node_tasks"]
+            check(len(ids) == 5, "confirmed move did not share the full tree")
+            tasks = {peer.request("GET", f"/tasks/{tid}")["title"]: tid for tid in ids.values()}
+            check("Personal nested" in tasks, "missing descendant")
+            peer.task_id = tasks["Personal tree"]
+            row, = [c for c in peer.history() if "Personal report" in c]
+            peer.check_image(row, image)
+
+
+def test_share_move_boundaries(server):
+    """Changing one's own local placement must not transfer tasks to a second team."""
+    with clients(server, "bob") as (owner, member):
+        other, target, _ = add_other_share(owner, member)
+        child = member.state["bindings"][0]["node_tasks"]["child"]
+        failure = move_tree(member, child, target, confirm=True, status=409)
+        check(failure["code"] == 4091, "independent shares cannot be joined by confirming a move")
+        for left, right, kind in ((child, target, "parenttask"), (target, child, "subtask")):
+            member.request("POST", f"/tasks/{left}/relations", dict(other_task_id=right, relation_kind=kind),
+                           status=409)
+        local = member.request("POST", "/projects", {"title": "Personal project"})["id"]
+        parent = member.request("POST", f"/projects/{local}/tasks", {"title": "Personal parent"})["id"]
+        move_tree(member, child, parent, project=local)
+        added = member.request("POST", f"/projects/{local}/tasks",
+                               {"title": "Only for original share", "parent_task_id": child})["id"]
+        move_tree(member, parent, target, confirm=True, status=409)
+        for peer in (member, owner, member):
+            result = peer.request("POST", SYNC)
+            check(not result["conflicts"] and not any(b.get("last_error") for b in result["bindings"]),
+                  "personal placement caused a conflict")
+        owned = owner.state["bindings"]
+        one, = [b for b in owned if b["root_task_id"] == owner.task_id]
+        two, = [b for b in owned if b["root_task_id"] == other]
+        check(len(one["node_tasks"]) == 3 and len(two["node_tasks"]) == 1, "share scopes crossed")
+        check(member.request("GET", f"/tasks/{added}")["project_id"] == local, "local project lost")
+        check(owner.request("GET", f'/tasks/{one["node_tasks"]["child"]}')["project_id"] == owner.project,
+              "local placement changed another member's project")
+
+
+def test_subtree_undo_preserves_deleted_comments(server):
+    """A paused branch must carry deletes even while their author is offline."""
+    def child(peer):
+        return peer.state["bindings"][0]["node_tasks"]["child"]
+
+    def notes(peer):
+        return peer.request("GET", f"/tasks/{child(peer)}/comments")["items"]
+
+    def visible(peer):
+        comments = [row["comment"] for row in notes(peer)]
+        check(not any("Withdrawn" in body for body in comments), f"{peer.name}: revived comment")
+        check(sum("Keep this" in body for body in comments) == 1, f"{peer.name}: lost sibling")
+
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        path = f"/tasks/{child(writer)}/comments"
+        for body in ("<p>Keep this</p>", "<p>Withdrawn comment</p>", progress(writer.name, "Withdrawn daily")):
+            writer.request("POST", path, {"comment": body})
+        exchange(*peers)
+        exchange(*peers)
+        for row in notes(writer):
+            if "Withdrawn" in row["comment"]:
+                writer.request("DELETE", f'{path}/{row["id"]}')
+        visible(writer)
+        writer.request("PATCH", f"/tasks/{child(writer)}", {"title": "Pending rename"})
+        leaf = writer.task("Added concurrently", child(writer))
+        writer.request("POST", f"/tasks/{leaf}/comments", {"comment": progress(writer.name, "Leaf report")})
+        owner.request("DELETE", f"/tasks/{child(owner)}", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        owner.sync()
+        for _ in range(2):
+            writer.sync()
+            writer.request("GET", f"/tasks/{leaf}", status=404)
+            published = read_json(next((owner.folder / "actors").glob(f'*/{writer.state["device_id"]}.json')))
+            check(all(row["node_id"] == "root" for row in published["tasks"]), "published hidden branch")
+            deletes = published.get("suspended_deletes", {}).get("child", [])
+            check(len(deletes) == 2 and all(c["deleted"] and not c["body"] for c in deletes),
+                  "the branch did not retain exactly the two bodyless deletion events")
+        writer.stop()
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(owner, observer)
+        for peer in (owner, observer):
+            visible(peer)
+        writer.start()
+        exchange(writer, owner, observer)
+        exchange(*peers)
+        for peer in peers:
+            visible(peer)
+            check(peer.request("GET", f"/tasks/{child(peer)}")["title"] == "Pending rename",
+                  f"{peer.name}: restore dropped a pending edit")
+            nodes = peer.state["bindings"][0]["node_tasks"]
+            leaf_node, = set(nodes) - {"root", "child"}
+            task = peer.request("GET", f"/tasks/{nodes[leaf_node]}")
+            check(task["title"] == "Added concurrently", f"{peer.name}: lost pending child")
+            comments = peer.request("GET", f"/tasks/{nodes[leaf_node]}/comments")["items"]
+            check(len(comments) == 1 and "Leaf report" in comments[0]["comment"], "lost child report")
+
+
+def test_same_poll_subtree_comment_removal(server):
+    """Only the comment removed before the task was deleted should stay gone."""
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+
+        def child(peer):
+            return peer.state["bindings"][0]["node_tasks"]["child"]
+
+        def notes(peer):
+            return peer.request("GET", f"/tasks/{child(peer)}/comments")["items"]
+
+        path = f"/tasks/{child(owner)}/comments"
+        owner.request("POST", path, {"comment": progress(owner.name, "Discard this report")})
+        writer.request("POST", f"/tasks/{child(writer)}/comments", {"comment": "<p>Keep this note</p>"})
+        exchange(*peers)
+        exchange(*peers)
+        removed, = [row for row in notes(owner) if "Discard" in row["comment"]]
+        owner.request("DELETE", f'{path}/{removed["id"]}')
+        for _ in range(2):
+            owner.request("DELETE", f"/tasks/{child(owner)}", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            owner.sync()
+            owner.sync()
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            exchange(*peers)
+            for peer in peers:
+                kept, = notes(peer)
+                check("Keep this note" in kept["comment"], f"{peer.name}: restored wrong note")
+
+
+def test_same_account_copied_data(server):
+    verify_account_copy(server, legacy=False)
+
+
+def test_same_account_legacy_copy(server):
+    verify_account_copy(server, legacy=True)
+
+
+def verify_account_copy(server, *, legacy):
+    """Using a restored data folder on a second PC must not overwrite the first PC's edits."""
+    with clients(server, "bob") as (owner, first):
+        owner.post(checklist(item("x", "Entry-X", "Note-X"), item("y", "Entry-Y")))
+        owner.sync()
+        first.sync()
+        first.sync()
+        first.stop()
+        second = Peer(server, first.root / "second-device", first.name)
+        try:
+            # Model a full copy of stopped local data, including the last
+            # committed SQLite checkpoint and the publisher ID stored in JSON.
+            with closing(sqlite3.connect(first.database.as_uri() + "?mode=ro", uri=True)) as source:
+                with closing(sqlite3.connect(second.database)) as destination:
+                    source.backup(destination)
+            for path in first.data.rglob("*.json"):
+                copied = second.data / path.relative_to(first.data)
+                copied.parent.mkdir(parents=True, exist_ok=True)
+                copied.write_bytes(path.read_bytes())
+            config = first.config.read_text(encoding="utf-8")
+            config = config.replace(f":{first.port}", f":{second.port}")
+            config = config.replace(first.data.as_posix(), second.data.as_posix())
+            second.config.write_text(config, encoding="utf-8")
+            second.token, second.project, second.task_id = first.token, first.project, first.task_id
+            check(first.state["device_id"] == second.state["device_id"], "copy lost publisher ID")
+            if legacy:
+                # Older releases only recorded the generation digest in both stores.
+                for peer in (first, second):
+                    for path in (peer.data / "team-sync-recovery").glob("*.json"):
+                        journal = read_json(path)
+                        del journal["published_hash"]
+                        write_json(path, journal)
+            first.start()
+            second.start()
+            peers = (owner, first, second)
+            change_task(first, title="First title")
+            change_task(second, description="<p>Second description</p>")
+            first.replace_list("Entry-X", "First entry")
+            second.replace_list("Note-X", "Second note")
+            first.post(progress(first.name, "Report from PC1"))
+            second.post(progress(second.name, "Report from PC2"))
+            pending_child = second.task("New child after restore", second.task_id)
+            first.sync()
+            with (second.data / "team-sync.json").open("rb"):
+                second.request("POST", SYNC, status=500)
+            second.stop()
+            second.start()
+            second.sync()
+            owner.sync()
+
+            def check_reports(peer):
+                rows = peer.history()
+                for label in ("Report from PC1", "Report from PC2"):
+                    check(sum(label in row for row in rows) == 1, f"{peer.name}: lost or duplicated {label}")
+                check_task(peer, title="First title", description="<p>Second description</p>")
+                html = peer.current_list()["comment"]
+                check("First entry" in html and "Second note" in html, f"{peer.name}: lost item edit")
+
+            check_reports(owner)
+            check(pending_child in second.state["bindings"][0]["node_tasks"].values(), "lost pending child")
+            check(len(owner.state["bindings"][0]["node_tasks"]) == 3, "missing or duplicated child on retry")
+            first.stop()
+            second.stop()
+            second.start()
+            first.start()
+            second.import_from(owner)
+            exchange(*peers)
+            for peer in peers:
+                check_reports(peer)
+                check(len(peer.state["bindings"][0]["node_tasks"]) == 3, "duplicate after reimport")
+            snapshots = owner.folder / "actors" / first.name
+            files = {p.name for p in snapshots.glob("*.json")}
+            check(len(files) == 2, "the two writers still overwrite the same publication")
+            change_task(first, title="PC1 title")
+            change_task(second, title="PC2 title")
+            first.sync()
+            conflict = expect_title_conflict(second, "PC1 title", "PC2 title")
+            for peer in (owner, first):
+                other = expect_title_conflict(peer, "PC1 title", "PC2 title")
+                check(conflict["id"] == other["id"], "different conflicts for the same writes")
+            resolve_choice(second, conflict, "PC1 title")
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, title="PC1 title")
+            check(files == {p.name for p in snapshots.glob("*.json")}, "unstable publisher ID")
+        finally:
+            second.stop()
 
 
 def test_disconnect(server):
@@ -2074,6 +2405,13 @@ def main():
         test_reconnect_after_source_disappears,
         test_reconnect_twice_same_route,
         test_overlapping_share_notifications,
+        test_busy_share_retry,
+        test_share_personal_subtree,
+        test_share_move_boundaries,
+        test_subtree_undo_preserves_deleted_comments,
+        test_same_poll_subtree_comment_removal,
+        test_same_account_copied_data,
+        test_same_account_legacy_copy,
         test_disconnect,
         test_comment_access,
         test_offline_comment_revert,

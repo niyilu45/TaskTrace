@@ -6,8 +6,8 @@ import {taskHierarchySpan, TASK_DEPTH_MESSAGE} from '@/helpers/taskHierarchyDept
 
 vi.mock('@/client/generated', () => ({tasksCreate: vi.fn(), tasksRelationsCreate: vi.fn(), patchTasksRead: vi.fn()}))
 vi.mock('@/services/task', () => ({default: class {loading = false}}))
-const relationService = vi.hoisted(() => ({remove: vi.fn()}))
-vi.mock('@/services/taskRelation', () => ({default: class {loading = false; delete = relationService.remove}}))
+const relationService = vi.hoisted(() => ({remove: vi.fn(), create: vi.fn()}))
+vi.mock('@/services/taskRelation', () => ({default: class {loading = false; delete = relationService.remove; create = relationService.create}}))
 const taskStore = vi.hoisted(() => ({createNewTask: vi.fn(), delete: vi.fn()}))
 vi.mock('@/stores/tasks', () => ({useTaskStore: () => taskStore}))
 vi.mock('@/stores/projects', () => ({useProjectStore: () => ({projects: {}})}))
@@ -17,7 +17,7 @@ vi.mock('vue-i18n', async original => ({...(await original<typeof import('vue-i1
 vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
 vi.mock('@/helpers/taskHierarchyDepth', () => ({taskHierarchySpan: vi.fn(async () => 1), createSubtaskRequestKey: () => crypto.randomUUID(), MAX_TASK_DEPTH: 5, TASK_DEPTH_MESSAGE: '最多五级'}))
 vi.mock('@/helpers/tasktraceUndo', () => ({useTasktraceUndoGuard: vi.fn(), undoGroupHeaders: () => ({})}))
-vi.mock('@/message', () => ({error: vi.fn(), success: vi.fn(), getErrorText: (cause: Error) => cause.message}))
+vi.mock('@/message', () => ({error: vi.fn(), success: vi.fn(), getErrorText: (cause: Error & {response?: {data?: {message?: string}}}) => cause.response?.data?.message || cause.message}))
 
 const global = {stubs: {XButton: true, Icon: true, Multiselect: {name: 'Multiselect', emits: ['create'], template: '<button class="quick-create" @click="$emit(\'create\', \'Quick child\')">Create</button>'}, FancyCheckbox: true, QuickAddMagic: true, Modal: {name: 'Modal', props: ['enabled'], emits: ['submit'], template: '<div v-if="enabled"><slot name="header" /><slot name="text" /><button class="confirm-delete" @click="$emit(\'submit\')">Confirm</button></div>'}, RouterLink: {template: '<a><slot /></a>'}}, mocks: {$t: (key: string) => key}, directives: {focus: {}, tooltip: {}}}
 
@@ -27,6 +27,21 @@ beforeEach(() => {
 })
 
 describe('atomic subtask creation', () => {
+	it('guides an existing personal subtask to the overview instead of sharing it through relations', async () => {
+		const message = '移动后会共享任务。请在概览中确认后再移动。'
+		relationService.create.mockRejectedValueOnce({response: {status: 409, data: {code: 4100, message}}})
+		const wrapper = mount(RelatedTasks, {props: {taskId: 42, projectId: 7, editEnabled: true}, global})
+		await flushPromises()
+		await wrapper.get('#showRelatedTasksFormButton').trigger('click')
+		wrapper.getComponent({name: 'Multiselect'}).vm.$emit('update:modelValue', {id: 99, title: '个人任务'})
+		await wrapper.get('.field.has-addons.mbe-4 x-button-stub').trigger('click')
+		await flushPromises()
+		expect(relationService.create).toHaveBeenCalledOnce()
+		expect(wrapper.text()).toContain(message)
+		expect(wrapper.text()).not.toContain('请检查权限后重试')
+		wrapper.unmount()
+	})
+
 	it('deletes a subtask entity instead of unlinking it into a standalone task', async () => {
 		taskStore.delete.mockResolvedValueOnce({})
 		const child = {id: 99, title: 'Delete this child', projectId: 7, done: false}

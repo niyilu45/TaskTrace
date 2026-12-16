@@ -109,7 +109,7 @@ import {shouldShowTaskInListView} from '@/composables/useTaskListFiltering'
 import {PERMISSIONS as Permissions} from '@/constants/permissions'
 import type {ITask} from '@/modelTypes/ITask'
 import {taskMovePlan, type TaskDropZone} from '@/helpers/taskTreeDrag'
-import {tasksTasktraceMove} from '@/client/generated'
+import {taskMoveErrorText, useTaskTreeMove} from '@/composables/useTaskTreeMove'
 import {error, success} from '@/message'
 import {isSavedFilter, useSavedFilter} from '@/services/savedFilter'
 
@@ -228,6 +228,7 @@ interface TaskDropPayload extends TaskDragPayload {
 
 const draggedTaskId = ref(0)
 const dragMoveSaving = ref(false)
+const moveTree = useTaskTreeMove(() => allTasks.value, () => props.viewId)
 let treeDropHandled = false
 
 function handleTaskDragStart({task}: TaskDragPayload) {
@@ -240,7 +241,7 @@ async function saveTreeMove(parentId: number, beforeTaskId: number) {
 	if (!draggedTaskId.value || dragMoveSaving.value || !allTasks.value.some(task => task.id === draggedTaskId.value)) return
 	dragMoveSaving.value = true
 	try {
-		await tasksTasktraceMove({
+		const moved = await moveTree({
 			path: {task: draggedTaskId.value},
 			body: {
 				parent_id: parentId,
@@ -248,10 +249,11 @@ async function saveTreeMove(parentId: number, beforeTaskId: number) {
 				project_view_id: props.viewId,
 			},
 		})
+		if (!moved) return
 		await loadTasks(false)
 		success({message: '任务及其全部子任务已移动，遗留事项保持在原任务中。'})
-	} catch {
-		error({message: '任务移动失败。请确认没有形成循环，并且任务层级不超过 5 级。'})
+	} catch (cause) {
+		error({message: taskMoveErrorText(cause)})
 		await loadTasks(false)
 	} finally {
 		dragMoveSaving.value = false

@@ -30,6 +30,7 @@ import (
 
 // TaskTraceMove changes a task's parent and manual position in one transaction.
 type TaskTraceMove struct {
+	ConfirmShare    bool    `json:"-" xorm:"-"`
 	TaskID          int64   `json:"task_id" readOnly:"true" doc:"Task being moved, taken from the URL."`
 	ProjectID       int64   `json:"project_id,omitempty" minimum:"0" doc:"Destination project. Zero keeps the current project. All descendants move with the task."`
 	ParentID        int64   `json:"parent_id" minimum:"0" doc:"New parent in the destination project; zero makes the task a root task."`
@@ -152,6 +153,11 @@ func (m *TaskTraceMove) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
 			return can, err
 		}
 	}
+	if !m.sameParent() {
+		if err := taskTraceCheckShareMove(s, m.TaskID, m.ParentID, m.ConfirmShare); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
 }
 
@@ -183,7 +189,7 @@ func (m *TaskTraceMove) canMoveSource(s *xorm.Session, a web.Auth) (bool, error)
 			return false, err
 		}
 		if target != nil && target.ShareID != binding.ShareID {
-			return false, ErrTaskTraceMoveInvalid{"Move the shared task to a project or a personal parent task."}
+			return false, ErrTaskTraceMoveInvalid{"不能将已有协作任务移入其他共享范围。可以移到个人任务下或项目根目录。"} //nolint:gosmopolitan // Local collaboration prompt.
 		}
 	}
 	m.localPlacement = binding

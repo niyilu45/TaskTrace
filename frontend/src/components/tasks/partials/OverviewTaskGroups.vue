@@ -118,11 +118,12 @@ import {PERMISSIONS} from '@/constants/permissions'
 import type {ITask} from '@/modelTypes/ITask'
 import {groupOverviewTasks} from '@/helpers/overviewTasks'
 import {taskSubtreeIds} from '@/helpers/taskTreeDrag'
-import {tasksTasktraceMove} from '@/client/generated'
-import {error, getErrorText, success} from '@/message'
+import {taskMoveErrorText, useTaskTreeMove} from '@/composables/useTaskTreeMove'
+import {error, success} from '@/message'
 const props = defineProps<{tasks: ITask[], ancestors: ITask[], loading?: boolean, showEmptyProjects?: boolean}>()
 const emit = defineEmits<{taskUpdated: [task: ITask], taskMoved: []}>()
 const projectStore = useProjectStore()
+const moveTree = useTaskTreeMove(() => [...props.tasks, ...props.ancestors])
 const groups = computed(() => {
 	const extraProjects = props.showEmptyProjects || draggedTask.value
 		? Object.values(projectStore.projects)
@@ -213,17 +214,18 @@ async function moveTask(projectId: number, parentId: number) {
 	}
 	saving.value = true
 	try {
-		await tasksTasktraceMove({
+		const moved = await moveTree({
 			path: {task: source.id},
 			body: {project_id: projectId, parent_id: parentId, before_task_id: 0, project_view_id: view.id},
 			throwOnError: true,
 		})
+		if (!moved) return
 		if (parentId) collapsedTasks.value.delete(parentId)
 		collapsedProjects.value.delete(projectId)
 		emit('taskMoved')
 		success({message: '任务及其全部子任务已移动，遗留事项保持在原任务中。'})
 	} catch (cause) {
-		error({message: '任务移动失败，请检查编辑权限以及任务层级是否超过 5 级。' + getErrorText(cause)})
+		error({message: taskMoveErrorText(cause)})
 	} finally {
 		saving.value = false
 		endDrag()

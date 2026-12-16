@@ -49,8 +49,9 @@ func RegisterTaskTraceMoveRoutes(api huma.API) {
 }
 
 func tasksTaskTraceMove(ctx context.Context, in *struct {
-	TaskID int64 `path:"task" doc:"Task to move."`
-	Body   models.TaskTraceMove
+	TaskID       int64 `path:"task" doc:"Task to move."`
+	ConfirmShare bool  `header:"X-TaskTrace-Confirm-Share" doc:"Explicitly share an existing personal subtree after reviewing the destination."`
+	Body         models.TaskTraceMove
 }) (*singleBody[models.TaskTraceMove], error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
@@ -58,6 +59,7 @@ func tasksTaskTraceMove(ctx context.Context, in *struct {
 	}
 	m := &in.Body
 	m.TaskID = in.TaskID
+	m.ConfirmShare = in.ConfirmShare
 	if err := handler.DoCreate(ctx, m, a); err != nil {
 		return nil, translateDomainError(err)
 	}

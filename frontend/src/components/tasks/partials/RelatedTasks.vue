@@ -325,7 +325,7 @@ import {useProjectStore} from '@/stores/projects'
 import {useAuthStore} from '@/stores/auth'
 import {playPopSound} from '@/helpers/playPop'
 import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
-import {TaskSaveTimeoutError, taskSaveFailureMessage, taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
+import {TaskSaveTimeoutError, taskSaveFailureMessage, taskSaveProblem, taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
 
 const props = withDefaults(defineProps<{
 	taskId: number,
@@ -594,6 +594,7 @@ async function addTaskRelation() {
 		return
 	}
 
+	const editor = subtaskEditor
 	try {
 		await taskRelationService.create(new TaskRelationModel({
 			taskId: props.taskId,
@@ -601,9 +602,14 @@ async function addTaskRelation() {
 			relationKind: newTaskRelation.kind,
 		}))
 	} catch (cause) {
-		subtaskMessage.value = `关联失败：${getErrorText(cause)}。所选事项已保留，请检查权限后重试。`
+		if (editor !== subtaskEditor) return
+		const {code, detail} = taskSaveProblem(cause)
+		subtaskMessage.value = (code === 4100 || code === 4091) && detail
+			? detail
+			: `关联失败：${getErrorText(cause)}。所选事项已保留，请检查权限后重试。`
 		return
 	}
+	if (editor !== subtaskEditor) return
 	relatedTasks.value[newTaskRelation.kind] = [
 		...(relatedTasks.value[newTaskRelation.kind] || []),
 		task,

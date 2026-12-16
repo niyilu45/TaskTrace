@@ -38,23 +38,24 @@ func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTrace
 	if err != nil {
 		return nil, err
 	}
+	writer := binding.writerDevice(state.DeviceID)
 	var published *TaskTraceTeamSnapshot
 	if moving {
 		target := *binding
 		target.Repository = repository
-		published, err = taskTraceTeamReadPublishedView(&target, actor, state.DeviceID)
+		published, err = taskTraceTeamReadPublishedView(&target, actor, writer)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
-	previous, err := taskTraceReconnectPrevious(journal, binding, &manifest, actor, state.DeviceID, published, moving)
+	previous, err := taskTraceReconnectPrevious(journal, binding, &manifest, actor, writer, published, moving)
 	if err != nil {
 		return nil, err
 	}
 	binding.Repository = repository
 	binding.Members = manifest.Members
 	if moving {
-		binding.Base, err = taskTraceTeamReconnectionBase(binding, &manifest, originalRepository, actor, state.DeviceID, published, journal != nil)
+		binding.Base, err = taskTraceTeamReconnectionBase(binding, &manifest, originalRepository, actor, writer, published, journal != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -67,7 +68,7 @@ func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTrace
 	if err != nil {
 		return nil, err
 	}
-	restored, err := plan.hydrate(s, a, binding, actor, state.DeviceID)
+	restored, err := plan.hydrate(s, a, binding, actor, writer)
 	if err != nil {
 		return nil, err
 	}

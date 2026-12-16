@@ -38,6 +38,26 @@ func (rel *TaskRelation) CanDelete(s *xorm.Session, a web.Auth) (bool, error) {
 
 // CanCreate checks if a user can create a new relation between two relations
 func (rel *TaskRelation) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
+	can, err := rel.canLinkTasks(s, a)
+	if err != nil || !can {
+		return can, err
+	}
+	if rel.RelationKind != RelationKindParenttask && rel.RelationKind != RelationKindSubtask {
+		return true, nil
+	}
+	parent, child := rel.TaskID, rel.OtherTaskID
+	if rel.RelationKind == RelationKindParenttask {
+		parent, child = child, parent
+	}
+	if err := taskTraceCheckShareMove(s, child, parent, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// canLinkTasks also checks an atomic new-child creation, before the newly
+// inserted row has a parent or can be visible to any other transaction.
+func (rel *TaskRelation) canLinkTasks(s *xorm.Session, a web.Auth) (bool, error) {
 	// Check if the relation kind is valid
 	if !rel.RelationKind.isValid() {
 		return false, ErrInvalidRelationKind{Kind: rel.RelationKind}
