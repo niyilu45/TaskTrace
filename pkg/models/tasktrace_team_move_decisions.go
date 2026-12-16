@@ -69,6 +69,26 @@ func taskTraceRebaseReviewedMoves(manifest *TaskTraceTeamManifest, decisions map
 	}
 }
 
+// When two members move the same row to different lists, a decision can
+// refer to a location that this device never saw. Creating the chosen row
+// there gives the next drag a second (and incorrect) editing baseline.
+// Only skip replay for an already committed decision at a retired address
+// with no local value or baseline. A real pending edit or delete at that
+// address must still take the ordinary resolution path.
+func (record taskTraceTeamResolutionRecord) retiredItem(manifest *TaskTraceTeamManifest, local TaskTraceTeamSnapshot) bool {
+	item, ok := strings.CutPrefix(record.Field, "outstanding:")
+	if !ok || item == "" || record.ID == "" || manifest.AcceptedFields["resolution:"+record.NodeID+":"+record.Field] != record.ID {
+		return false
+	}
+	route, ok := manifest.ItemRoutes[taskTraceTeamPermissionKey(record.NodeID, item)]
+	if !ok || route.From != record.NodeID || route.Item != item || route.To == route.From || route.To == "" {
+		return false
+	}
+	return taskTraceTeamBaseValue(local.Base[route.From], record.Field) == "" &&
+		taskTraceTeamBaseValue(local.Base[route.To], record.Field) != "" &&
+		taskTraceTeamFieldValue(taskTraceTeamTaskMap(local)[route.From], record.Field) == ""
+}
+
 // Missing from the source can mean a delete or a queued drag. Only rebase
 // the latter onto the exact losing version published by this installation.
 // Keep genuine deletion checkpoints anchored to their original baseline.

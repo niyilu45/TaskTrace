@@ -19,6 +19,8 @@ package models
 import (
 	"slices"
 	"strings"
+
+	"xorm.io/xorm"
 )
 
 // The same item can be edited on a replica still looking at its old task.
@@ -345,4 +347,172 @@ func taskTraceMergeItemOrder(shared []string, current, previous string) []string
 		}
 	}
 	return ordered
+}
+
+// A move can leave an obsolete, read-only ACL at its original address.
+// Project an edit saved before the move onto the current writable item. Use
+// the same trusted baseline as the per-item hold, never a recovered replica.
+func taskTraceResumeGrantedRoutes(local *TaskTraceTeamSnapshot, previous *TaskTraceTeamSnapshot, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest) taskTraceResumedRoutes {
+	if len(manifest.ItemRoutes) == 0 || previous == nil || taskTraceTeamMembersEqual(manifest.Owner, local.Actor) {
+		return nil
+	}
+	var resumed taskTraceResumedRoutes
+	var tasks map[string]*TaskTraceTeamTask
+	var old map[string]TaskTraceTeamTask
+	for _, r := range manifest.ItemRoutes {
+		if !r.canResume(manifest, local.Actor) || taskTraceTeamBaseValue(local.Base[r.From], r.field()) == "" {
+			continue
+		}
+		if tasks == nil {
+			if !taskTraceReconnectIdentity(previous, binding, local.Actor, local.DeviceID) ||
+				binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash {
+				return nil
+			}
+			tasks = make(map[string]*TaskTraceTeamTask, len(local.Tasks))
+			for i := range local.Tasks {
+				tasks[local.Tasks[i].NodeID] = &local.Tasks[i]
+			}
+			old = taskTraceTeamTaskMap(*previous)
+		}
+		source, target := tasks[r.From], tasks[r.To]
+		prior, known := old[r.From]
+		if source == nil || target == nil || !known || taskTraceTeamFieldValue(*source, r.field()) == "" {
+			continue
+		}
+		list := taskTraceHoldListChanges(*source, prior, local.Base[r.From], []string{r.Item})
+		if list.local[r.Item] == "" {
+			continue
+		}
+		r.project(local, manifest, tasks)
+		if taskTraceTeamFieldValue(*source, r.field()) != "" {
+			// An independently edited copy exists at both ends.
+			continue
+		}
+		resumed = append(resumed, list.relocate(source, target, local.Actor))
+		// Permission filtering restores the last published source row. Keep
+		// that unchanged value here too so it is not a fresh local removal.
+		if value := taskTraceTeamFieldValue(prior, r.field()); value != "" {
+			source.Outstanding = taskTraceOverlayItems(source.Outstanding, map[string]string{r.Item: value})
+		}
+	}
+	return resumed
+}
+
+func (r taskTraceItemRoute) canResume(manifest *TaskTraceTeamManifest, actor string) bool {
+	return r.From != r.To && r.Item != "" && len(manifest.Permissions[taskTraceTeamPermissionKey(r.To, r.Item)]) != 0 &&
+		!taskTraceTeamCan(manifest, r.From, r.Item, actor, true) &&
+		taskTraceTeamCan(manifest, r.From, r.Item, actor, false) &&
+		taskTraceTeamCan(manifest, r.From, "", actor, true) &&
+		taskTraceTeamCan(manifest, r.To, "", actor, true) &&
+		taskTraceTeamCan(manifest, r.To, r.Item, actor, true)
+}
+
+type taskTraceResumedRoute struct {
+	from, to string
+	actor    string
+	events   map[string]string
+	files    []TaskTraceTeamAttachment
+	target   []TaskTraceTeamAttachment
+}
+
+type taskTraceResumedRoutes []taskTraceResumedRoute
+
+// Route only the writer's unpublished events and private attachments. Existing
+// history and files used by other entries stay on the original task. Reflect
+// the change locally in the merge transaction before rebuilding the snapshot.
+func (list *taskTraceHeldList) relocate(source, target *TaskTraceTeamTask, actor string) taskTraceResumedRoute {
+	plan := taskTraceResumedRoute{from: source.NodeID, to: target.NodeID, actor: actor, events: map[string]string{}}
+	source.Comments = slices.DeleteFunc(source.Comments, func(event TaskTraceTeamComment) bool {
+		prior, held := list.events[event.ID]
+		if !held || prior.ID != "" || !taskTraceTeamMembersEqual(event.Author, actor) {
+			return false
+		}
+		event.Body = taskTraceTeamCanonicalAttachmentPaths(event.Body, source.Attachments)
+		plan.events[event.ID] = event.Body
+		target.Comments = append(target.Comments, event)
+		return true
+	})
+	files := source.Attachments
+	list.protectFiles(source)
+	for _, file := range source.Attachments {
+		delete(list.files, file.ID)
+	}
+	for _, file := range files {
+		if !list.files[file.ID] || file.localSource == nil {
+			continue
+		}
+		plan.files = append(plan.files, file)
+	}
+	target.Attachments = taskTraceTeamMergeAttachmentMetadata(target.Attachments, plan.files)
+	plan.target = target.Attachments
+	return plan
+}
+
+// A second pending move can still exclude either endpoint. Do not change
+// SQLite until the entire connected group has passed the move checks.
+func (plans taskTraceResumedRoutes) apply(s *xorm.Session, binding *TaskTraceTeamBinding, pending map[string]bool, moves []taskTraceItemTransfer) error {
+	if len(plans) == 0 {
+		return nil
+	}
+	for {
+		count := len(pending)
+		for _, plan := range plans {
+			if pending[plan.from] || pending[plan.to] {
+				pending[plan.from], pending[plan.to] = true, true
+			}
+		}
+		for _, move := range moves {
+			for _, stop := range move.destinations() {
+				if pending[move.from] || pending[stop] {
+					move.hold(pending)
+					break
+				}
+			}
+		}
+		if len(pending) == count {
+			break
+		}
+	}
+	for _, plan := range plans {
+		if !pending[plan.from] {
+			if err := plan.commit(s, binding); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (plan taskTraceResumedRoute) commit(s *xorm.Session, binding *TaskTraceTeamBinding) error {
+	from, to := binding.NodeTasks[plan.from], binding.NodeTasks[plan.to]
+	for _, file := range plan.files {
+		if _, err := s.ID(file.SourceAttachmentID).Where("task_id = ?", from).Cols("task_id").Update(&TaskAttachment{TaskID: to}); err != nil {
+			return err
+		}
+		delete(binding.LocalAttachments, taskTraceTeamLocalAttachmentKey(plan.from, file.ID))
+		key := taskTraceTeamLocalAttachmentKey(plan.to, file.ID)
+		if binding.LocalAttachments[key] == 0 {
+			binding.LocalAttachments[key] = file.SourceAttachmentID
+		}
+	}
+	if len(plan.events) == 0 {
+		return nil
+	}
+	var rows []TaskComment
+	if err := s.Where("task_id = ?", from).Find(&rows); err != nil {
+		return err
+	}
+	for i := range rows {
+		row := &rows[i]
+		body, ok := plan.events[taskTraceTeamCommentID(binding.ShareID, plan.from, row, plan.actor)]
+		if !ok {
+			continue
+		}
+		row.TaskID = to
+		row.Comment = taskTraceTeamRewriteAttachments(body, to, plan.target, binding)
+		if _, err := s.ID(row.ID).NoAutoTime().Cols("task_id", "comment").Update(row); err != nil {
+			return err
+		}
+	}
+	return nil
 }

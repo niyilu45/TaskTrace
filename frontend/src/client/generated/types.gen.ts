@@ -3172,6 +3172,10 @@ export type TaskTraceTeamConflict = {
     readonly base_preview?: string;
     field?: string;
     id?: string;
+    /**
+     * Independently selectable fields of a multi-field outstanding conflict.
+     */
+    readonly item_fields?: Array<string> | null;
     node_id?: string;
     options?: Array<TaskTraceTeamConflictOption> | null;
     share_id?: string;
@@ -3337,6 +3341,7 @@ export type TaskTraceTeamNotification = {
     created?: string;
     id?: string;
     node_id?: string;
+    outstanding_id?: string;
     /**
      * Whether the current user has read this notification on this installation. Reading keeps the notification in the list.
      */
@@ -3464,6 +3469,12 @@ export type TaskTraceTeamRepositoryMember = {
 
 export type TaskTraceTeamResolution = {
     conflict_id?: string;
+    /**
+     * For a multi-field item resolution leave value empty and select each item_fields entry by index. Zero selects the base, one selects the first option.
+     */
+    item_choices?: {
+        [key: string]: number;
+    };
     value?: string;
 };
 
@@ -5874,6 +5885,7 @@ export type TaskTraceTeamNotificationWritable = {
     created?: string;
     id?: string;
     node_id?: string;
+    outstanding_id?: string;
     share_id?: string;
     shared_comment_id?: string;
     task_id?: number;
@@ -10829,6 +10841,12 @@ export type TaskCommentsListResponse = TaskCommentsListResponses[keyof TaskComme
 
 export type TaskCommentsCreateData = {
     body: TaskCommentWritable;
+    headers?: {
+        /**
+         * For marked daily progress only, SHA-256 of the selected previous HTML in UTF-8, or of the empty string for the first entry.
+         */
+        'X-TaskTrace-Comment-SHA256'?: string;
+    };
     path: {
         task: number;
     };
@@ -10861,6 +10879,12 @@ export type TaskCommentsCreateResponse = TaskCommentsCreateResponses[keyof TaskC
 
 export type TaskCommentsDeleteData = {
     body?: never;
+    headers?: {
+        /**
+         * Optional SHA-256 digest of the original HTML comment in UTF-8. Reject stale deletes with 409.
+         */
+        'X-TaskTrace-Comment-SHA256'?: string;
+    };
     path: {
         task: number;
         commentid: number;
@@ -10940,6 +10964,12 @@ export type TaskCommentsReadResponse = TaskCommentsReadResponses[keyof TaskComme
 
 export type PatchTaskCommentsReadData = {
     body: Array<JsonPatchOp> | null;
+    headers?: {
+        /**
+         * Optional SHA-256 digest of the original HTML comment in UTF-8. Reject stale writes with 409.
+         */
+        'X-TaskTrace-Comment-SHA256'?: string;
+    };
     path: {
         task: number;
         commentid: number;
@@ -10968,16 +10998,17 @@ export type PatchTaskCommentsReadResponse = PatchTaskCommentsReadResponses[keyof
 
 export type TaskCommentsUpdateData = {
     body: TaskCommentReadBodyWritable;
+    headers?: {
+        /**
+         * Optional SHA-256 digest of the original HTML comment in UTF-8. Reject stale writes with 409.
+         */
+        'X-TaskTrace-Comment-SHA256'?: string;
+    };
     path: {
         task: number;
         commentid: number;
     };
-    query?: {
-        /**
-         * How rich-text fields are exchanged. See the API description.
-         */
-        format?: 'html' | 'markdown';
-    };
+    query?: never;
     url: '/tasks/{task}/comments/{commentid}';
 };
 
@@ -11186,6 +11217,12 @@ export type TasksTasktraceMarkdownResponse = TasksTasktraceMarkdownResponses[key
 
 export type TasksTasktraceMoveData = {
     body: TaskTraceMoveWritable;
+    headers?: {
+        /**
+         * Explicitly share an existing personal subtree after reviewing the destination.
+         */
+        'X-TaskTrace-Confirm-Share'?: boolean;
+    };
     path: {
         /**
          * Task to move.
@@ -11216,6 +11253,12 @@ export type TasksTasktraceMoveResponse = TasksTasktraceMoveResponses[keyof Tasks
 
 export type TasksOutstandingMoveData = {
     body: TaskTraceOutstandingMoveWritable;
+    headers?: {
+        /**
+         * Confirm transferring this item between personal and shared tasks.
+         */
+        'X-TaskTrace-Confirm-Share'?: boolean;
+    };
     path: {
         /**
          * Source task containing the outstanding item.

@@ -226,3 +226,13 @@ func (list *taskTraceHeldList) protectFiles(task *TaskTraceTeamTask) {
 		return list.files[file.ID] && !shared[node][file.ID]
 	})
 }
+
+// A blocked drag still protects its whole path. Only independent moves
+// authorized at every stop can proceed beside a held sibling.
+func (held taskTraceHeldItems) excludePending(pending map[string]bool) {
+	for node := range held {
+		if pending[node] {
+			delete(held, node)
+		}
+	}
+}

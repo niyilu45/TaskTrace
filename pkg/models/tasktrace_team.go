@@ -160,6 +160,7 @@ type TaskTraceTeamConflict struct {
 	Base        string                        `json:"base"`
 	BasePreview string                        `json:"base_preview,omitempty" readOnly:"true" doc:"Display-only base HTML with local attachment URLs."`
 	Options     []TaskTraceTeamConflictOption `json:"options"`
+	ItemFields  []string                      `json:"item_fields,omitempty" readOnly:"true" doc:"Independently selectable fields of a multi-field outstanding conflict."`
 }
 
 type TaskTraceTeamBinding struct {
@@ -231,8 +232,9 @@ type TaskTraceTeamNotificationsDeleteRequest struct {
 }
 
 type TaskTraceTeamResolution struct {
-	ConflictID string `json:"conflict_id"`
-	Value      string `json:"value"`
+	ConflictID  string         `json:"conflict_id"`
+	Value       string         `json:"value"`
+	ItemChoices map[string]int `json:"item_choices,omitempty" doc:"For a multi-field item resolution leave value empty and select each item_fields entry by index. Zero selects the base, one selects the first option."`
 }
 
 type TaskTraceTeamResolveRequest struct {
@@ -2155,6 +2157,12 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 					return err
 				}
 			}
+			// A decision already applied at a new location must not
+			// fabricate another source row when this device reconnects.
+			if record.retiredItem(manifest, before) {
+				binding.ResolutionAcks[key] = record.ID
+				continue
+			}
 			pendingItem := record.pendingItemEdit(binding, previous, before)
 			if pendingItem {
 				if err := record.rebasePendingMove(s, binding, previous, before); err != nil {
@@ -2753,6 +2761,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return err
 	}
+	resumed := taskTraceResumeGrantedRoutes(&local, previousLocal, binding, &manifest)
 	beforeProtection := local
 	taskTraceTeamProtectSnapshotPermissions(&local, previousLocal, &manifest, actor)
 	retainPending := removed.unpublishedNodes(beforeProtection, local, &manifest, previousLocal)
@@ -2760,6 +2769,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	pendingRemoved := len(retainPending) != 0
 	pendingEdit := taskTraceProtectPendingEdits(beforeProtection, local, previousLocal, &manifest, binding, retainPending)
 	pendingEdit = taskTraceHoldMovedEdits(beforeProtection, &manifest, retainPending) || pendingEdit
+	heldItems := taskTraceIsolateHeldItems(beforeProtection, previousLocal, binding, &manifest, retainPending, nil, removed)
 	pendingCount := len(retainPending)
 	moves, err := taskTracePlanItemMoves(s, binding, &manifest, beforeProtection, retainPending)
 	if err != nil {
@@ -2767,7 +2777,10 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	}
 	taskTracePlanIndependentMoveFiles(moves, binding, &manifest, beforeProtection, previousLocal)
 	pendingEdit = pendingEdit || len(retainPending) > pendingCount
-	heldItems := taskTraceIsolateHeldItems(beforeProtection, previousLocal, binding, &manifest, retainPending, moves, removed)
+	if err := resumed.apply(s, binding, retainPending, moves); err != nil {
+		return err
+	}
+	heldItems.excludePending(retainPending)
 	pendingEdit = pendingEdit || len(heldItems) != 0
 	heldItems.protect(&local, &manifest)
 	if taskTraceApplyMoveRules(&manifest, moves, retainPending) || permissionsChanged {
@@ -3684,14 +3697,14 @@ func TaskTraceTeamConfigure(s *xorm.Session, a web.Auth, request TaskTraceTeamCo
 // Check the whole batch against the current manifest while holding the share
 // lock. A stale dialog must not resolve even the first field of a mixed batch.
 func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor string, records map[string]taskTraceTeamResolutionRecord, choices []TaskTraceTeamResolution) ([]taskTraceTeamResolutionRecord, error) {
-	values := make(map[string]string, len(choices))
+	values := make(map[string]TaskTraceTeamResolution, len(choices))
 	for _, choice := range choices {
-		values[choice.ConflictID] = choice.Value
+		values[choice.ConflictID] = choice
 	}
 	remaining := []TaskTraceTeamConflict{}
 	planned := make([]taskTraceTeamResolutionRecord, 0, len(choices))
 	for _, conflict := range binding.Conflicts {
-		value, ok := values[conflict.ID]
+		choice, ok := values[conflict.ID]
 		if !ok {
 			remaining = append(remaining, conflict)
 			continue
@@ -3713,15 +3726,9 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 			(records[key].ID != "" && records[key].ID != binding.ResolutionAcks[key]) {
 			return nil, errTaskTraceStaleResolution{}
 		}
-		valid := value == conflict.Base
-		for _, option := range conflict.Options {
-			if option.Value == value {
-				valid = true
-				break
-			}
-		}
-		if !valid {
-			return nil, errors.New("invalid conflict resolution")
+		value, err := conflict.resolveValue(choice)
+		if err != nil {
+			return nil, err
 		}
 		versions := binding.ConflictVersions[conflict.ID]
 		if shared, exists := manifest.Base[node]; exists && len(versions) > 0 {

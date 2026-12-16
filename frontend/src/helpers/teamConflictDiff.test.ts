@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {changedText, conflictDetails, conflictVersions} from './teamConflictDiff'
+import {changedText, conflictChoices, conflictDetails, conflictVersions} from './teamConflictDiff'
 
 describe('team conflict differences', () => {
 	it('separates an outstanding note, completion and reminder from the title', () => {
@@ -54,6 +54,39 @@ describe('team conflict differences', () => {
 		expect(versions[1].details.find(detail => detail.key === 'note')?.images).toContain('前<img src="/api/v1/tasks/1/attachments/1">后')
 		expect(versions[1].value).toBe('raw')
 	})
+	it('groups identical field values while retaining original indices and multiple member names', () => {
+		const {groups, retained} = conflictChoices({
+			field: 'outstanding:item', item_fields: ['content', 'note'],
+			base: '原值', options: [
+				{author: '甲', value: '内容 A<aside data-tasktrace-outstanding-note>备注 A</aside>'},
+				{author: '乙', value: '内容 A<aside data-tasktrace-outstanding-note>备注 B</aside>'},
+				{author: '丙', value: '内容 C<aside data-tasktrace-outstanding-note>备注 A</aside>'},
+			],
+		})
+		expect(groups.map(group => group.field)).toEqual(['content', 'note'])
+		expect(groups[0].versions.map(version => version.index)).toEqual([0, 1, 3])
+		expect(groups[0].versions[1].author).toBe('甲、乙')
+		expect(groups[1].versions.map(version => version.index)).toEqual([0, 1, 2])
+		expect(groups[1].versions[1].author).toBe('甲、丙')
+		expect(retained.map(detail => detail.key)).toEqual(['done', 'completion', 'reminder', 'repeat'])
+	})
+
+	it('groups reminder time and recurrence together and never creates a repeat choice', () => {
+		const item = (day: number, progress: number) => {
+			const rule = JSON.stringify({weekdays: [1, day], startDate: '2026-10-12', endDate: '2026-10-31', time: '09:00'})
+			return `<span data-tasktrace-outstanding-state="true" data-progress="${progress}" data-reminder="2026-10-12T09:00:00Z" data-reminder-repeat='${rule}'></span>开会`
+		}
+		const {groups, retained} = conflictChoices({
+			field: 'outstanding:item', item_fields: ['reminder', 'completion'], base: item(2, 10),
+			options: [{value: item(3, 40)}, {value: item(3, 70)}, {value: item(5, 40)}],
+		})
+		expect(groups[0].versions.map(version => version.index)).toEqual([0, 1, 3])
+		expect(groups[0].versions[1].details.map(detail => detail.key)).toEqual(['reminder', 'repeat'])
+		expect(groups[0].versions[1].details[1].text).toContain('周三')
+		expect(groups[1].versions.map(version => version.details[0].text)).toEqual(['10%', '40%', '70%'])
+		expect(retained.map(detail => detail.key)).toEqual(['content', 'done', 'note'])
+	})
+
 	it('keeps every exact raw resolution value, including deletion', () => {
 		const versions = conflictVersions({field: 'title', base: 'Before', options: [{author: 'A', value: ''}]})
 		expect(versions.map(item => item.value)).toEqual(['Before', ''])

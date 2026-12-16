@@ -46,29 +46,67 @@
 				>
 					<div class="conflict-context">
 						<h3>{{ active.task_title }} · {{ conflictFieldLabel(active.field) }}</h3>
-						<p>高亮处与上次同步不同。选择一个完整版本，然后保存这一项。</p>
+						<p v-if="byField">
+							请为每个有差异的字段选择要保留的版本。已选 {{ selectedCount }} / {{ choices.groups.length }} 项
+						</p>
+						<p v-else>
+							高亮处与上次同步不同。选择一个完整版本，然后保存这一项。
+						</p>
 					</div>
+					<details
+						v-if="choices.retained.length"
+						class="preserved"
+					>
+						<summary>自动保留 · {{ choices.retained.map(detail => detail.label).join('、') }}</summary>
+						<dl>
+							<div
+								v-for="detail in choices.retained"
+								:key="detail.key"
+								class="version-field"
+							>
+								<dt>{{ detail.label }}</dt>
+								<dd class="version-images">
+									<ReadonlyRichText
+										v-if="detail.images"
+										:html="detail.images"
+										:deduplicate-images="false"
+									/>
+									<template v-else>
+										{{ detail.text }}
+									</template>
+								</dd>
+							</div>
+						</dl>
+					</details>
 					<fieldset
+						v-for="group in choices.groups"
+						:key="`${active.id}-${group.field}`"
+						:data-field="group.field"
 						class="conflict-versions"
+						:class="{'by-field': byField}"
 						:disabled="saving"
 					>
-						<legend class="is-sr-only">
-							选择此冲突要保留的版本
+						<legend :class="byField ? 'field-heading' : 'is-sr-only'">
+							{{ group.label }}
+							<small v-if="byField">{{ selected[group.field] === undefined ? '待选择' : '已选择' }}</small>
 						</legend>
 						<section
-							v-for="version in versions"
+							v-for="version in group.versions"
 							:key="`${active.id}-${version.key}`"
 							class="conflict-version"
-							:class="{'is-selected': selected === version.key}"
+							:class="{'is-selected': selected[group.field] === version.index}"
 						>
 							<label class="version-heading">
 								<input
-									v-model="selected"
+									v-model="selected[group.field]"
 									type="radio"
-									:name="`conflict-${active.id}`"
-									:value="version.key"
+									:name="`conflict-${active.id}-${group.field}`"
+									:value="version.index"
 								>
-								<span><strong>{{ version.label }}</strong><span v-if="version.author">{{ version.author.split('、').map(teamStore.displayNameFor).join('、') }}</span></span>
+								<span>
+									<strong>{{ byField && version.author ? displayAuthors(version.author) : version.label }}</strong>
+									<span v-if="!byField && version.author">{{ displayAuthors(version.author) }}</span>
+								</span>
 							</label>
 							<dl class="version-details">
 								<div
@@ -77,7 +115,10 @@
 									class="version-field"
 									:class="{'is-changed': isChanged(version.key, detail)}"
 								>
-									<dt>{{ detail.label }}<span v-if="isChanged(version.key, detail)">有差异</span></dt>
+									<dt :class="{'is-sr-only': byField && version.details.length === 1}">
+										{{ detail.label }}
+										<span v-if="isChanged(version.key, detail)">有差异</span>
+									</dt>
 									<dd v-if="!detail.images">
 										<template
 											v-for="(part, index) in segments(version.key, detail)"
@@ -100,7 +141,7 @@
 						</section>
 					</fieldset>
 					<p
-						v-if="selectedVersion?.value === '' && active.field?.startsWith('outstanding')"
+						v-if="!byField && resolution?.value === '' && active.field?.startsWith('outstanding')"
 						class="conflict-delete-hint"
 					>
 						所选版本不保留此遗留事项，保存后该条目将被移除。
@@ -123,7 +164,7 @@
 						</XButton>
 						<XButton
 							variant="primary"
-							:disabled="saving || !selectedVersion"
+							:disabled="saving || !resolution"
 							@click="save"
 						>
 							{{ saving ? '正在保存…' : '保存此项并继续' }}
@@ -152,16 +193,26 @@ import ReadonlyRichText from '@/components/tasks/partials/ReadonlyRichText.vue'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import {getErrorText} from '@/message'
 import {taskSaveStatus} from '@/helpers/taskSave'
-import {changedText, conflictFieldLabel, conflictVersions, type ConflictDetail} from '@/helpers/teamConflictDiff'
+import {changedText, conflictFieldLabel, conflictChoices, type ConflictDetail} from '@/helpers/teamConflictDiff'
 
 defineEmits<{close: []}>()
 const teamStore = useTasktraceTeamStore()
 const conflicts = computed(() => teamStore.status.conflicts || [])
 const activeId = ref('')
 const active = computed(() => conflicts.value.find(item => item.id === activeId.value))
-const versions = computed(() => active.value ? conflictVersions(active.value) : [])
-const selected = ref('')
-const selectedVersion = computed(() => versions.value.find(version => version.key === selected.value))
+const choices = computed(() => conflictChoices(active.value))
+const versions = computed(() => choices.value.versions)
+const byField = computed(() => choices.value.groups.length > 1)
+const selected = ref<Record<string, number>>({})
+const selectedCount = computed(() => choices.value.groups.filter(group =>
+	group.versions.some(version => version.index === selected.value[group.field]),
+).length)
+const resolution = computed(() => {
+	const {groups} = choices.value
+	if (selectedCount.value !== groups.length) return
+	if (!byField.value) return {value: versions.value[selected.value.whole].value}
+	return {value: '', item_choices: Object.fromEntries(groups.map(group => [group.field, selected.value[group.field]]))}
+})
 const saving = ref(false)
 const saveError = ref('')
 const resultMessage = ref('')
@@ -178,15 +229,19 @@ const review = computed(() => ({
 	id: active.value?.id,
 	share: active.value?.share_id,
 	field: active.value?.field,
+	itemFields: active.value?.item_fields?.slice(),
 	base: active.value?.base || '',
 	options: active.value?.options?.map(({author, value}) => ({author, value})),
 }))
 watch(review, (current, previous) => {
 	if (equal(current, previous)) return
-	if (current.id === previous.id && selected.value) resultMessage.value = '版本内容已变化，请重新核对并选择。'
-	selected.value = ''
+	if (current.id === previous.id && Object.keys(selected.value).length) resultMessage.value = '版本内容已变化，请重新核对并选择。'
+	selected.value = {}
 	saveError.value = ''
 })
+function displayAuthors(names: string) {
+	return names.split('、').map(teamStore.displayNameFor).join('、')
+}
 function isChanged(key: string, detail: ConflictDetail) {
 	return key !== 'base' && versions.value[0]?.details.find(base => base.key === detail.key)?.comparison !== detail.comparison
 }
@@ -200,7 +255,7 @@ function skip() {
 	resultMessage.value = '已跳过，未修改这一项'
 }
 async function save() {
-	const conflict = active.value, version = selectedVersion.value
+	const conflict = active.value, version = resolution.value
 	if (!conflict?.id || !conflict.share_id || !version || saving.value) return
 	saving.value = true
 	saveError.value = ''
@@ -211,7 +266,7 @@ async function save() {
 			resultMessage.value = '这一项已被更新或处理，请重新查看当前差异。'
 			return
 		}
-		await teamStore.resolve(conflict.share_id, [{conflict_id: conflict.id, value: version.value}])
+		await teamStore.resolve(conflict.share_id, [{conflict_id: conflict.id, ...version}])
 		if (conflicts.value.some(item => item.id === conflict.id)) throw new Error('此项仍未处理，请检查共享目录连接后重试。')
 		resolvedCount.value++
 		resultMessage.value = `已保存 ${resolvedCount.value} 项，其他未选中的冲突保持不变`
@@ -222,7 +277,7 @@ async function save() {
 		}
 		// Another device changed the available versions. Never repeat the
 		// original choice after synchronizing a different set of options.
-		selected.value = ''
+		selected.value = {}
 		resultMessage.value = '其他成员已更新或处理此项，正在同步…'
 		try {
 			const latest = await teamStore.sync()
@@ -321,7 +376,50 @@ async function save() {
 	font-weight: 650;
 	overflow-wrap: anywhere;
 }
+.preserved {
+	margin-block-start: .75rem;
+	border-radius: .375rem;
+	background: var(--grey-50);
+}
+.preserved summary {
+	padding: .6rem .75rem;
+	font-size: .85rem;
+	cursor: pointer;
+}
+.preserved dl {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+	margin: 0;
+}
+.field-heading {
+	font-size: .95rem;
+	font-weight: 650;
+	margin-block-end: .5rem;
+}
+.field-heading small {
+	color: var(--grey-600);
+	font-weight: 400;
+	margin-inline-start: .5rem;
+}
+.by-field .version-heading {
+	align-items: center;
+	min-block-size: 0;
+	padding: .5rem .7rem;
+	overflow-wrap: anywhere;
+	font-size: .85rem;
+}
+.by-field .version-heading input {
+	margin-block-start: 0;
+	flex-shrink: 0;
+}
+.by-field .version-field, .preserved .version-field {
+	padding: .5rem .7rem;
+}
+.by-field .is-selected .version-heading {
+	color: var(--primary);
+}
 .conflict-versions {
+	min-inline-size: 0;
 	display: grid;
 	grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
 	gap: .75rem;

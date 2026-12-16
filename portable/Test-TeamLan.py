@@ -2378,6 +2378,258 @@ def test_parallel_writers_during_downgrade(server):
                     restarts[iteration].start()
 
 
+def test_move_after_routed_item_decision(server):
+    """A reviewed contributor may still drag from the original pre-review list."""
+    for fresh in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            owner.task("Other", owner.task_id)
+            owner.post(checklist(item("entry", "Heading", "Initial"), item("keep", "Neighbor")))
+            exchange(*peers)
+            other, = set(owner.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+            for peer, target, note in ((owner, "child", "Rejected note"), (writer, other, "Selected note")):
+                transfer(peer, peer.task_id, node_id(peer, target))
+                peer.task_id = node_id(peer, target)
+                peer.replace_list("Initial", note)
+                peer.sync(conflicts=int(peer is writer))
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            check(conflict["node_id"] == other, "initial review used the wrong list")
+            selected, = [o["value"] for o in conflict["options"] if "Selected note" in o["value"]]
+            resolve_choice(reviewer, conflict, selected)
+            transfer(reviewer, node_id(reviewer, other), node_id(reviewer, "child"))
+            reviewer.sync()
+
+            # The original sender did not pull the review or see its temporary location.
+            transfer(owner, owner.task_id, node_id(owner, "root"))
+            owner.task_id = node_id(owner, "root")
+            if fresh:
+                owner.replace_list("Rejected note", "Fresh note")
+                for peer in (owner, owner, writer, reviewer):
+                    conflict, = peer.sync(conflicts=1)["conflicts"]
+                    values = [o["value"] for o in conflict["options"]]
+                    check(conflict["node_id"] == "root" and len(values) == 2 and
+                          any("Selected note" in v for v in values) and
+                          any("Fresh note" in v for v in values) and
+                          all("Rejected note" not in v for v in values), "fresh conflict lost or stale choice returned")
+                selected, = [v for v in values if "Selected note" in v]
+                resolve_choice(reviewer, conflict, selected)
+            else:
+                owner.replace_list("Heading", "Updated title")
+                owner.sync()
+
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    peer.task_id = node_id(peer, "root")
+                    entry, = task_entries(peer, peer.task_id)
+                    check("Selected note" in entry and "Rejected note" not in entry, "reviewed note overwritten")
+                    check(("Heading" if fresh else "Updated title") in entry, "independent title edit lost")
+                    check("Neighbor" in peer.current_list()["comment"], "neighbor lost")
+                    for old in ("child", other):
+                        check(not task_entries(peer, node_id(peer, old)), "reviewed row duplicated at old list")
+
+
+def test_multi_field_item_decision(server):
+    """Choose independent title/note revisions without dropping the agreed progress."""
+    for order in (0, 1, 2):
+        with clients(server, "bob", "carol", "dave", "eve") as peers:
+            owner, writer, first, second, reviewer = peers
+            owner.post(checklist(item("entry", "Heading", "Memo"), item("keep", "Neighbor")))
+            exchange(*peers)
+            owner.replace_list("Heading", "A-title")
+            writer.replace_list("Heading", "B-title")
+            image = pixel((123, 32, 71))
+            first.replace_list("Memo", "C-note" + first.upload(image))
+            second.replace_list("Memo", "D-note" + second.upload(pixel((12, 70, 51))))
+            reviewer.replace_list('data-progress="0"', 'data-progress="80"')
+            schedules = [(owner, writer, first, second), (owner, second, first, writer),
+                         (first, second, owner, writer)]
+            for peer in schedules[order]:
+                peer.request("POST", SYNC)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            check(conflict["item_fields"] == ["content", "note"], "wrong independent choices")
+            variants = [conflict["base"], *[opt["value"] for opt in conflict["options"]]]
+            title = next(i for i, value in enumerate(variants) if "B-title" in value)
+            note = next(i for i, value in enumerate(variants) if "C-note" in value)
+
+            def resolve(fields, status=201):
+                choice = dict(conflict_id=conflict["id"], value="", item_choices=fields)
+                return reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]),
+                                        status=status)
+
+            resolve(dict(content=title), status=422)
+            resolve(dict(content=title, note=len(variants)), status=422)
+            resolve(dict(content=title, completion=note), status=422)
+            check(not resolve(dict(content=title, note=note))["conflicts"], "multi-part decision not applied")
+            reviewer.stop()
+            reviewer.start()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    row, = task_entries(peer, peer.task_id)
+                    check(all(v in row for v in ("B-title", "C-note", 'data-progress="80"')),
+                          f"{peer.name}: partial choice or progress lost")
+                    check("A-title" not in row and "D-note" not in row, "obsolete alternative returned")
+                    check("Neighbor" in peer.current_list()["comment"], "unrelated entry lost")
+                    peer.check_image(row, image)
+
+
+def test_held_item_independent_move(server):
+    """Moving a writable sibling must not block either task or publish a held item."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        visible, private = pixel((16, 20, 31)), pixel((12, 53, 37))
+        digest = hashlib.sha256(private).hexdigest()
+        owner.post(checklist(item("x", "Original"), item("entry", "Movable", owner.upload(visible)),
+                             item("z", "Before")))
+        exchange(*peers)
+        writer.replace_list("Original", "Deferred" + writer.upload(private))
+        change_access(owner, writer, "root/outstanding/x", False)
+        writer.sync(pending=True)
+        transfer(writer, writer.task_id, node_id(writer, "child"))
+        writer.post(progress(writer.name, "Writer-progress"))
+        owner.post(progress(owner.name, "Owner-progress"))
+        owner.replace_list("Before", "After")
+        for attempt in range(2):
+            if attempt:
+                writer.stop()
+                writer.start()
+            writer.sync(pending=True)
+            owner.sync()
+            observer.sync()
+            writer.sync(pending=True)
+            for peer in peers:
+                root = peer.current_list()["comment"]
+                check(not task_entries(peer, peer.task_id) and "After" in root, "source did not sync")
+                check(("Deferred" in root) == (peer is writer), "wrong pending view")
+                if peer is writer:
+                    peer.check_image(root, private)
+                for message in ("Writer-progress", "Owner-progress"):
+                    check(sum(message in row for row in peer.history()) == 1, "unrelated progress stalled")
+                dest = node_id(peer, "child")
+                moved, = task_entries(peer, dest)
+                path, = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", moved)
+                check(path.startswith(f"/tasks/{dest}/") and peer.request("GET", path) == visible,
+                      "wrong image at the moved sibling")
+            check(not (owner.folder / "attachments" / digest).exists(), "private blob was published")
+            for path in (owner.folder / "actors").glob("*/*.json"):
+                body = path.read_text(encoding="utf-8")
+                check("Deferred" not in body and digest not in body, "pending activity or photo leaked")
+        change_access(owner, writer, "root/outstanding/x", True)
+        exchange(*peers)
+        for peer in peers:
+            peer.check_image(peer.current_list()["comment"], private)
+            check(len(task_entries(peer, node_id(peer, "child"))) == 1, "duplicate after item regrant")
+
+
+def test_held_item_relocated_grant(server):
+    """Only the current item needs a fresh write grant after somebody else moves it."""
+    for competing in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, observer = peers
+            image = pixel((72, 35, 65))
+            digest = hashlib.sha256(image).hexdigest()
+            owner.post(checklist(item("entry", "Initial-X", "Old-note"), item("keep", "Keep")))
+            exchange(*peers)
+            writer.replace_list("Initial-X", "Held-X")
+            writer.replace_list("Old-note", "Held-note" + writer.upload(image))
+            change_access(owner, writer, "root/outstanding/entry", False)
+            writer.sync(pending=True)
+            if competing:
+                owner.replace_list("Initial-X", "Other-X")
+            transfer(owner, owner.task_id, node_id(owner, "child"))
+            owner.sync()
+            observer.sync()
+            for attempt in range(2):
+                if attempt:
+                    writer.stop()
+                    writer.start()
+                writer.sync(pending=True)
+                check(not (owner.folder / "attachments" / digest).exists(), "early private blob")
+                for path in (owner.folder / "actors").glob("*/*.json"):
+                    body = path.read_text(encoding="utf-8")
+                    check(all(v not in body for v in ("Held-X", "Held-note", digest)), "early private data")
+            # The old address is no longer editable from the UI.
+            change_access(owner, writer, "child/outstanding/entry", True)
+            if competing:
+                conflict, = writer.sync(conflicts=1)["conflicts"]
+                check(conflict["node_id"] == "child" and conflict["field"] == "outstanding:entry",
+                      "wrong conflict location after permission restore")
+                values = [row["value"] for row in conflict["options"]]
+                check(len(values) == 2 and any("Other-X" in v for v in values), "missing competing title")
+                chosen, = [v for v in values if "Held-X" in v]
+                resolve_choice(writer, conflict, chosen)
+            else:
+                writer.sync()
+            for attempt in range(2):
+                if attempt:
+                    writer.stop()
+                    writer.start()
+                exchange(*peers)
+                for peer in peers:
+                    check(not task_entries(peer, peer.task_id), "duplicate at obsolete address")
+                    check("Keep" in peer.current_list()["comment"], "lost unrelated item")
+                    check(not any("Held-X" in row for row in peer.history()), "private edit at old location")
+                    dest = node_id(peer, "child")
+                    moved, = task_entries(peer, dest)
+                    check("Held-X" in moved and "Held-note" in moved, "pending content was lost")
+                    path, = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", moved)
+                    check(path.startswith(f"/tasks/{dest}/") and peer.request("GET", path) == image,
+                          "wrong image after permission restore")
+                    rows = peer.request("GET", f"/tasks/{dest}/comments?per_page=100")["items"]
+                    check(sum('data-item-id="entry"' in row["comment"] and "Held-X" in row["comment"]
+                              for row in rows) == 2, "missing or duplicate transferred activity")
+                for path in (owner.folder / "actors").glob("*/*.json"):
+                    root, = [task for task in read_json(path)["tasks"] if task["node_id"] == "root"]
+                    check(digest not in json.dumps(root), "private attachment published to old location")
+
+
+def test_held_item_move_retry(server):
+    """A pre-marker activity must keep its identity through a retried regrant."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        photo = pixel((21, 36, 43))
+        owner.post(checklist(item("entry", "First"), item("sibling", "Remaining")))
+        exchange(*peers)
+        writer.replace_list("First", "Saved-X" + writer.upload(photo))
+        writer.stop()
+        with closing(sqlite3.connect(writer.database)) as db:
+            uid, text = db.execute(
+                "SELECT id,comment FROM task_comments WHERE task_id=? AND comment LIKE ? AND comment LIKE ?",
+                (writer.task_id, '%data-item-id="entry"%', '%Saved-X%')).fetchone()
+            plain = re.sub(r"<!--tasktrace-team:.*?-->", "", text)
+            check(plain != text, "missing fixture marker")
+            db.execute("UPDATE task_comments SET comment=? WHERE id=?", (plain, uid))
+            db.commit()
+        writer.start()
+        change_access(owner, writer, "root/outstanding/entry", False)
+        writer.sync(pending=True)
+        transfer(owner, owner.task_id, node_id(owner, "child"))
+        owner.sync()
+        writer.sync(pending=True)
+        change_access(owner, writer, "child/outstanding/entry", True)
+        with (writer.data / "team-sync.json").open("rb"):
+            writer.request("POST", SYNC, status=500)
+        writer.stop()
+        owner.sync()
+        observer.sync()
+        writer.start()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                check(not task_entries(peer, peer.task_id), "old item returned on retry")
+                check(not any("Saved-X" in r for r in peer.history()), "stale activity in source")
+                dest = node_id(peer, "child")
+                moved, = task_entries(peer, dest)
+                check("Saved-X" in moved, "lost edit after retry")
+                path, = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", moved)
+                check(path.startswith(f"/tasks/{dest}/") and peer.request("GET", path) == photo, "wrong image")
+                with closing(sqlite3.connect(peer.database.as_uri() + "?mode=ro", uri=True)) as db:
+                    count, = db.execute("SELECT COUNT(*) FROM task_comments WHERE task_id=? AND comment LIKE ? AND comment LIKE ?",
+                                        (dest, '%data-item-id="entry"%', '%Saved-X%')).fetchone()
+                    check(count == 1, f"{peer.name}: {count} markerless activities on retry")
+
+
 def test_move_scope_change(server):
     with clients(server, "bob") as (owner, writer):
         shared = writer.task_id
@@ -3579,6 +3831,11 @@ def main():
         test_held_removal_during_review,
         test_held_item_visibility,
         test_parallel_writers_during_downgrade,
+        test_move_after_routed_item_decision,
+        test_multi_field_item_decision,
+        test_held_item_independent_move,
+        test_held_item_relocated_grant,
+        test_held_item_move_retry,
         test_move_scope_change,
         test_move_permissions,
         test_move_and_edit,

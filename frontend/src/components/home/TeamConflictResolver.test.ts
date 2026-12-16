@@ -29,6 +29,105 @@ beforeEach(() => {
 })
 afterEach(() => wrapper?.unmount())
 
+function multiField(): TaskTraceTeamConflict {
+	const item = (content: string, image: string) => `<span data-tasktrace-outstanding-state="true" data-progress="60" hidden></span>${content}<aside data-tasktrace-outstanding-note hidden>说明<img src="${image}"></aside>`
+	return {
+		id: 'item', share_id: 'share', field: 'outstanding:one', task_title: '审核',
+		item_fields: ['content', 'note'],
+		base: item('第一版', 'tasktrace-team-attachment:base'),
+		options: [
+			{author: '甲', value: item('新版', 'tasktrace-team-attachment:a'), preview: item('新版', '/api/v1/tasks/1/attachments/1')},
+			{author: '乙', value: item('新版', 'tasktrace-team-attachment:b'), preview: item('新版', '/api/v1/tasks/1/attachments/2')},
+		],
+	}
+}
+
+async function choose(field: string, index: number) {
+	await wrapper!.get(`[data-field="${field}"] input[value="${index}"]`).setValue(true)
+}
+
+describe('independent choices for an outstanding item', () => {
+	beforeEach(async () => {
+		mocks.store.status.conflicts = [multiField(), second]
+		await nextTick()
+	})
+
+	it('shows merged values separately and submits only reviewed indices, never preview HTML', async () => {
+		expect(wrapper!.text()).toContain('自动保留')
+		expect(wrapper!.text()).toContain('60%')
+		expect(wrapper!.findAll('[data-field="content"] input')).toHaveLength(2)
+		expect(wrapper!.findAll('[data-field="note"] input')).toHaveLength(3)
+		expect(wrapper!.get('[data-field="note"]').html()).toContain('/api/v1/tasks/1/attachments/2')
+		await choose('content', 1)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+		await choose('note', 2)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeUndefined()
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{conflict_id: 'item', value: '', item_choices: {content: 1, note: 2}}])
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务乙')
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
+	it('keeps a zero baseline index on an ordinary failure and retries the same selections', async () => {
+		mocks.store.resolve.mockRejectedValueOnce(new Error('共享目录不可用'))
+		await choose('content', 0)
+		await choose('note', 1)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(wrapper!.get('[role="alert"]').text()).toContain('共享目录不可用')
+		expect(wrapper!.findAll('input:checked')).toHaveLength(2)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenLastCalledWith('share', [{conflict_id: 'item', value: '', item_choices: {content: 0, note: 1}}])
+	})
+
+	it('keeps choices as pictures arrive, but clears them when a member revises the underlying item', async () => {
+		await choose('content', 1)
+		await choose('note', 2)
+		const conflict = multiField()
+		const options = conflict.options!.map(option => ({...option, preview: option.preview?.replace('attachments/2', 'attachments/3')}))
+		mocks.store.status.conflicts[0] = {...conflict, options}
+		await nextTick()
+		expect(wrapper!.get('[data-field="note"]').html()).toContain('/attachments/3')
+		expect(wrapper!.findAll('input:checked')).toHaveLength(2)
+		mocks.store.status.conflicts[0] = {...conflict, options: [options[0], {...options[1], value: '另一份内容'}]}
+		await nextTick()
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
+	it('discards all selections after a 409, even if sync returns the same id', async () => {
+		mocks.store.resolve.mockRejectedValueOnce({status: 409, code: 4099})
+		await choose('content', 1)
+		await choose('note', 2)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.sync).toHaveBeenCalledOnce()
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
+	it('requires fresh choices if the set of disputed fields changes before save', async () => {
+		await choose('content', 1)
+		await choose('note', 1)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts[0] = {...multiField(), item_fields: ['content', 'done']}
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
+	it.each([true, false])('keeps whole-version behavior when deleting or editing a single field (deletion %s)', async deletion => {
+		const value = deletion ? '' : '<p>改动</p>'
+		mocks.store.status.conflicts = [{...multiField(), item_fields: deletion ? ['content', 'note'] : ['content'], options: [{author: '甲', value}]}]
+		await nextTick()
+		expect(wrapper!.findAll('fieldset')).toHaveLength(1)
+		await wrapper!.findAll('input')[1].setValue(true)
+		expect(wrapper!.find('.conflict-delete-hint').exists()).toBe(deletion)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{conflict_id: 'item', value}])
+	})
+})
+
 describe('resolve one conflict at a time', () => {
 	it('requires a choice and saves only one item, leaving the next for review', async () => {
 		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()

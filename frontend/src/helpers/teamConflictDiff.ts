@@ -89,5 +89,44 @@ export function conflictVersions(conflict: TaskTraceTeamConflict) {
 	return [
 		{key: 'base', author: '', label: '上次同步版本', value: conflict.base || '', preview: conflict.base_preview ?? conflict.base ?? ''},
 		...(conflict.options || []).map((option, index) => ({key: `option-${index}`, label: '成员修改版本', author: option.author || '', value: option.value || '', preview: option.preview ?? option.value ?? ''})),
-	].map(version => ({...version, details: conflictDetails(conflict.field, version.preview)}))
+	].map((version, index) => ({...version, index, details: conflictDetails(conflict.field, version.preview)}))
+}
+
+const fieldLabels: Record<string, string> = {
+	content: '遗留事项内容', note: '备注', done: '完成状态', completion: '填写完成度', reminder: '提醒时间与周期',
+}
+
+function itemField(detail: ConflictDetail) {
+	return detail.key === 'repeat' ? 'reminder' : detail.key
+}
+
+export function conflictChoices(conflict?: TaskTraceTeamConflict) {
+	const versions = conflict ? conflictVersions(conflict) : []
+	const fields = [...new Set(conflict?.item_fields)]
+	// Older servers, single-field conflicts and deletions use whole versions.
+	if (!conflict?.field?.startsWith('outstanding:') || fields.length < 2 || versions.some(version => !version.value)) {
+		return {versions, groups: [{field: 'whole', label: '选择此冲突要保留的版本', versions}], retained: []}
+	}
+
+	// A preview can change when an attachment arrives. Use the original value
+	// for grouping, and keep its original index even if other rows collapse.
+	const originals = versions.map(version => version.value === version.preview
+		? version.details
+		: conflictDetails(conflict.field, version.value))
+	const groups = fields.map(field => {
+		const distinct = new Map<string, typeof versions[number]>()
+		const matches = (detail: ConflictDetail) => itemField(detail) === field
+		for (const version of versions) {
+			const key = JSON.stringify(originals[version.index].filter(matches).map(detail => detail.comparison))
+			const existing = distinct.get(key)
+			if (!existing) {
+				distinct.set(key, {...version, details: version.details.filter(matches)})
+			} else if (existing.index !== 0 && version.author) {
+				existing.author = [...new Set([existing.author, version.author].join('、').split('、').filter(Boolean))].join('、')
+			}
+		}
+		return {field, label: fieldLabels[field] || field, versions: [...distinct.values()]}
+	})
+	const retained = versions[0].details.filter(detail => detail.key !== 'presence' && !fields.includes(itemField(detail)))
+	return {versions, groups, retained}
 }

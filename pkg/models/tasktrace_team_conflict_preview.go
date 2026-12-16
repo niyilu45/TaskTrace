@@ -26,6 +26,7 @@ func taskTraceTeamConflictPreviews(binding *TaskTraceTeamBinding) []TaskTraceTea
 			})
 		}
 		result[i] = conflict
+		result[i].ItemFields, _ = conflict.itemChoices()
 		result[i].BasePreview = preview(conflict.Base)
 		result[i].Options = append([]TaskTraceTeamConflictOption(nil), conflict.Options...)
 		for j := range result[i].Options {
