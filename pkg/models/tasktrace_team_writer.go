@@ -88,6 +88,14 @@ func taskTraceTeamWriterBaseline(binding *TaskTraceTeamBinding, manifest *TaskTr
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
+	// A missing actor file is not evidence of a local edit. Reuse only
+	// the exact previous publication backed by the committed journal.
+	if stored == nil && len(override) == 0 && journal != nil && journal.PublishedHash != "" &&
+		journal.PublishedHash == binding.LastSnapshotHash && journal.Before.Secret == binding.Secret &&
+		strings.EqualFold(filepath.Clean(journal.Before.Repository), filepath.Clean(binding.Repository)) &&
+		taskTraceReconnectIdentity(journal.Previous, binding, actor, writer) && taskTraceTeamSnapshotHash(*journal.Previous) == journal.PublishedHash {
+		return journal.Previous, nil
+	}
 	if !taskTraceWriterDiverged(binding, manifest, actor, device, journal, stored) {
 		if len(override) != 0 {
 			return override[0], nil

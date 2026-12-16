@@ -298,6 +298,7 @@ func captureTaskTraceUndo(s *xorm.Session, a web.Auth, method string, model any)
 			return nil, false, nil
 		}
 		snap.Kind = "outstanding"
+		snap.OutstandingID = object.ItemID
 		snap.TaskID = object.TaskID
 		snap.OtherTaskID = object.TargetTaskID
 	case *TaskRelation:
@@ -436,6 +437,10 @@ func (snap *taskTraceUndoCapture) readState(s *xorm.Session) (taskTraceUndoState
 				row, err := taskTraceUndoRowOf(s, note)
 				if err != nil {
 					return state, err
+				}
+				if snap.OutstandingID != "" && taskTraceActivityItem(note.Comment) == snap.OutstandingID {
+					comments = append(comments, row)
+					continue
 				}
 				legacy = append(legacy, row)
 			}

@@ -114,7 +114,10 @@ func taskTraceCollectItemRemovals(s *xorm.Session, snapshot *TaskTraceTeamSnapsh
 // permissions, and offline devices that still have the previous list. Clear
 // the receipt when a real edit (including undo) restores this exact item.
 func taskTraceRememberItemRemovals(manifest *TaskTraceTeamManifest, node, after string) {
-	before := manifest.Base[node].Outstanding
+	taskTraceRememberItemChanges(manifest, node, manifest.Base[node].Outstanding, after)
+}
+
+func taskTraceRememberItemChanges(manifest *TaskTraceTeamManifest, node, before, after string) {
 	if before == after {
 		return
 	}

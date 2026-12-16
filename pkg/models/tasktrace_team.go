@@ -65,6 +65,7 @@ type TaskTraceTeamRepositoryMember struct {
 }
 
 type TaskTraceTeamManifest struct {
+	ItemRoutes       map[string]taskTraceItemRoute              `json:"item_routes,omitempty"`
 	AcceptedComments map[string]string                          `json:"accepted_comments,omitempty"`
 	Schema           int                                        `json:"schema"`
 	ShareID          string                                     `json:"share_id"`
@@ -977,7 +978,7 @@ func taskTraceTeamLocalAttachmentKey(nodeID, attachmentID string) string {
 	return nodeID + ":" + attachmentID
 }
 
-func taskTraceTeamExportAttachments(s *xorm.Session, binding *TaskTraceTeamBinding, taskID int64, nodeID string) ([]TaskTraceTeamAttachment, error) {
+func taskTraceTeamExportAttachments(s *xorm.Session, binding *TaskTraceTeamBinding, taskID int64, nodeID string, recovery ...*taskTraceBlobRecovery) ([]TaskTraceTeamAttachment, error) {
 	attachments, err := getTaskAttachmentsByTaskIDs(s, []int64{taskID})
 	if err != nil {
 		return nil, err
@@ -991,6 +992,14 @@ func taskTraceTeamExportAttachments(s *xorm.Session, binding *TaskTraceTeamBindi
 			continue
 		}
 		if err := attachment.File.LoadFileByID(); err != nil {
+			if files.IsErrFileDoesNotExist(err) && len(recovery) > 0 && recovery[0] != nil {
+				restored, restoreErr := recovery[0].recover(binding, nodeID, attachment)
+				if restoreErr == nil {
+					result = append(result, restored)
+					continue
+				}
+				err = errors.Join(err, restoreErr)
+			}
 			return nil, fmt.Errorf("read local attachment %q (task %d, attachment %d): %w", attachment.File.Name, taskID, attachment.ID, err)
 		}
 		id, size, readErr := taskTraceTeamCopyAttachment(io.Discard, attachment.File.File)
@@ -1074,6 +1083,10 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 	}
 	var manifest TaskTraceTeamManifest
 	manifestAvailable := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json"), &manifest) == nil
+	var recovery *taskTraceBlobRecovery
+	if manifestAvailable {
+		recovery = &taskTraceBlobRecovery{actor: actor, device: binding.writerDevice(device), manifest: &manifest}
+	}
 	acks := map[string]string{}
 	for key, value := range binding.ResolutionAcks {
 		acks[key] = value
@@ -1108,7 +1121,7 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 		if err != nil {
 			return snapshot, err
 		}
-		attachments, err := taskTraceTeamExportAttachments(s, binding, taskID, node)
+		attachments, err := taskTraceTeamExportAttachments(s, binding, taskID, node, recovery)
 		if err != nil {
 			return snapshot, err
 		}
@@ -2729,18 +2742,28 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		}
 		manifestBaseChanged = true
 	}
-	if changed, permissionErr := taskTraceTeamReconcileManifestPermissions(s, binding, &manifest, local, actor); permissionErr != nil {
-		return permissionErr
-	} else if changed {
-		if err := taskTraceTeamWriteManifest(manifestPath, &manifest); err != nil {
-			return err
-		}
+	permissionsChanged, err := taskTraceTeamReconcileManifestPermissions(s, binding, &manifest, local, actor)
+	if err != nil {
+		return err
 	}
 	beforeProtection := local
 	taskTraceTeamProtectSnapshotPermissions(&local, previousLocal, &manifest, actor)
 	retainPending := removed.unpublishedNodes(beforeProtection, local, &manifest, previousLocal)
+	taskTraceTeamRetainRemovedAttachments(removed, retainPending, &local, &manifest, previousLocal)
 	pendingRemoved := len(retainPending) != 0
 	pendingEdit := taskTraceProtectPendingEdits(beforeProtection, local, previousLocal, &manifest, binding, retainPending)
+	pendingEdit = taskTraceHoldMovedEdits(beforeProtection, &manifest, retainPending) || pendingEdit
+	pendingCount := len(retainPending)
+	moves, err := taskTracePlanItemMoves(s, binding, &manifest, beforeProtection, retainPending)
+	if err != nil {
+		return err
+	}
+	pendingEdit = pendingEdit || len(retainPending) > pendingCount
+	if taskTraceApplyMoveRules(&manifest, moves, retainPending) || permissionsChanged {
+		if err := taskTraceTeamWriteManifest(manifestPath, &manifest); err != nil {
+			return err
+		}
+	}
 	hidden := map[string]bool{}
 	// Withheld rows stay intact in SQLite. Do not expose a previously visible
 	// item through the old checklist while waiting for permission to merge it.
@@ -2767,6 +2790,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return err
 	}
 	taskTraceTeamKeepSuspendedDeletes(&local, previousLocal, &manifest, nil)
+	pendingEdit = taskTraceTeamProtectAttachments(&local, &manifest, previousLocal) || pendingEdit
 	localHash := taskTraceTeamSnapshotHash(local)
 	localChanged := binding.LastSnapshotHash != "" && binding.LastSnapshotHash != localHash
 	if err := taskTraceJournalNewChildren(checkpoint, binding, local); err != nil {
@@ -2802,6 +2826,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		manifestBaseChanged = true
 	}
 	snapshots = taskTraceTeamFilterSnapshotsPermissions(snapshots, binding, &manifest)
+	if taskTraceCommitLocations(&manifest, moves, retainPending) {
+		manifestBaseChanged = true
+	}
 	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, &manifest, snapshots)
 	if err != nil {
 		return err
@@ -2833,6 +2860,13 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if restoredRoot := binding.NodeTasks[manifest.RootNode]; restoredRoot != 0 {
 		binding.RootTaskID = restoredRoot
 	}
+	if len(manifest.ItemRoutes) > 0 {
+		taskTraceRouteLocalPriorities(binding, &manifest, beforeProtection)
+		for i := range snapshots {
+			taskTraceProjectItemRoutes(&snapshots[i], &manifest)
+		}
+		taskTraceProjectItemRoutes(&local, &manifest)
+	}
 	views := slices.Clone(snapshots)
 	restricted := taskTraceTeamFilterPrivateItems(views, &manifest, actor)
 	if err := restricted.apply(s, binding, beforeProtection, excluded); err != nil {
@@ -2861,6 +2895,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		}
 	}
 	mergedBase := taskTraceTeamCopyBase(manifest.Base)
+	ownLists := taskTraceTeamTaskMap(beforeProtection)
 	conflicts := []TaskTraceTeamConflict{}
 	compared := map[string][]string{}
 	unresolvedBases := map[string]map[string]string{}
@@ -2970,6 +3005,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 					}
 				}
 			}
+		}
+		if taskTraceTeamCan(&manifest, node, "", actor, true) {
+			outstandingOrder = taskTraceMergeItemOrder(outstandingOrder, ownLists[node].Outstanding, beforeProtection.Base[node].Outstanding)
 		}
 		outstanding := taskTraceTeamOutstandingHTML(outstandingItems, outstandingOrder)
 		localPriorities := taskTraceTeamRememberedOutstandingPriorities(binding, node)
@@ -3165,11 +3203,15 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	})
 	taskTraceTeamReconcileCommentEvents(&final, &latestCommentEvents, time.Now().UTC(), false)
 	taskTraceTeamKeepSuspendedDeletes(&final, &local, &manifest, suspended)
+	taskTraceTeamProtectAttachments(&final, &manifest, &local, views...)
 	if err := taskTraceTeamWriteSnapshot(binding, final); err != nil {
 		return err
 	}
 	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(final)
 	if err := removed.prunePublished(s, state, binding, final, retainPending); err != nil {
+		return err
+	}
+	if err := taskTraceFinishItemMoves(s, moves, excluded); err != nil {
 		return err
 	}
 	return taskTraceTeamFinishSync(s, checkpoint, binding, final, excluded)
@@ -3750,7 +3792,19 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	raw := snapshot
 	taskTraceTeamProtectSnapshotPermissions(&snapshot, previous, &manifest, u.Username)
 	pending := map[string]bool{}
-	if taskTraceProtectPendingEdits(raw, snapshot, previous, &manifest, binding, pending) {
+	taskTraceProtectPendingEdits(raw, snapshot, previous, &manifest, binding, pending)
+	taskTraceHoldMovedEdits(raw, &manifest, pending)
+	// Only regular synchronization commits item moves with both ACLs and
+	// their new locations. Do not publish half a drag while resolving
+	// an unrelated conflict on this share.
+	moves, err := taskTracePlanItemMoves(s, binding, &manifest, raw, pending)
+	if err != nil {
+		return nil, err
+	}
+	for _, move := range moves {
+		pending[move.from], pending[move.to] = true, true
+	}
+	if len(pending) > 0 {
 		snapshot = *taskTraceKeepRemoteViewRows(pending, &snapshot, previous)
 	}
 	taskTraceTeamReconcileLocalCommentEvents(&snapshot, previous, time.Now().UTC())
@@ -3758,6 +3812,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceTeamWriteResolutions(binding, records); err != nil {
 		return nil, err
 	}
+	taskTraceTeamProtectAttachments(&snapshot, &manifest, previous)
 	if err := taskTraceTeamWriteSnapshot(binding, snapshot); err != nil {
 		return nil, err
 	}

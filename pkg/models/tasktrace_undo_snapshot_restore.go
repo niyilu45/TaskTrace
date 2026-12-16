@@ -236,6 +236,11 @@ func (snap *taskTraceUndoCapture) checkPermissions(s *xorm.Session, a web.Auth) 
 			}
 		}
 	case "outstanding":
+		if snap.OutstandingID != "" {
+			reverse := &TaskTraceOutstandingMove{TaskID: snap.OtherTaskID, TargetTaskID: snap.TaskID, ItemID: snap.OutstandingID, ConfirmShare: true}
+			allowed, err := reverse.CanCreate(s, a)
+			return taskTraceUndoRequire(allowed, err)
+		}
 		if err := taskTraceUndoTaskWrite(s, a, snap.TaskID); err != nil {
 			return err
 		}
@@ -514,7 +519,7 @@ func taskTraceUndoValidateImages(s *xorm.Session, a web.Auth, content string, re
 	refs := map[string]bool{}
 	taskTraceWalk(doc, func(n *html.Node) {
 		if n.Type == html.ElementNode && n.Data == "img" {
-			refs[taskTraceAttribute(n, "src")] = true
+			refs[taskTraceMoveImageSource(n)] = true
 		}
 	})
 	for src := range refs {

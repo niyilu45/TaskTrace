@@ -36,8 +36,9 @@ func RegisterTaskTraceOutstandingRoutes(api huma.API) {
 	}, taskTraceOutstandingMove)
 }
 func taskTraceOutstandingMove(ctx context.Context, in *struct {
-	TaskID int64 `path:"task" doc:"Source task containing the outstanding item."`
-	Body   models.TaskTraceOutstandingMove
+	TaskID       int64 `path:"task" doc:"Source task containing the outstanding item."`
+	ConfirmShare bool  `header:"X-TaskTrace-Confirm-Share" doc:"Confirm transferring this item between personal and shared tasks."`
+	Body         models.TaskTraceOutstandingMove
 }) (*singleBody[models.TaskTraceOutstandingMove], error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
@@ -45,6 +46,7 @@ func taskTraceOutstandingMove(ctx context.Context, in *struct {
 	}
 	move := &in.Body
 	move.TaskID = in.TaskID
+	move.ConfirmShare = in.ConfirmShare
 	if err := handler.DoCreate(ctx, move, a); err != nil {
 		move.CleanupCreatedFiles()
 		return nil, translateDomainError(err)

@@ -569,12 +569,13 @@ internal sealed partial class FloatingWindow : Form {
         }
     }
     Dictionary<string, object> ReadObject(string value) { return json.Deserialize<Dictionary<string, object>>(value); }
-    async Task<Dictionary<string, object>> Api(string method, string path, object body, bool retry = true, string idempotencyKey = null, string commentVersion = null) {
+    async Task<Dictionary<string, object>> Api(string method, string path, object body, bool retry = true, string idempotencyKey = null, string commentVersion = null, bool confirmShare = false) {
         using(var request = new HttpRequestMessage(new HttpMethod(method), url + "/api/v2" + path)) {
             string requestToken = token;
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", requestToken);
             if(idempotencyKey!=null)request.Headers.Add("Idempotency-Key",idempotencyKey);
             if(commentVersion!=null)request.Headers.Add("X-TaskTrace-Comment-SHA256",commentVersion);
+            if(confirmShare)request.Headers.Add("X-TaskTrace-Confirm-Share","true");
             bool teamSync=path=="/tasktrace/team/sync" || path.StartsWith("/tasktrace/team/sync?",StringComparison.Ordinal);
             bool recordUndo = undoRecording && method != "GET" && path != "/tasktrace/undo" && !teamSync && !path.StartsWith("/tasktrace/exports/", StringComparison.Ordinal) && !path.StartsWith("/oauth/", StringComparison.Ordinal);
             if(recordUndo) { request.Headers.Add("X-TaskTrace-Undo", "1"); if(undoGroup.Value!=null)request.Headers.Add("X-TaskTrace-Undo-Group",undoGroup.Value); }
@@ -582,7 +583,8 @@ internal sealed partial class FloatingWindow : Form {
             using(var response = await SendLocalRequest(path == "/tasktrace/exports/markdown" ? markdownExportHttp : teamSync ? teamSyncHttp : http,request,path == "/tasktrace/exports/markdown" ? (TimeSpan?)TimeSpan.FromMinutes(10) : teamSync ? TimeSpan.FromSeconds(90) : (TimeSpan?)null)) {
                 if(response.StatusCode == HttpStatusCode.Unauthorized && retry) {
                     await RefreshDesktopSession(requestToken);
-                    return await Api(method, path, body, false, idempotencyKey, commentVersion);
+                    if(DropClosing && path.EndsWith("/outstanding/move",StringComparison.Ordinal))throw new OperationCanceledException();
+                    return await Api(method, path, body, false, idempotencyKey, commentVersion, confirmShare);
                 }
                 string responseBody = await response.Content.ReadAsStringAsync();
                 if(!response.IsSuccessStatusCode) {

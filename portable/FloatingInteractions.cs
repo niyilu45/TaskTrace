@@ -255,23 +255,78 @@ internal sealed partial class FloatingWindow {
             if(!ValidTaskParent(id,parent))return null;
             return new DropPlan{TaskId=id,ParentId=parent,BeforeId=before,Message=(zone==0?(parent==0?"移为顶层任务，放到末尾":"归入“"+TaskTitle(parent)+"”，放到末尾"):(zone<0?"插入任务之前":"插入任务之后"))+(prioritySort.Checked?" · 保存后按手动顺序显示":"")};
         }
-        var item=source.Tag as OutstandingLeaf;if(item==null || target==null)return null;
+        var item=source.Tag as OutstandingLeaf;
+        if(item==null || target==null || target.TreeView!=tasks || String.IsNullOrEmpty(item.Id))return null;
         long destination=0;string beforeItem="";var targetItem=target.Tag as OutstandingLeaf;
-        if(target.Tag is long)destination=(long)target.Tag;else if(targetItem!=null){destination=targetItem.TaskId;if(zone<0)beforeItem=targetItem.Id;else{var leaves=target.Parent.Nodes.Cast<TreeNode>().Select(node=>node.Tag as OutstandingLeaf).Where(leaf=>leaf!=null && !(leaf.TaskId==item.TaskId && leaf.Id==item.Id)).ToList();int index=leaves.FindIndex(leaf=>leaf.Id==targetItem.Id);if(index>=0 && index+1<leaves.Count)beforeItem=leaves[index+1].Id;}}
-        if(destination==0 || (destination==item.TaskId && beforeItem==item.Id))return null;
+        if(target.Tag is long)destination=(long)target.Tag;
+        else if(targetItem!=null){
+            destination=targetItem.TaskId;
+            if(String.IsNullOrEmpty(targetItem.Id) || (destination==item.TaskId && targetItem.Id==item.Id))return null;
+            if(zone<0)beforeItem=targetItem.Id;
+            else {
+                // Flat leaves have no parent. The next visible row can be from
+                // another task or be out of order due to sorting and filtering.
+                SharedList saved;
+                var ids=filterDataReady && filterSharedLists.TryGetValue(destination,out saved)
+                    ?saved.Items.Select(entry=>entry.Id)
+                    :(target.Parent==null?tasks.Nodes:target.Parent.Nodes).Cast<TreeNode>()
+                        .Select(node=>node.Tag).OfType<OutstandingLeaf>().Where(leaf=>leaf.TaskId==destination).Select(leaf=>leaf.Id);
+                bool found=false;
+                foreach(string id in ids){
+                    if(destination==item.TaskId && id==item.Id)continue;
+                    if(found){beforeItem=id;break;}
+                    if(id==targetItem.Id)found=true;
+                }
+                if(!found)return null;
+            }
+        }
+        if(destination<=0)return null;
         return new DropPlan{TaskId=item.TaskId,TargetId=destination,ItemId=item.Id,BeforeItemId=beforeItem,Message="遗留事项移至“"+TaskTitle(destination)+"”"+(targetItem==null?"末尾":zone<0?"所选项之前":"所选项之后")};
     }
     string TaskTitle(long id){return taskCache.ContainsKey(id)?(string)taskCache[id]["title"]:"任务";}
+    bool DropClosing {get{return closing || IsDisposed || Disposing;}}
+    static async Task<bool> SubmitOutstandingMove(string targetTitle,Func<bool,Task> send,Func<string,bool> confirm){
+        try {await send(false);return true;}
+        catch(FloatingApiException e){
+            if(e.SessionRenewal || e.Status!=409 || e.Code!=4101)throw;
+            if(!confirm(e.Message+"\r\n\r\n目标任务：“"+targetTitle+"”\r\n是否继续移动？"))return false;
+        }
+        // Retry only this exact request, once. A second conflict needs a new drag.
+        await send(true);
+        return true;
+    }
     async Task ExecuteDrop(DropPlan plan){
-        if(busy || closing)return;SetBusy(true);timer.Stop();
+        if(plan==null || busy || DropClosing)return;
+        SetBusy(true);timer.Stop();
+        bool saved=false;
         try {
-            if(plan.ItemId!=null)await Api("POST","/tasks/"+plan.TaskId+"/outstanding/move",new{item_id=plan.ItemId,target_task_id=plan.TargetId,before_item_id=plan.BeforeItemId??""});
-            else {await Api("POST","/tasks/"+plan.TaskId+"/move",new{parent_id=plan.ParentId,before_task_id=plan.BeforeId,project_view_id=taskViewId});rendering=true;try{prioritySort.Checked=false;SaveSortPreference();}finally{rendering=false;}}
+            if(plan.ItemId!=null){
+                string path="/tasks/"+plan.TaskId+"/outstanding/move";
+                var body=new{item_id=plan.ItemId,target_task_id=plan.TargetId,before_item_id=plan.BeforeItemId??""};
+                if(!await SubmitOutstandingMove(TaskTitle(plan.TargetId),
+                    confirmed=>Api("POST",path,body,confirmShare:confirmed),
+                    prompt=>!DropClosing && Visible && !selfTest && MessageBox.Show(this,prompt,"确认移动遗留事项",
+                        MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes && !DropClosing)){
+                    if(!DropClosing)status.Text="已取消移动，遗留事项保留在原位置。";
+                    return;
+                }
+            } else {
+                await Api("POST","/tasks/"+plan.TaskId+"/move",new{parent_id=plan.ParentId,before_task_id=plan.BeforeId,project_view_id=taskViewId});
+                if(DropClosing)return;
+                rendering=true;try{prioritySort.Checked=false;SaveSortPreference();}finally{rendering=false;}
+            }
+            saved=true;
+            if(DropClosing)return;
             if(plan.ParentId>0)collapsedTasks.Remove(plan.ParentId);
-            await LoadTasks();
-            long selected=plan.ItemId==null?plan.TaskId:plan.TargetId;var matches=tasks.Nodes.Find(selected.ToString(),true);if(matches.Length>0){tasks.SelectedNode=matches[0];matches[0].EnsureVisible();if(plan.ItemId!=null)matches[0].Expand();}
-            status.Text="归属和顺序已保存。";
-        }catch(Exception e){Error(e);}finally{SetBusy(false);timer.Start();}
+            var selection=plan.ItemId==null?new TreeNode{Tag=plan.TaskId}:new TreeNode{Tag=new OutstandingLeaf{TaskId=plan.TargetId,Id=plan.ItemId}};
+            if(await LoadTasks(revealSelection:selection) && !DropClosing)status.Text="归属和顺序已保存。";
+        }catch(Exception e){
+            if(DropClosing)return;
+            string message=saved?"移动已保存，刷新失败。"+FloatingRefreshFailure(e):FloatingSaveFailure(e);
+            Error(e,message);
+            if((simpleMode || e is FloatingApiException) && !selfTest && Visible)
+                MessageBox.Show(this,message,saved?"刷新失败":"移动失败",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        }finally{if(!DropClosing){SetBusy(false);timer.Start();}}
     }
     sealed class TaskOrderState {
         public long ViewId;
@@ -841,7 +896,37 @@ internal sealed partial class FloatingWindow {
         if(tasks.NativeScrollPosition()!=viewport)throw new Exception("Priority edit changed the task tree scroll position");
         if(useSimpleMode)SetSimpleMode(false);
     }
+    static async Task TestOutstandingMoveConfirmation(){
+        var attempts=new List<bool>();
+        int prompts=0;
+        var challenge=new FloatingApiException(409,"POST","/tasks/4/outstanding/move","即将共享备注和图片",code:4101);
+        Func<bool,Task> send=delegate(bool confirmed){
+            attempts.Add(confirmed);if(!confirmed)throw challenge;
+            return Task.FromResult(true);
+        };
+        Func<string,bool> approve=delegate(string prompt){
+            prompts++;
+            if(!prompt.Contains(challenge.Message) || !prompt.Contains("目标 B"))throw new Exception("Move prompt omitted target or server warning");
+            return true;
+        };
+        if(await SubmitOutstandingMove("目标 B",send,prompt=>false) || !attempts.SequenceEqual(new[]{false}))throw new Exception("Declined item move was submitted");
+        attempts.Clear();
+        if(!await SubmitOutstandingMove("目标 B",send,approve) || prompts!=1 || !attempts.SequenceEqual(new[]{false,true}))throw new Exception("Item move did not retry exactly once after consent");
+        attempts.Clear();
+        if(!await SubmitOutstandingMove("目标 B",flag=>{attempts.Add(flag);return Task.FromResult(true);},approve) || prompts!=1 || !attempts.SequenceEqual(new[]{false}))throw new Exception("Consent carried over into a new item move");
+        foreach(var failure in new[]{challenge,new FloatingApiException(409,"POST",challenge.Path,"位置改变",code:4092),new FloatingApiException(403,"POST",challenge.Path,"只读",code:4101),new FloatingApiException(409,"POST","/oauth/token","续期失败",true,4101)}){
+            attempts.Clear();prompts=0;
+            try {
+                await SubmitOutstandingMove("目标 B",flag=>{attempts.Add(flag);throw failure;},approve);
+                throw new Exception("Rejected item move reported success");
+            }catch(FloatingApiException e){
+                bool retry=failure==challenge;
+                if(e!=failure || prompts!=(retry?1:0) || !attempts.SequenceEqual(retry?new[]{false,true}:new[]{false}))throw new Exception("Unexpected consent prompt or retry");
+            }
+        }
+    }
     async Task TestInteractions(){
+        await TestOutstandingMoveConfirmation();
         var project=projects.SelectedItem as Project;var created=new List<long>();bool originalShowCompleted=showCompleted.Checked;
         {
             if(!SameProgressEditorContent("<P>备注</P><IMG src=\"data:image/png;base64,AA==\" data-tasktrace-src=\"/api/v1/tasks/1/attachments/2\">","<p>备注</p><img data-tasktrace-src='/api/v1/tasks/1/attachments/2' src='data:image/png;base64,changed'>") || SameProgressEditorContent("<p>备注</p>","<p>已修改</p>"))throw new Exception("Progress editor unchanged-content comparison failed");
@@ -900,6 +985,18 @@ internal sealed partial class FloatingWindow {
                 var after=MakeDropPlan(leaf(b,"drag-image"),leaf(b,"existing"),1);
                 if(after==null || after.TargetId!=b || after.BeforeItemId!="")throw new Exception("Direct outstanding after target was not resolved");
                 await ExecuteDrop(after);moved=ReadShared(await ReadHistory(b));if(moved.Items[0].Id!="existing" || moved.Items[1].Id!="drag-image")throw new Exception("Outstanding after reorder not saved");
+                if(tasks.SelectedNode!=leaf(b,"drag-image"))throw new Exception("Moved item selection changed to the parent task");
+                rendering=true;singleLine.Checked=true;rendering=false;ApplyTaskTreeLayout();await LoadTasks();
+                var text=FindRefreshNode("leaf:"+a+":drag-text");
+                var first=FindRefreshNode("leaf:"+b+":existing");
+                var second=FindRefreshNode("leaf:"+b+":drag-image");
+                if(text==null || first==null || second==null || first.Parent!=null)throw new Exception("Flat move fixture missing");
+                foreach(int zone in new[]{-1,0,1}){
+                    var plan=MakeDropPlan(text,first,zone);
+                    if(plan==null || plan.TargetId!=b || plan.BeforeItemId!=(zone<0?"existing":"drag-image"))throw new Exception("Incorrect flat item anchor");
+                }
+                if(MakeDropPlan(text,second,1).BeforeItemId!="" || MakeDropPlan(second,first,1).BeforeItemId!="")throw new Exception("Flat move mixed tasks or used the source as its own anchor");
+                rendering=true;singleLine.Checked=false;rendering=false;ApplyTaskTreeLayout();
             }
             SetSimpleMode(false);
             await Api("DELETE","/tasks/"+a,null);created.Remove(a);await LoadTasks();

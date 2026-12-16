@@ -35,9 +35,23 @@ func (ta *TaskAttachment) CanDelete(s *xorm.Session, a web.Auth) (bool, error) {
 
 // CanCreate checks if the user can create an attachment
 func (ta *TaskAttachment) CanCreate(s *xorm.Session, a web.Auth) (bool, error) {
-	t, err := GetTaskByIDSimple(s, ta.TaskID)
+	var access taskTraceTeamWriteAccess
+	task := &Task{ID: ta.TaskID}
+	can, err := task.canWriteWithAccess(s, a, &access)
+	if err != nil || can || len(access.writableItems) == 0 {
+		return can, err
+	}
+	// A read-only task may contain individually writable items. Let their
+	// editors stage images locally, but ignore stale grants for deleted items.
+	// Synchronization checks which item actually references the uploaded file.
+	list, err := taskTraceReadOutstanding(s, ta.TaskID)
 	if err != nil {
 		return false, err
 	}
-	return t.CanCreate(s, a)
+	for _, item := range list.items {
+		if access.writableItems[item.id] {
+			return true, nil
+		}
+	}
+	return false, nil
 }

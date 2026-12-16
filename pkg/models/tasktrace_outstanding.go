@@ -63,6 +63,8 @@ type TaskTraceOutstandingMove struct {
 	TargetCommentID int64  `json:"target_comment_id" readOnly:"true" doc:"Canonical destination list comment after the move."`
 	web.CRUDable    `json:"-" xorm:"-"`
 	web.Permissions `json:"-" xorm:"-"`
+	ConfirmShare    bool `json:"-" xorm:"-"`
+	shares          map[string]bool
 	source          Task
 	target          Task
 	createdFiles    []int64
@@ -98,7 +100,7 @@ func (m *TaskTraceOutstandingMove) CanCreate(s *xorm.Session, a web.Auth) (bool,
 	if m.source.ProjectID != m.target.ProjectID {
 		return false, ErrTaskTraceOutstandingMove{"只能在同一个项目内移动遗留事项。"}
 	}
-	return true, nil
+	return m.checkMoveScopes(s)
 }
 
 type taskTraceOutstandingItem struct{ id, content, metadata string }
@@ -395,6 +397,7 @@ func (m *TaskTraceOutstandingMove) Create(s *xorm.Session, a web.Auth) error {
 		return nil
 	}
 	item := source.items[from]
+	original := item
 	source.items = append(source.items[:from:from], source.items[from+1:]...)
 	if m.TaskID != m.TargetTaskID {
 		item.content, err = m.copyImages(s, a, item.content)
@@ -422,7 +425,20 @@ func (m *TaskTraceOutstandingMove) Create(s *xorm.Session, a web.Auth) error {
 		return nil
 	}
 	m.TargetCommentID, err = taskTraceWriteOutstanding(s, a, doer, m.target, target)
-	return err
+	if err != nil {
+		return err
+	}
+	// Normal sync also uses taskTraceWriteOutstanding. Only record a user's
+	// actual transfer here, with one removal and one addition, in the same
+	// transaction as the lists. Reordering has no content changes.
+	if err := taskTraceRecordOutstandingActivity(s, doer, m.TaskID, []taskTraceOutstandingItem{original}, ""); err != nil {
+		return err
+	}
+	added := &taskTraceOutstandingList{items: []taskTraceOutstandingItem{item}}
+	if err := taskTraceRecordOutstandingActivity(s, doer, m.TargetTaskID, nil, added.render()); err != nil {
+		return err
+	}
+	return m.queueSharedMove(s)
 }
 func (list *taskTraceOutstandingList) render() string {
 	var out strings.Builder
@@ -461,6 +477,16 @@ func taskTraceWriteOutstanding(s *xorm.Session, a web.Auth, doer *user.User, tas
 
 var taskTraceAttachmentPath = regexp.MustCompile(`^/api/v[12]/tasks/([0-9]+)/attachments/([0-9]+)$`)
 
+// Match the retained attachment before any editor-only preview bytes.
+func taskTraceMoveImageSource(img *html.Node) string {
+	for _, key := range []string{"data-tasktrace-src", "data-src", "src"} {
+		if value := strings.TrimSpace(taskTraceAttribute(img, key)); value != "" && value != "#" {
+			return value
+		}
+	}
+	return ""
+}
+
 func (m *TaskTraceOutstandingMove) copyImages(s *xorm.Session, a web.Auth, content string) (string, error) {
 	doc, err := html.Parse(strings.NewReader(content))
 	if err != nil {
@@ -476,46 +502,96 @@ func (m *TaskTraceOutstandingMove) copyImages(s *xorm.Session, a web.Auth, conte
 			body = n
 		}
 	})
-	copies := map[string]string{}
+	copies := map[[2]int64]string{}
+	target := map[uint64]map[string]int64{}
 	for _, img := range images {
-		for index, attr := range img.Attr {
-			if attr.Key != "src" {
-				continue
-			}
-			parsed, err := url.Parse(attr.Val)
-			if err != nil {
-				continue
-			}
-			// Only TaskTrace relative attachment references are handled. Never fetch remote URLs.
-			if parsed.IsAbs() || parsed.Host != "" {
-				continue
-			}
-			match := taskTraceAttachmentPath.FindStringSubmatch(parsed.Path)
-			if len(match) == 0 {
-				continue
-			}
-			ownerID, _ := strconv.ParseInt(match[1], 10, 64)
-			attachmentID, _ := strconv.ParseInt(match[2], 10, 64)
-			if ownerID == m.TargetTaskID {
-				continue
-			}
-			replacement, exists := copies[parsed.Path]
-			if !exists {
-				replacement, err = m.copyAttachment(s, a, ownerID, attachmentID)
-				if err != nil {
-					return "", err
-				}
-				copies[parsed.Path] = replacement
-			}
-			img.Attr[index].Val = replacement
+		parsed, err := url.Parse(taskTraceMoveImageSource(img))
+		// Only TaskTrace relative attachment references are handled. Never fetch remote URLs.
+		if err != nil || parsed.IsAbs() || parsed.Host != "" {
+			continue
 		}
+		match := taskTraceAttachmentPath.FindStringSubmatch(parsed.Path)
+		if len(match) == 0 {
+			continue
+		}
+		ownerID, ownerErr := strconv.ParseInt(match[1], 10, 64)
+		attachmentID, idErr := strconv.ParseInt(match[2], 10, 64)
+		if ownerErr != nil || idErr != nil || ownerID <= 0 || attachmentID <= 0 {
+			return "", ErrTaskAttachmentDoesNotExist{TaskID: ownerID, AttachmentID: attachmentID}
+		}
+		key := [2]int64{ownerID, attachmentID}
+		replacement, exists := copies[key]
+		if !exists {
+			replacement, err = m.copyAttachment(s, a, ownerID, attachmentID, target)
+			if err != nil {
+				return "", err
+			}
+			copies[key] = replacement
+		}
+		// Persist a single URL understood by both clients, without temporary
+		// blob previews or a TipTap element ID pointing to the former task.
+		attrs := img.Attr[:0]
+		for _, attr := range img.Attr {
+			switch attr.Key {
+			case "data-tasktrace-src", "data-src", "src":
+				continue
+			case "id":
+				if strings.HasPrefix(attr.Val, "tiptap-image-") {
+					continue
+				}
+			}
+			attrs = append(attrs, attr)
+		}
+		attrs = append(attrs, html.Attribute{Key: "src", Val: replacement})
+		img.Attr = attrs
 	}
 	if body == nil {
 		return content, nil
 	}
 	return taskTraceInnerHTML(body), nil
 }
-func (m *TaskTraceOutstandingMove) copyAttachment(s *xorm.Session, a web.Auth, ownerID, attachmentID int64) (string, error) {
+
+// Load one size bucket per move. The sync binding's digest cache can point
+// to deleted or restricted attachments, so verify visibility and bytes now.
+func (m *TaskTraceOutstandingMove) targetImages(s *xorm.Session, a web.Auth, size uint64) (map[string]int64, error) {
+	can, _, err := (&TaskAttachment{TaskID: m.TargetTaskID}).CanRead(s, a)
+	if err != nil {
+		return nil, err
+	}
+	if !can {
+		return nil, ErrGenericForbidden{}
+	}
+	var candidates []TaskAttachment
+	err = s.Table("task_attachments").Alias("ta").
+		Select("ta.id, ta.file_id").
+		Join("INNER", []string{"files", "f"}, "f.id = ta.file_id").
+		Where("ta.task_id = ? AND ta.task_trace_restricted = ? AND f.size = ?", m.TargetTaskID, false, size).
+		Asc("ta.id").Find(&candidates)
+	if err != nil {
+		return nil, err
+	}
+	matches := make(map[string]int64)
+	for _, candidate := range candidates {
+		file := &files.File{ID: candidate.FileID}
+		if err := file.LoadFileByID(); err != nil {
+			if files.IsErrFileDoesNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		digest, actual, err := taskTraceTeamCopyAttachment(io.Discard, file.File)
+		_ = file.File.Close()
+		if err != nil {
+			return nil, err
+		}
+		if actual == size && matches[digest] == 0 {
+			matches[digest] = candidate.ID
+		}
+	}
+	return matches, nil
+}
+
+func (m *TaskTraceOutstandingMove) copyAttachment(s *xorm.Session, a web.Auth, ownerID, attachmentID int64, target map[uint64]map[string]int64) (string, error) {
 	attachment := &TaskAttachment{ID: attachmentID, TaskID: ownerID}
 	can, _, err := attachment.CanRead(s, a)
 	if err != nil {
@@ -531,14 +607,27 @@ func (m *TaskTraceOutstandingMove) copyAttachment(s *xorm.Session, a web.Auth, o
 		return "", err
 	}
 	defer attachment.File.File.Close()
+	if ownerID == m.TargetTaskID {
+		return fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", ownerID, attachmentID), nil
+	}
 	temp, err := os.CreateTemp("", "tasktrace-move-image-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.Remove(temp.Name())
 	defer temp.Close()
-	if _, err = io.Copy(temp, attachment.File.File); err != nil {
+	digest, size, err := taskTraceTeamCopyAttachment(temp, attachment.File.File)
+	if err != nil {
 		return "", err
+	}
+	if target[size] == nil {
+		target[size], err = m.targetImages(s, a, size)
+		if err != nil {
+			return "", err
+		}
+	}
+	if id := target[size][digest]; id != 0 {
+		return fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", m.TargetTaskID, id), nil
 	}
 	if _, err = temp.Seek(0, io.SeekStart); err != nil {
 		return "", err
@@ -558,6 +647,7 @@ func (m *TaskTraceOutstandingMove) copyAttachment(s *xorm.Session, a web.Auth, o
 	if _, err = s.Insert(copied); err != nil {
 		return "", err
 	}
+	target[size][digest] = copied.ID
 	events.DispatchOnCommit(s, &TaskAttachmentCreatedEvent{Task: &m.target, Attachment: copied, Doer: doer})
 	return fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", m.TargetTaskID, copied.ID), nil
 }

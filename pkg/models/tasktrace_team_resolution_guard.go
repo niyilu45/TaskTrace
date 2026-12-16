@@ -49,6 +49,9 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 	}
 	current := taskTraceTeamAcknowledgeSnapshots(snapshots, manifest)
 	current = taskTraceTeamFilterSnapshotsPermissions(current, binding, manifest)
+	for i := range current {
+		taskTraceProjectItemRoutes(&current[i], manifest)
+	}
 	for i := range planned {
 		record := &planned[i]
 		if states[record.NodeID].Deleted || record.unseenEdit(local) {
