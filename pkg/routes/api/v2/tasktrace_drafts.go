@@ -3,6 +3,7 @@ package apiv2
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"code.vikunja.io/api/pkg/config"
 	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/models"
+	"code.vikunja.io/api/pkg/utils"
 
 	"github.com/danielgtaylor/huma/v2"
 )
@@ -99,7 +101,16 @@ func init() { AddRouteRegistrar(RegisterTaskTraceDraftRoutes) }
 func RegisterTaskTraceDraftRoutes(api huma.API) {
 	tags := []string{"tasktrace-drafts"}
 	Register(api, huma.Operation{OperationID: "tasktrace-draft-read", Summary: "Read a local TaskTrace draft", Method: http.MethodGet, Path: "/tasktrace/drafts/{kind}/{task}/{key}", Tags: tags}, taskTraceDraftRead)
-	Register(api, huma.Operation{OperationID: "tasktrace-draft-write", Summary: "Cache a local TaskTrace draft", Description: "Writes an uncommitted editor draft under the local .cache folder. It does not modify the task or its progress.", Method: http.MethodPut, Path: "/tasktrace/drafts/{kind}/{task}/{key}", Tags: tags}, taskTraceDraftWrite)
+	Register(api, huma.Operation{
+		OperationID: "tasktrace-draft-write",
+		Summary:     "Cache a local TaskTrace draft",
+		Description: "Writes an uncommitted editor draft under the local .cache folder. It does not modify the task or its progress.",
+		Method:      http.MethodPut,
+		Path:        "/tasktrace/drafts/{kind}/{task}/{key}",
+		Tags:        tags,
+		// The browser sends an escaped JSON string inside a JSON object.
+		MaxBodyBytes: 2*taskTraceDraftLimit + 1024,
+	}, taskTraceDraftWrite)
 	Register(api, huma.Operation{OperationID: "tasktrace-draft-delete", Summary: "Delete a local TaskTrace draft", Method: http.MethodDelete, Path: "/tasktrace/drafts/{kind}/{task}/{key}", Tags: tags}, taskTraceDraftDelete)
 }
 
@@ -134,7 +145,7 @@ func taskTraceDraftRead(ctx context.Context, in *struct {
 	Kind   string `path:"kind"`
 	TaskID int64  `path:"task"`
 	Key    string `path:"key"`
-}) (*singleBody[taskTraceDraftState], error) {
+}) (*singleReadBody[taskTraceDraftState], error) {
 	path, err := taskTraceDraftPath(ctx, in.Kind, in.TaskID, in.Key)
 	if err != nil {
 		return nil, translateDomainError(err)
@@ -146,7 +157,7 @@ func taskTraceDraftRead(ctx context.Context, in *struct {
 	}
 	content, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return &singleBody[taskTraceDraftState]{Body: &taskTraceDraftState{}}, nil
+		return &singleReadBody[taskTraceDraftState]{Body: &taskTraceDraftState{}}, nil
 	}
 	if err != nil {
 		return nil, huma.Error500InternalServerError("read cached draft", err)
@@ -156,17 +167,54 @@ func taskTraceDraftRead(ctx context.Context, in *struct {
 	if info != nil {
 		state.Updated = info.ModTime()
 	}
-	return &singleBody[taskTraceDraftState]{Body: &state}, nil
+	return &singleReadBody[taskTraceDraftState]{
+		ETag: fmt.Sprintf(`"%x"`, sha256.Sum256(content)),
+		Body: &state,
+	}, nil
+}
+
+// Check under taskTraceDraftMu, including recovery of an interrupted rename.
+// Older clients send neither header and still use the original JSON files.
+func taskTraceDraftPrecondition(path, match, noneMatch, proposed string) error {
+	if match == "" && noneMatch == "" {
+		return nil
+	}
+	if err := taskTraceDraftRecover(path); err != nil {
+		return huma.Error500InternalServerError("recover cached draft", err)
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if match == "" || proposed == "" {
+			return nil
+		}
+		return huma.Error412PreconditionFailed("draft removed in another editor")
+	}
+	if err != nil {
+		return huma.Error500InternalServerError("read cached draft", err)
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return huma.Error500InternalServerError("check cached draft", err)
+	}
+	tag := fmt.Sprintf(`"%x"`, hash.Sum(nil))
+	// A PUT retry after a lost response may already be on disk.
+	if tag != proposed && (tag != match || noneMatch == "*") {
+		return huma.Error412PreconditionFailed("draft changed in another editor")
+	}
+	return nil
 }
 
 func taskTraceDraftWrite(ctx context.Context, in *struct {
-	Kind   string `path:"kind"`
-	TaskID int64  `path:"task"`
-	Key    string `path:"key"`
-	Body   struct {
+	Kind        string `path:"kind"`
+	TaskID      int64  `path:"task"`
+	Key         string `path:"key"`
+	IfMatch     string `header:"If-Match" hidden:"true"`
+	IfNoneMatch string `header:"If-None-Match" hidden:"true" pattern:"^[*]$"`
+	Body        struct {
 		Content string `json:"content"`
 	}
-}) (*singleBody[taskTraceDraftState], error) {
+}) (*singleReadBody[taskTraceDraftState], error) {
 	path, err := taskTraceDraftPath(ctx, in.Kind, in.TaskID, in.Key)
 	if err != nil {
 		return nil, translateDomainError(err)
@@ -174,19 +222,34 @@ func taskTraceDraftWrite(ctx context.Context, in *struct {
 	if len(in.Body.Content) > taskTraceDraftLimit {
 		return nil, huma.Error422UnprocessableEntity("cached draft is too large", fmt.Errorf("draft exceeds %d bytes", taskTraceDraftLimit))
 	}
+	tag := `"` + utils.Sha256Hex(in.Body.Content) + `"`
 	taskTraceDraftMu.Lock()
 	defer taskTraceDraftMu.Unlock()
+	if err := taskTraceDraftPrecondition(path, in.IfMatch, in.IfNoneMatch, tag); err != nil {
+		return nil, err
+	}
 	if err := taskTraceDraftReplace(path, in.Body.Content); err != nil {
 		return nil, huma.Error500InternalServerError("replace cached draft", err)
 	}
-	state := taskTraceDraftState{Exists: true, Content: in.Body.Content, Updated: time.Now()}
-	return &singleBody[taskTraceDraftState]{Body: &state}, nil
+	state := taskTraceDraftState{
+		Exists:  true,
+		Updated: time.Now(),
+	}
+	if in.IfMatch == "" && in.IfNoneMatch == "" {
+		state.Content = in.Body.Content
+	}
+	return &singleReadBody[taskTraceDraftState]{
+		ETag: tag,
+		Body: &state,
+	}, nil
 }
 
 func taskTraceDraftDelete(ctx context.Context, in *struct {
-	Kind   string `path:"kind"`
-	TaskID int64  `path:"task"`
-	Key    string `path:"key"`
+	Kind        string `path:"kind"`
+	TaskID      int64  `path:"task"`
+	Key         string `path:"key"`
+	IfMatch     string `header:"If-Match" hidden:"true"`
+	IfNoneMatch string `header:"If-None-Match" hidden:"true" pattern:"^[*]$"`
 }) (*singleBody[taskTraceDraftState], error) {
 	path, err := taskTraceDraftPath(ctx, in.Kind, in.TaskID, in.Key)
 	if err != nil {
@@ -194,6 +257,9 @@ func taskTraceDraftDelete(ctx context.Context, in *struct {
 	}
 	taskTraceDraftMu.Lock()
 	defer taskTraceDraftMu.Unlock()
+	if err := taskTraceDraftPrecondition(path, in.IfMatch, in.IfNoneMatch, ""); err != nil {
+		return nil, err
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return nil, huma.Error500InternalServerError("delete cached draft", err)
 	}

@@ -4530,6 +4530,38 @@ def test_item_parallel_fields(server):
                 peer.check_image(note, note_png)
 
 
+def test_shared_editor_preconditions(server):
+    """A stale task card cannot replace a reminder or complete the next monthly occurrence."""
+    with clients(server, "bob") as peers:
+        for peer in peers:
+            path = f"/tasks/{peer.task_id}"
+
+            def patch(checks, fields, status=None):
+                body = [{"op": op, "path": "/" + key, "value": value}
+                        for op, values in (("test", checks), ("replace", fields))
+                        for key, value in values.items()]
+                return peer.request("PATCH", path, body, status=status, content_type="application/json-patch+json")
+
+            first = peer.request("GET", path)
+            patch({"percent_done": first["percent_done"]}, {"percent_done": 0.7})
+            patch({"percent_done": first["percent_done"]}, {"percent_done": 0.2}, status=422)
+            reminder = {"reminder": "2030-01-03T12:00:00Z", "relative_to": "", "relative_period": 0}
+            patch({"reminders": first["reminders"]}, {"reminders": [reminder]})
+            patch({"reminders": first["reminders"]}, {"reminders": []}, status=422)
+            patch({}, {"due_date": "2030-01-04T12:00:00Z", "repeat_mode": 1, "repeat_after": 0})
+            before = peer.request("GET", path)
+            check(before["percent_done"] == 0.7 and len(before["reminders"]) == 1, "stale task field overwrote a newer edit")
+            check(before["repeat_mode"] == 1 and not before["repeat_after"], "monthly setup failed")
+            occurrence = {"status": before["status"], "done_at": before["done_at"]}
+            patch(occurrence, {"status": "done"})
+            after = peer.request("GET", path)
+            check(not after["done"] and after["due_date"] != before["due_date"], "monthly task did not advance")
+            patch(occurrence, {"status": "done"}, status=422)
+            latest = peer.request("GET", path)
+            check(after["due_date"] == latest["due_date"] and after["reminders"] == latest["reminders"],
+                  "a stale second click advanced a monthly task twice")
+
+
 def test_item_concurrent_completion(server):
     """Two people checking the same item must agree despite clock differences."""
     with clients(server, "bob") as peers:
@@ -5100,6 +5132,7 @@ def main():
         test_shared_note_photo_edits,
         test_shared_gallery_rounds,
         test_item_parallel_fields,
+        test_shared_editor_preconditions,
         test_item_concurrent_completion,
         test_stale_resolution,
         test_simultaneous_resolutions,

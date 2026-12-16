@@ -100,9 +100,9 @@
 							</div>
 							<div class="select has-defaults">
 								<select
-									v-model="task.status"
+									:value="task.status"
 									class="task-status-select"
-									:disabled="!canWrite || taskService.loading"
+									:disabled="!canWrite || taskService.loading || !!savingCompletion"
 									aria-label="任务状态"
 									@change="setTaskStatus"
 								>
@@ -154,7 +154,7 @@
 								<PercentDoneSelect
 									:ref="e => setFieldRef('percentDone', e)"
 									:model-value="task.percentDone"
-									:disabled="!canWrite || savingCompletion"
+									:disabled="!canWrite || !!savingCompletion"
 									:done="task.done"
 									@update:modelValue="setPercentDone"
 								/>
@@ -304,11 +304,25 @@
 								</div>
 								<Reminders
 									:ref="e => setFieldRef('reminders', e)"
-									v-model="task.reminders"
+									:model-value="task.reminders"
 									:default-relative-to="remindersDefaultRelativeTo"
-									:disabled="!canWrite"
-									@update:modelValue="saveTask()"
+									:disabled="!canWrite || savingReminders"
+									:aria-busy="savingReminders"
+									@update:modelValue="saveReminders"
 								/>
+								<p
+									v-if="savingReminders"
+									role="status"
+								>
+									正在保存提醒…
+								</p>
+								<p
+									v-else-if="reminderError"
+									role="alert"
+									class="has-text-danger"
+								>
+									{{ reminderError }}
+								</p>
 							</div>
 						</CustomTransition>
 						<CustomTransition
@@ -508,6 +522,7 @@
 							v-shortcut="SHORTCUTS.taskDetail.done"
 							:class="{'is-pending': !task.done}"
 							class="button--mark-done"
+							:disabled="!!savingCompletion"
 							icon="check-double"
 							variant="secondary"
 							@click="toggleTaskDone()"
@@ -737,6 +752,11 @@ import {klona} from 'klona/lite'
 
 import TaskService from '@/services/task'
 import TaskModel from '@/models/task'
+import {saveTaskReminders} from '@/helpers/saveTaskReminders'
+import {invalidateCachedTask} from '@/helpers/taskCache'
+import {taskSaveProblem, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
+import {objectToCamelCase} from '@/helpers/case'
+import {parseDateOrNull} from '@/helpers/parseDateOrNull'
 
 import type {ITask} from '@/modelTypes/ITask'
 import type {IAttachment} from '@/modelTypes/IAttachment'
@@ -778,7 +798,7 @@ import {generateAttachmentUrl, uploadFile} from '@/helpers/attachments'
 import {getProjectTitle} from '@/helpers/getProjectTitle'
 import {scrollIntoView} from '@/helpers/scrollIntoView'
 import {TASK_REPEAT_MODES} from '@/types/IRepeatMode'
-import {TASK_STATUS_OPTIONS, TASK_STATUSES} from '@/types/ITaskStatus'
+import {TASK_STATUS_OPTIONS, TASK_STATUSES, isTaskStatus, type TaskStatus} from '@/types/ITaskStatus'
 import {REMINDER_PERIOD_RELATIVE_TO_TYPES} from '@/types/IReminderPeriodRelativeTo'
 import {playPopSound} from '@/helpers/playPop'
 
@@ -794,7 +814,7 @@ import {useTitle} from '@/composables/useTitle'
 import {useTaskDetailShortcuts} from '@/composables/useTaskDetailShortcuts'
 
 import {success, error} from '@/message'
-import {patchTasksRead, tasksPersonalPriorityUpdate, tasksTasktraceMove} from '@/client/generated'
+import {patchTasksRead, tasksRead, tasksPersonalPriorityUpdate, tasksTasktraceMove, type JsonPatchOp, type Task as TaskResponse} from '@/client/generated'
 import {tasktracePriorityNumber} from '@/helpers/tasktracePriority'
 import type {Action as MessageAction} from '@/message'
 
@@ -895,6 +915,10 @@ const visible = ref(false)
 const readFailed = ref(false)
 const retryRead = ref(0)
 const taskRevision = ref(0)
+const savingReminders = ref(false)
+const reminderError = ref('')
+const savingCompletion = ref('')
+let fieldRevision = 0
 
 const project = computed(() => projectStore.projects[task.value.projectId])
 
@@ -1054,7 +1078,7 @@ function markSubtaskCreated(parentId: number) {
 // Keep saved fields current without replacing comments or dirty editors.
 useTasktraceTaskChanges(async changes => {
 	const id = props.taskId
-	const revision = subtaskRevision, session = taskRevision.value
+	const revision = subtaskRevision, session = taskRevision.value, field = fieldRevision
 	if (changes?.some(change => change.task_id === id && change.deleted)) return closeDeletedTask()
 	let loaded: ITask
 	try {
@@ -1066,12 +1090,12 @@ useTasktraceTaskChanges(async changes => {
 		throw cause
 	}
 	if (session !== taskRevision.value || id !== props.taskId) return
-	if (undoBlockReason.value || revision !== subtaskRevision) return false
+	if (undoBlockReason.value || revision !== subtaskRevision || savingReminders.value || savingCompletion.value || field !== fieldRevision) return false
 	Object.assign(task.value, loaded, {comments: task.value.comments})
 	taskColor.value = task.value.hexColor
 	setActiveFields()
 }, change => change.task_id === props.taskId || change.related_task_id === props.taskId,
-() => taskService.loading || !!undoBlockReason.value)
+() => taskService.loading || savingReminders.value || !!savingCompletion.value || !!undoBlockReason.value)
 
 // load task
 watch(
@@ -1080,6 +1104,9 @@ watch(
 		const revision = taskRevision.value
 		const current = () => id === props.taskId && revision === taskRevision.value
 		onCleanup(() => { taskRevision.value++ })
+		savingReminders.value = false
+		savingCompletion.value = ''
+		reminderError.value = ''
 		visible.value = false
 		readFailed.value = false
 		taskNotFound.value = false
@@ -1183,7 +1210,7 @@ function setActiveFields() {
 	activeFields.percentDone = true
 	activeFields.priority = isLocalBuild || task.value.priority !== PRIORITIES.UNSET
 	activeFields.relatedTasks = Object.keys(task.value.relatedTasks).length > 0
-	activeFields.reminders = task.value.reminders.length > 0
+	activeFields.reminders = task.value.reminders.length > 0 || !!reminderError.value || savingReminders.value
 	activeFields.repeatAfter = task.value.repeatAfter?.amount > 0 || task.value.repeatMode !== TASK_REPEAT_MODES.REPEAT_MODE_DEFAULT
 	activeFields.startDate = task.value.startDate !== null
 }
@@ -1317,21 +1344,7 @@ async function deleteTask() {
 }
 
 async function toggleTaskDone() {
-	const newDone = !task.value.done
-	const newTask = {
-		...task.value,
-		done: newDone,
-		status: newDone ? TASK_STATUSES.DONE : TASK_STATUSES.TODO,
-	}
-
-	if (newTask.done) {
-		playPopSound()
-	}
-
-	await saveTask(
-		newTask,
-		toggleTaskDone,
-	)
+	await saveCompletion(task.value.done ? TASK_STATUSES.TODO : TASK_STATUSES.DONE, true)
 }
 
 async function changeProject(project: IProject | null) {
@@ -1390,10 +1403,41 @@ async function duplicateCurrentTask() {
 	}
 }
 
-async function setTaskStatus() {
-	const done = task.value.status === TASK_STATUSES.DONE
-	if (done) playPopSound()
-	await saveTask({...task.value, done})
+async function setTaskStatus(event: Event) {
+	const select = event.target as HTMLSelectElement
+	const status = select.value
+	select.value = task.value.status
+	if (isTaskStatus(status)) await saveCompletion(status)
+}
+
+async function saveReminders(next: ITask['reminders']) {
+	if (!canWrite.value || savingReminders.value) return
+	const id = task.value.id, revision = taskRevision.value
+	const current = () => id === props.taskId && id === task.value.id && revision === taskRevision.value
+	savingReminders.value = true
+	reminderError.value = ''
+	fieldRevision++
+	try {
+		const result = await saveTaskReminders(id, task.value.reminders, next)
+		invalidateCachedTask(id)
+		if (!current()) return
+		task.value.reminders = result.reminders
+		reminderError.value = result.error
+		taskStore.lastUpdatedTask = new TaskModel(task.value)
+		kanbanStore.ensureTaskIsInCorrectBucket(task.value)
+		if (!result.error) success({message: t('task.detail.updateSuccess')})
+	} catch (cause) {
+		if (!current()) return
+		// Reset the editor's private list to the last confirmed state.
+		task.value.reminders = [...task.value.reminders]
+		const {status, detail} = taskSaveProblem(cause)
+		reminderError.value = status === 403 ? '提醒保存失败，当前没有写入权限。' : '提醒保存结果未确认，请刷新后核对。' + detail
+	} finally {
+		if (current()) {
+			savingReminders.value = false
+			activeFields.reminders = task.value.reminders.length > 0 || !!reminderError.value
+		}
+	}
 }
 
 const savingPriority = ref(false)
@@ -1416,22 +1460,82 @@ async function setPriority(priority: Priority) {
 	} finally { savingPriority.value = false }
 }
 
-const savingCompletion = ref(false)
 async function setPercentDone(percentDone: number) {
+	await saveCompletion(percentDone)
+}
+
+async function saveCompletion(value: number | TaskStatus, toggle = false) {
 	if (!canWrite.value || savingCompletion.value) return
-	const id = task.value.id
-	savingCompletion.value = true
+	const id = task.value.id, session = taskRevision.value
+	const current = () => id === props.taskId && id === task.value.id && session === taskRevision.value
+	const percent = typeof value === 'number'
+	const label = percent ? '完成度' : '任务状态'
+	const original = percent ? task.value.percentDone : task.value.status
+	if (original === value) return
+	const path = percent ? '/percent_done' : '/status'
+	const body: JsonPatchOp[] = [{op: 'test', path, value: original}]
+	const {doneAt, dueDate, startDate, endDate, reminders, repeatAfter} = task.value
+	const repeating = value === TASK_STATUSES.DONE && (task.value.repeatMode === TASK_REPEAT_MODES.REPEAT_MODE_MONTH
+		|| (typeof repeatAfter === 'number' ? repeatAfter : repeatAfter.amount) > 0)
+	const read = () => withTaskSaveDeadline(signal => tasksRead({path: {task: id}, signal}))
+	savingCompletion.value = label
+	fieldRevision++
 	try {
-		const result = await patchTasksRead({path: {task: id}, body: [{op: 'replace', path: '/percent_done', value: percentDone}], headers: undoGroupHeaders()})
-		if (task.value.id !== id) return
-		task.value.percentDone = result.data.percent_done ?? percentDone
+		let data: TaskResponse
+		let conflict = false
+		try {
+			// Completing a repeating task resets its status, so test the occurrence too.
+			if (repeating) {
+				const {data} = await read()
+				if (!current()) return
+				const latest = parseDateOrNull(data.done_at)
+				if (Math.floor((latest?.getTime() || 0) / 1000) !== Math.floor((doneAt?.getTime() || 0) / 1000)) {
+					throw Object.assign(new Error('周期任务已更新'), {status: 422})
+				}
+				body.push({op: 'test', path: '/done_at', value: data.done_at})
+			}
+			body.push({op: 'replace', path, value})
+			const response = await withTaskSaveDeadline(signal => patchTasksRead({path: {task: id}, body, headers: undoGroupHeaders(), signal}))
+			data = response.data
+		} catch (cause) {
+			const {status} = taskSaveProblem(cause)
+			if (status !== 422 && status !== 409 && status !== 412 && !transientTaskSaveFailure(cause)) throw cause
+			data = (await read()).data
+			conflict = (percent ? data.percent_done : data.status) !== value
+		}
+		invalidateCachedTask(id)
+		if (!current()) return
+		if (percent) {
+			task.value.percentDone = data.percent_done ?? 0
+		} else {
+			const actual = new TaskModel(objectToCamelCase({...data, reminders: data.reminders ?? []}))
+			task.value.status = actual.status
+			task.value.done = actual.done
+			task.value.doneAt = actual.doneAt
+			if (repeating && !actual.done) {
+				if (task.value.dueDate === dueDate) task.value.dueDate = actual.dueDate
+				if (task.value.startDate === startDate) task.value.startDate = actual.startDate
+				if (task.value.endDate === endDate) task.value.endDate = actual.endDate
+				if (task.value.reminders === reminders && !savingReminders.value) task.value.reminders = actual.reminders
+			}
+		}
 		taskStore.lastUpdatedTask = new TaskModel(task.value)
 		kanbanStore.ensureTaskIsInCorrectBucket(task.value)
-		success({message: t('task.detail.updateSuccess')})
+		if (conflict) {
+			error({message: label + '未保存，可能已在其他地方修改，已加载最新值，请核对后重试。'})
+			return
+		}
+		if (value === TASK_STATUSES.DONE) playPopSound()
+		const actions: MessageAction[] = toggle && task.value.status === value
+			? [{title: t('task.undo'), callback: async () => {
+				if (current() && task.value.status === value) await toggleTaskDone()
+			}}]
+			: []
+		success({message: t('task.detail.updateSuccess')}, actions)
 	} catch (cause) {
-		error(cause)
+		if (current()) error(cause)
 	} finally {
-		savingCompletion.value = false
+		if (current()) savingCompletion.value = ''
 	}
 }
 

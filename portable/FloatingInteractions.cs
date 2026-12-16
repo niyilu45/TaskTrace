@@ -504,6 +504,7 @@ internal sealed partial class FloatingWindow {
                 layout.Controls.Add(list);layout.Controls.Add(modeRow);layout.Controls.Add(input);layout.Controls.Add(priorityRow);layout.Controls.Add(notePopout.CreateHeader("遗留事项备注 · 支持粘贴图片、双击查看大图。"));layout.Controls.Add(noteEditor);layout.Controls.Add(previews);layout.Controls.Add(buttons);layout.Controls.Add(feedback);dialog.Controls.Add(layout);
                 var uploadedNoteFiles=new Dictionary<string,long>();
                 PendingItem openedItem=null;
+                string submittedNote=null;int submittedVersion=-1;
                 bool unverifiedDraft=false;
                 const string draftWarning="无法确认草稿与最新记录是否冲突。输入已保留，请另存为新事项，或放弃草稿后重新编辑。";
                 var pictures=new List<PastedImage>();string editingId=null,originalText="",originalHtml="",originalNoteHtml="",originalNoteEditorHtml="",originalAppearance="",draftId=Guid.NewGuid().ToString(),lastCached="";int originalPriority=defaultPriority,originalNoteVersion=0,editorRevision=0;bool writing=false,loading=false,removeExistingImages=false,noteDraftRestored=false,updateDiscarded=false;
@@ -522,7 +523,14 @@ internal sealed partial class FloatingWindow {
                 Func<bool> noteDirty=delegate{return noteEditor.IsPastePending || ((noteDraftRestored || noteEditor.ChangeVersion!=originalNoteVersion) && !SameOutstandingNoteEditorContent(noteEditor.Html,originalNoteEditorHtml));};
                 Func<bool> dirty=delegate{return !updateDiscarded && (input.Text!=originalText || noteDirty() || priority.SelectedIndex!=originalPriority || SelectedAppearance(appearance)!=originalAppearance || pictures.Count>0 || removeExistingImages);};
                 Func<string> draftKey=delegate{return editingId??"new";};
-                Func<string> draftSnapshot=delegate{return json.Serialize(new{text=input.Text,note=noteEditor.Html,priority=priority.SelectedIndex,appearance=SelectedAppearance(appearance),pictures=pictures.Count,remove=removeExistingImages,draft=draftId});};
+                // Pasted buffers are immutable. Hash each one once and let removed pictures be collected.
+                var pictureHashes=new System.Runtime.CompilerServices.ConditionalWeakTable<byte[],string>();
+                Func<string> draftSnapshot=delegate{
+                    var images=pictures.Select(picture=>new{picture.Id,digest=picture.Bytes==null?"":pictureHashes.GetValue(picture.Bytes,bytes=>{
+                        using(var hash=System.Security.Cryptography.SHA256.Create())return Convert.ToBase64String(hash.ComputeHash(bytes));
+                    })}).ToArray();
+                    return json.Serialize(new{text=input.Text,note=noteEditor.Html,priority=priority.SelectedIndex,appearance=SelectedAppearance(appearance),pictures=images,remove=removeExistingImages,draft=draftId});
+                };
                 Action cacheOutstanding=delegate{if(!dirty())return;string current=draftSnapshot();if(current==lastCached)return;WriteDraftCache("outstanding",id,draftKey(),new OutstandingDraftCache{
                     Text=input.Text,NoteHtml=noteEditor.Html,DraftId=draftId,Priority=priority.SelectedIndex,
                     Appearance=SelectedAppearance(appearance),RemoveExistingImages=removeExistingImages,Pictures=new List<PastedImage>(pictures),
@@ -551,6 +559,7 @@ internal sealed partial class FloatingWindow {
                     try {
                         uploadedNoteFiles.Clear();
                         openedItem=item==null?null:item.Copy();
+                        submittedNote=null;submittedVersion=-1;
                         unverifiedDraft=false;
                         editingId=item==null?null:item.Id;
                         draftId=Guid.NewGuid().ToString();
@@ -656,7 +665,7 @@ internal sealed partial class FloatingWindow {
                 };
                 fresh.Click+=async delegate{if(writing || !mayDiscard())return;loading=true;list.ClearSelected();loading=false;await edit(null);input.Focus();};
                 editParent.Click+=delegate{if(writing || !mayDiscard())return;editParentRequested=true;dialog.Close();};
-                recover.Click+=delegate{if(writing || !editorEntry.ChangeKey(FloatingEditorWindows.OutstandingKey(id,null)))return;editingId=null;draftId=Guid.NewGuid().ToString();originalHtml="";originalNoteHtml="";originalText="";originalNoteEditorHtml="";openedItem=null;unverifiedDraft=false;noteDraftRestored=true;originalPriority=defaultPriority;originalAppearance="";priority.SelectedIndex=defaultPriority;SelectAppearance(appearance,"");removeExistingImages=false;save.Text="添加一条";mode.Text="遗留事项内容 · 另存为新事项（输入、备注和待保存图片已保留）";recover.Visible=false;loading=true;list.ClearSelected();loading=false;renderPreviews();};
+                recover.Click+=delegate{if(writing || !editorEntry.ChangeKey(FloatingEditorWindows.OutstandingKey(id,null)))return;editingId=null;draftId=Guid.NewGuid().ToString();originalHtml="";originalNoteHtml="";originalText="";originalNoteEditorHtml="";openedItem=null;submittedNote=null;submittedVersion=-1;unverifiedDraft=false;noteDraftRestored=true;originalPriority=defaultPriority;originalAppearance="";priority.SelectedIndex=defaultPriority;SelectAppearance(appearance,"");removeExistingImages=false;save.Text="添加一条";mode.Text="遗留事项内容 · 另存为新事项（输入、备注和待保存图片已保留）";recover.Visible=false;loading=true;list.ClearSelected();loading=false;renderPreviews();};
                 clearImages.Click+=delegate{removeExistingImages=true;renderPreviews();feedback.Text="内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。";};
                 files.Click+=delegate{if(writing)return;using(var picker=new OpenFileDialog{Filter="图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件|*.*",Multiselect=true}){if(picker.ShowDialog(dialog)!=DialogResult.OK)return;foreach(string path in picker.FileNames)try{using(var image=Image.FromFile(path))using(var stream=new MemoryStream()){image.Save(stream,System.Drawing.Imaging.ImageFormat.Png);pictures.Add(new PastedImage{Bytes=stream.ToArray()});}}catch{feedback.Text="部分文件无法读取，请选择 PNG、JPG、BMP 或 GIF 图片。";}renderPreviews();}};
                 gallery.Click+=async delegate{
@@ -699,6 +708,10 @@ internal sealed partial class FloatingWindow {
                             bool sameText=OutstandingEditorText(existing.Html)==originalText,sameNote=SameProgressEditorContent(existing.NoteHtml,originalNoteHtml),sameImages=ProgressEditorImageKeys(existing.Html).SequenceEqual(ProgressEditorImageKeys(originalHtml),StringComparer.Ordinal),samePriority=existing.Priority==originalPriority;
                             if(deleting)CheckOutstandingDeletion(openedItem,existing);
                             if(textChanged && !sameText && OutstandingEditorText(existing.Html)!=OutstandingEditorText(OutstandingTextHtml(input.Text)))throw new Exception("这条事项的名称已在其他窗口修改。输入已保留，请重新读取后合并。");
+                            // On manual retry only acknowledge the exact merged note
+                            // that was sent for this unchanged editor version.
+                            if(noteChanged && submittedNote!=null && submittedVersion==noteEditor.ChangeVersion &&
+                                SameProgressEditorContent(existing.NoteHtml,submittedNote))noteChanged=false;
                             // Reject ambiguous edits before uploading any new pictures.
                             if(!deleting && noteChanged && !sameNote && uploadedNoteFiles.Count==0)
                                 MergeOutstandingHtml(originalNoteHtml,noteEditor.Html,existing.NoteHtml);
@@ -720,7 +733,14 @@ internal sealed partial class FloatingWindow {
                         }
                         // The saved list already contains the priority. The separate priority API
                         // is only needed for priority-only changes without a content write.
-                        await WriteShared(id,current);persisted=true;uploadedNoteFiles.Clear();
+                        int version=noteEditor.ChangeVersion;
+                        await WriteShared(id,current,delegate(List<PendingItem> rows){
+                            if(deleting || !noteChanged)return;
+                            var sent=rows.FirstOrDefault(row=>row.Id==(editingId??draftId));
+                            submittedNote=sent==null?null:sent.NoteHtml;
+                            submittedVersion=version;
+                        });
+                        persisted=true;uploadedNoteFiles.Clear();
                         // Commit editor baselines before optional image/view reads.
                         originalText=input.Text;originalNoteEditorHtml=noteEditor.Html;originalNoteVersion=noteEditor.ChangeVersion;noteDraftRestored=false;
                         originalPriority=priority.SelectedIndex;pictures.Clear();removeExistingImages=false;

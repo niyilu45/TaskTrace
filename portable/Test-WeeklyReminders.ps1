@@ -19,7 +19,7 @@ internal sealed class RepeatReminderApi : HttpMessageHandler {
  internal Dictionary<string,object> TaskData=new Dictionary<string,object>{{"id",1},{"title","\u5468\u671f\u63d0\u9192\u6d4b\u8bd5\u4efb\u52a1"},{"comment_count",0},{"reminders",new object[0]}};
  readonly List<Dictionary<string,object>> comments=new List<Dictionary<string,object>>();
  internal int TaskWrites, OutstandingWrites, TaskListReads,PatchStarts,CancelledPatches;
- internal bool HangNextPatch;
+ internal bool HangNextPatch,LosePatchResponse,DenyPatch;
  static HttpResponseMessage Reply(object result){
   return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(new JavaScriptSerializer().Serialize(result))};
  }
@@ -29,9 +29,17 @@ internal sealed class RepeatReminderApi : HttpMessageHandler {
   if(path=="/api/v2/tasks/1"&&method=="PATCH"){
    PatchStarts++;
    if(HangNextPatch){HangNextPatch=false;try{await Task.Delay(Timeout.Infinite,cancel);}catch(OperationCanceledException){CancelledPatches++;throw;}}
-   var patch=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync());
-   TaskData["reminders"]=patch["reminders"];
+   var codec=new JavaScriptSerializer();
+   var patch=codec.Deserialize<Dictionary<string,object>[]>(await request.Content.ReadAsStringAsync());
+   if(request.Content.Headers.ContentType.MediaType!="application/json-patch+json" || patch.Length!=2 ||
+      (string)patch[0]["op"]!="test" || (string)patch[1]["op"]!="replace" || patch.Any(op=>(string)op["path"]!="/reminders"))
+    throw new Exception("Reminder update missing precondition");
+   if(DenyPatch)return new HttpResponseMessage(HttpStatusCode.Forbidden){Content=new StringContent("{}")};
+   if(codec.Serialize(patch[0]["value"])!=codec.Serialize(TaskData["reminders"]))
+    return new HttpResponseMessage((HttpStatusCode)422){Content=new StringContent("{}")};
+   TaskData["reminders"]=patch[1]["value"];
    TaskWrites++;
+   if(LosePatchResponse){LosePatchResponse=false;throw new HttpRequestException("lost reply");}
    return Reply(TaskData);
   }
   if(path=="/api/v2/tasks/1/comments"&&method=="GET")return Reply(new {items=comments,total_pages=1});
@@ -355,6 +363,45 @@ internal sealed partial class FloatingWindow {
   }),kind+" unexpected save after removal");
   Console.WriteLine("PASS "+kind+" native weekly editor direct save, reopen, unchanged save, cancel, update and removal.");
  }
+ internal async Task TestConcurrentReminderSaves(RepeatReminderApi api){
+  var a=AbsoluteReminder(DateTime.Today.AddDays(4).AddHours(8));
+  var b=AbsoluteReminder(DateTime.Today.AddDays(4).AddHours(9));
+  var c=AbsoluteReminder(DateTime.Today.AddDays(4).AddHours(10));
+  api.TaskData["reminders"]=null;
+  var initial=await Api("GET","/tasks/1",null);
+  int writes=api.TaskWrites;
+  api.LosePatchResponse=true;
+  await PatchTaskReminders(1,initial,new List<Dictionary<string,object>>{a});
+  Check(api.TaskWrites==writes+1&&TaskReminderValues(api.TaskData).Count==1,"lost response duplicated a reminder");
+  var first=await Api("GET","/tasks/1",null);
+  api.TaskData["reminders"]=new[]{a,b};
+  await PatchTaskReminders(1,first,new List<Dictionary<string,object>>{c});
+  var keys=TaskReminderValues(api.TaskData).Select(TaskReminderKey).ToList();
+  Check(keys.Count==2&&keys.Contains(TaskReminderKey(b))&&keys.Contains(TaskReminderKey(c)),"stale editor erased a concurrent addition");
+  bool rejected=false;
+  try{await PatchTaskReminders(1,first,new List<Dictionary<string,object>>{AbsoluteReminder(DateTime.Today.AddDays(8))});}
+  catch(Exception error){rejected=error.Message.Contains("其他窗口");}
+  Check(rejected&&api.TaskWrites==writes+2,"stale reschedule replaced another window's update");
+
+  var pending=ReadShared(await ReadHistory(1)).Items.Single();
+  api.TaskData["reminders"]=new object[0];
+  await SaveOutstandingReminder(1,pending,Convert.ToString(a["reminder"]));
+  int entries=api.OutstandingWrites;
+  rejected=false;
+  try{await SaveOutstandingReminder(1,pending,Convert.ToString(b["reminder"]));}
+  catch(Exception error){rejected=error.Message.Contains("其他窗口");}
+  Check(rejected && api.OutstandingWrites==entries,"stale outstanding editor rescheduled a newer reminder");
+  pending=ReadShared(await ReadHistory(1)).Items.Single();
+  api.TaskData["reminders"]=new[]{a};
+  api.DenyPatch=true;
+  Check(!await SaveOutstandingReminder(1,pending,Convert.ToString(c["reminder"])),"failed mirror cleanup was hidden");
+  api.DenyPatch=false;
+  var latest=ReadShared(await ReadHistory(1)).Items.Single();
+  Check(api.OutstandingWrites==entries+1 && SameReminderValue(latest.ReminderAt,Convert.ToString(c["reminder"])),"failed cleanup rolled back the committed shared reminder");
+  api.TaskData["reminders"]=new object[0];
+  await SaveOutstandingReminder(1,latest,null);
+  Console.WriteLine("PASS reminder compare-and-swap, independent additions, stale reschedule, lost reply and legacy cleanup failure.");
+ }
  internal async Task TestRepeating(RepeatReminderApi api){
   var rule=new FloatingReminderRepeatRule{weekdays=new[]{1,3,5},startDate="2026-10-12",endDate="2026-10-23",time="09:30"};rule.Validate();
   DateTime due;Check(rule.OnDate(new DateTime(2026,10,12),out due)&&due.Hour==9&&due.Minute==30,"inclusive start");
@@ -400,6 +447,7 @@ internal sealed partial class FloatingWindow {
   var shared=new SharedList();shared.Items.Add(new PendingItem{Id="test-outstanding",Html="Outstanding test item"});
   await WriteShared(1,shared);
   await TestReminderEditor(api,"test-outstanding");
+  await TestConcurrentReminderSaves(api);
   Check(TaskReminderValues(api.TaskData).Count==0,"outstanding reminder created a duplicate task reminder");
   var future=new FloatingReminderRepeatRule{weekdays=new[]{0,1,2,3,4,5,6},startDate=DateTime.Today.AddDays(7).ToString("yyyy-MM-dd"),endDate=DateTime.Today.AddDays(21).ToString("yyyy-MM-dd"),time="09:30"};
   var futureValue=AbsoluteReminder(future.FirstDate());futureValue["repeat_rule"]=future.Serialize();api.TaskData["reminders"]=new[]{futureValue};

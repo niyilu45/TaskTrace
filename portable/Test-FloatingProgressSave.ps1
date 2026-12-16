@@ -36,7 +36,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int DailyAttempts,DailyWrites,DailyPosts,DailyPuts,HistoryReads;
     internal bool FailNextProgress,FailNextOutstanding,FailNextAttachment;
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
-    internal bool LoseNextOutstandingReply;
+    internal bool LoseNextOutstandingReply,FailRecheckAfterLostReply;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
     internal int OfflineAttempts;
     internal bool ShareOffline;
@@ -105,6 +105,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         if(parts.Length>=6 && parts[5]=="comments") {
             if(method=="GET") {
                 HistoryReads++;
+                if(FailRecheckAfterLostReply && !LoseNextOutstandingReply) {
+                    FailRecheckAfterLostReply=false;
+                    return Reply(new {detail="fixture: recheck unavailable"},HttpStatusCode.Forbidden);
+                }
                 if(HangNextHistory){HangNextHistory=false;await Task.Delay(Timeout.Infinite,cancellation);}
                 if(FailNextHistory){FailNextHistory=false;throw new HttpRequestException("fixture: history refresh failed");}
                 var gate=HeldHistory;
@@ -188,6 +192,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
 }
 
 internal sealed partial class FloatingWindow {
+    Action<List<PastedImage>> replaceDraftPictures;
     FloatingWindow(string isolatedDirectory,ProgressSaveHttp fake) {
         root=data=isolatedDirectory;url="http://127.0.0.1:1";selfTest=true;
         http.Dispose();http=new HttpClient(fake);token="isolated-test-token";autoSaveEnabled=false;
@@ -588,6 +593,23 @@ internal sealed partial class FloatingWindow {
             byte[] picture;
             using(var bitmap=new Bitmap(8,8))using(var stream=new MemoryStream()){bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);picture=stream.ToArray();}
             input.Text="上传失败也不能丢失的新遗留事项";
+            byte[] replacement;
+            using(var bitmap=new Bitmap(8,8))using(var stream=new MemoryStream()){
+                bitmap.SetPixel(1,1,Color.Teal);bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);replacement=stream.ToArray();
+            }
+            var one=new PastedImage{Bytes=picture};var two=new PastedImage{Bytes=replacement};
+            replaceDraftPictures(new List<PastedImage>{one});
+            replaceDraftPictures(new List<PastedImage>{two});
+            SaveCheck(ReadDraftCache<OutstandingDraftCache>("outstanding",id,"new").Pictures.Single().Bytes.SequenceEqual(replacement),
+                "Replacing a picture without changing the count left stale bytes in the draft");
+            replaceDraftPictures(new List<PastedImage>{one,two});
+            replaceDraftPictures(new List<PastedImage>{two,one});
+            var cached=ReadDraftCache<OutstandingDraftCache>("outstanding",id,"new").Pictures;
+            SaveCheck(cached.Count==2 && cached[0].Bytes.SequenceEqual(replacement) && cached[1].Bytes.SequenceEqual(picture),
+                "Changing picture order did not update the draft");
+            replaceDraftPictures(new List<PastedImage>());
+            replaceDraftPictures=null;
+            Console.WriteLine("PASS outstanding draft cache retains same-count picture replacement and order.");
             editor.SimulateUserHtmlForTest("<p>新备注</p><img src=\"data:image/png;base64,"+Convert.ToBase64String(picture)+"\">");
             fake.FailNextAttachment=true;
             save.PerformClick();
@@ -689,6 +711,32 @@ internal sealed partial class FloatingWindow {
             SaveCheck(saved.NoteHtml.Contains("悬浮窗单独修改备注文字") && editor.ImageCount==1 && !unsavedUpdateEditors.Last().IsDirty(),
                 "Remote picture and local note text did not survive the first Save click: "+feedback.Text);
             Console.WriteLine("PASS native Save combines a pending text correction with a concurrent image-only web paragraph.");
+            const string p1="<p>甲</p>",p2="<p>乙</p>",p3="<p>丙</p>",p4="<p>新增</p>";
+            fake.Notes(taskId).Last()["comment"]=prefix+p1+p2+p3+suffix;
+            ShowOutstandingItem(taskId,"web-note");
+            await SaveUntil(()=>Plain(editor.Html).Contains("丙") && editor.ImageCount==0,"Concurrent note baseline not displayed");
+            editor.SimulateUserHtmlForTest(p1+p2+"<p>本机改丙</p>");
+            fake.Notes(taskId).Last()["comment"]=prefix+p1+p2+p3+p4+suffix;
+            int originalWrites=fake.OutstandingWrites;
+            fake.LoseNextOutstandingReply=true;fake.FailRecheckAfterLostReply=true;
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled && !fake.LoseNextOutstandingReply && !fake.FailRecheckAfterLostReply,"Lost reply and failed recheck did not return to editor");
+            SaveCheck(unsavedUpdateEditors.Last().IsDirty() && fake.OutstandingWrites==originalWrites+1 && Plain(editor.Html).Contains("本机改丙"),
+                "Interrupted merge lost its local input: "+feedback.Text);
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled && feedback.Text!="正在保存遗留事项…","Retry after committed merge did not finish");
+            saved=ReadShared(fake.Notes(taskId)).Items.Single();
+            SaveCheck(!unsavedUpdateEditors.Last().IsDirty() && fake.OutstandingWrites==originalWrites+1 &&
+                SameProgressEditorContent(saved.NoteHtml,p1+p2+"<p>本机改丙</p>"+p4),"Manual retry duplicated, rejected or overwrote the merged append: "+feedback.Text);
+            editor.SimulateUserHtmlForTest(p1+"<p>本机改乙</p><p>本机改丙</p>"+p4);
+            fake.Notes(taskId).Last()["comment"]=prefix+p2+"<p>本机改丙</p>"+p4+suffix;
+            fake.LoseNextOutstandingReply=true;
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled && feedback.Text!="正在保存遗留事项…","Retry after independent deletion did not finish");
+            saved=ReadShared(fake.Notes(taskId)).Items.Single();
+            SaveCheck(!unsavedUpdateEditors.Last().IsDirty() && fake.OutstandingWrites==originalWrites+2 &&
+                SameProgressEditorContent(saved.NoteHtml,"<p>本机改乙</p><p>本机改丙</p>"+p4),"Automatic retry revived a deleted paragraph or lost an edit: "+feedback.Text);
+            Console.WriteLine("PASS open native note: independent append/deletion, lost response, automatic and manual retries preserve one merged save.");
             int beforeRefresh=fake.HistoryReads;
             var held=new TaskCompletionSource<bool>();fake.HeldHistory=held;
             ShowOutstandingItem(taskId,"web-note");
@@ -1170,6 +1218,13 @@ $copiedSources=Join-Path $testRoot 'sources'
 foreach($file in Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Floating*.cs') {
     [IO.File]::WriteAllText((Join-Path $copiedSources $file.Name),[IO.File]::ReadAllText($file.FullName),[Text.UTF8Encoding]::new($true))
 }
+# Exercise the real cache delegate in the isolated editor without using the system clipboard.
+$interactionSource=Join-Path $copiedSources 'FloatingInteractions.cs'
+$interactionText=[IO.File]::ReadAllText($interactionSource)
+$cacheMarker='                Action discardOutstandingChanges=delegate{'
+if(!$interactionText.Contains($cacheMarker)){throw 'Outstanding draft cache fixture could not locate the editor.'}
+$cacheHook='                replaceDraftPictures=delegate(List<PastedImage> values){pictures=values;cacheOutstanding();};'
+[IO.File]::WriteAllText($interactionSource,$interactionText.Replace($cacheMarker,$cacheHook+[char]10+$cacheMarker),[Text.UTF8Encoding]::new($true))
 $windowSource=Join-Path $copiedSources 'FloatingWindow.cs'
 $windowText=[IO.File]::ReadAllText($windowSource).Replace([string][char]13,'')
 $displayPattern='            dialog.Show();'+[char]10+'            dialog.Activate();'

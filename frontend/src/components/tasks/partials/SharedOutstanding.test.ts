@@ -1,6 +1,6 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount, type VueWrapper} from '@vue/test-utils'
-import {taskAttachmentsUpload, taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate, tasksPersonalPriorityUpdate} from '@/client/generated'
+import {taskAttachmentsUpload, taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate, tasksPersonalPriorityUpdate, tasksRead, patchTasksRead} from '@/client/generated'
 import SharedOutstanding from './SharedOutstanding.vue'
 import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
 import {readTaskHistory} from '@/helpers/sharedOutstanding'
@@ -15,6 +15,8 @@ vi.mock('@/client/generated', () => ({
 	taskCommentsList: vi.fn(),
 	taskCommentsUpdate: vi.fn(),
 	tasksPersonalPriorityUpdate: vi.fn(),
+	tasksRead: vi.fn(),
+	patchTasksRead: vi.fn(),
 }))
 vi.mock('@/message', () => ({getErrorText: (cause: {message?: string, detail?: string}) => cause.message || cause.detail || ''}))
 vi.mock('@/helpers/autoSave', () => ({autoSaveSettings: {enabled: false}, useAutoSave: () => {}}))
@@ -121,7 +123,102 @@ afterEach(() => {
 	vi.restoreAllMocks()
 })
 
+describe('concurrent outstanding item actions', () => {
+	const time = '2026-12-18T08:00:00Z'
+	const initial = `<li data-id="first" data-progress="30" data-reminder="${time}">第一条</li>`
+	const progress = 'select[aria-label="第 1 条遗留事项的填写完成度"]'
+	const mirror = {reminder: time}
+	beforeEach(async () => {
+		history = [{id: 1, comment: shared(initial)}]
+		vi.mocked(tasksRead).mockResolvedValue({data: {reminders: [mirror]}} as never)
+		vi.mocked(patchTasksRead).mockResolvedValue({} as never)
+		await open()
+	})
+
+	it('leaves the task mirror alone when the checklist write fails', async () => {
+		update.mockRejectedValueOnce({status: 403, message: 'read only'})
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(patchTasksRead).not.toHaveBeenCalled()
+		expect(wrapper.text()).toContain('提醒保存失败')
+	})
+
+	it('does not remove a rescheduled reminder on a stale-list retry', async () => {
+		update.mockImplementationOnce(async () => {
+			history[0].comment = shared(initial.replace('data-progress', 'data-reminder-repeat="weekly" data-progress'))
+			throw {status: 409, code: 4097}
+		})
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(patchTasksRead).not.toHaveBeenCalled()
+		expect(wrapper.text()).toContain('已修改')
+	})
+
+	it('checks newly arrived sibling reminders before removing a legacy mirror', async () => {
+		history[0].comment = shared(initial + initial.replace('first', 'second').replace('00Z', '00.000Z'))
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(patchTasksRead).not.toHaveBeenCalled()
+	})
+
+	it('removes only one absolute mirror after the checklist was saved', async () => {
+		const relative = {...mirror, relative_to: 'due_date', relative_period: 60}
+		const previous = [relative, mirror, mirror]
+		vi.mocked(tasksRead).mockResolvedValue({data: {reminders: previous}} as never)
+		await click('移除提醒')
+		expect(update.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(patchTasksRead).mock.invocationCallOrder[0])
+		expect(patchTasksRead).toHaveBeenCalledWith(expect.objectContaining({body: [
+			{op: 'test', path: '/reminders', value: previous},
+			{op: 'replace', path: '/reminders', value: [relative, mirror]},
+		]}))
+	})
+
+	it('reports a failed legacy cleanup separately from the successful edit', async () => {
+		vi.mocked(patchTasksRead).mockRejectedValueOnce({status: 409})
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(history[0].comment).not.toContain('data-reminder')
+		expect(wrapper.text()).toContain('旧提醒')
+		expect(wrapper.text()).not.toContain('提醒保存失败')
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+	})
+
+	it('keeps a competing manual percentage, and allows an explicit retry after showing it', async () => {
+		history[0].comment = shared(initial.replace('"30"', '"60"'))
+		await wrapper.get(progress).setValue('70')
+		await flushPromises()
+		expect(update).not.toHaveBeenCalled()
+		expect(wrapper.text()).toContain('已修改')
+		expect((wrapper.get(progress).element as HTMLSelectElement).value).toBe('60')
+		await wrapper.get(progress).setValue('70')
+		await flushPromises()
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(history[0].comment).toContain('data-progress="70"')
+	})
+
+	it('does not stamp a second completion when a member already completed the item', async () => {
+		history[0].comment = shared(initial.replace('data-progress', `data-done="true" data-completed-at="${time}" data-progress`))
+		await wrapper.get('input[aria-label="完成第 1 条遗留事项"]').setValue(true)
+		await flushPromises()
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toContain(`data-completed-at="${time}"`)
+	})
+})
+
 describe('outstanding draft recovery', () => {
+
+	it.each([[412, '其他窗口已改动草稿'], [413, '草稿缓存失败']] as const)('warns if a draft cannot be cached (%s)', async (status, warning) => {
+		autoSaveSettings.enabled = true
+		await open()
+		await startNew()
+		vi.useFakeTimers()
+		vi.mocked(writeTaskTraceDraft).mockRejectedValueOnce({status})
+		await wrapper.get('textarea').setValue('Draft')
+		await vi.advanceTimersByTimeAsync(800)
+		expect(wrapper.text()).toContain(warning)
+		expect(wrapper.get('textarea').element.value).toBe('Draft')
+		expect(create).not.toHaveBeenCalled()
+	})
 
 	it('clears a draft reverted while its cache write is pending', async () => {
 		autoSaveSettings.enabled = true
@@ -459,6 +556,89 @@ describe('outstanding item images', () => {
 		expect(history[0].comment).toContain('My title')
 		expect(history[0].comment).toContain('From Bob and me')
 		expect(history[0].comment).toContain('attachments/9')
+	})
+
+	it.each([true, false])('combines edits on different note paragraphs, sync before saving = %s', async synced => {
+		const row = (note: string) => shared(`<li data-id="first"><p>Title</p><aside data-tasktrace-outstanding-note="true" hidden>${note}</aside></li>`)
+		history = [{id: 1, comment: row('<p>Before</p><p>After</p>')}]
+		await open()
+		await click('编辑')
+		await click('查看/编辑遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>Mine</p><p>After</p>')
+		history[0].comment = row('<p>Before</p><p>Bob</p>')
+		const expected = '<p>Mine</p><p>Bob</p>'
+		if (synced) {
+			await refreshItem()
+			expect(wrapper.get<HTMLTextAreaElement>('.mock-note-editor').element.value).toBe(expected)
+			expect(update).not.toHaveBeenCalled()
+		}
+		await click('保存修改')
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(history[0].comment).toContain(expected)
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+	})
+
+	it('combines independent trailing note and gallery additions only once after a lost save response', async () => {
+		const image = (id: number) => `<img src="/api/v1/tasks/42/attachments/${id}">`
+		const row = (note: string, gallery = '') => shared(`<li data-id="first"><p>Title</p>${gallery}<aside data-tasktrace-outstanding-note="true" hidden><p>Shared</p>${note}</aside></li>`)
+		history = [{id: 1, comment: row('')}]
+		await open()
+		await click('编辑')
+		await paste('gallery.png')
+		await click('查看/编辑遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>Shared</p><p>Mine</p>' + image(71))
+		history[0].comment = row('<p>Bob</p>' + image(72), image(73))
+		update.mockImplementationOnce(async ({body}) => {
+			history[0].comment = body.comment!
+			throw new Error('Reply lost')
+		})
+		await click('保存修改')
+		if (wrapper.find('.outstanding-composer').exists()) await click('保存修改')
+		expect(upload).toHaveBeenCalledTimes(1)
+		expect(update).toHaveBeenCalledTimes(1)
+		expect(history[0].comment).toContain('<p>Shared</p><p>Bob</p>' + image(72) + '<p>Mine</p>' + image(71))
+		expect(history[0].comment).toContain(image(73))
+		expect(history[0].comment).toContain('attachments/1"')
+		expect(history[0].comment.match(/<img /g)).toHaveLength(4)
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+	})
+
+	it('recognizes a paragraph edit already saved together with an independent trailing picture', async () => {
+		const row = (note: string) => shared(`<li data-id="first"><p>Title</p><aside data-tasktrace-outstanding-note="true" hidden>${note}</aside></li>`)
+		const picture = '<img src="/api/v1/tasks/42/attachments/7">'
+		history = [{id: 1, comment: row('<p>A</p>')}]
+		await open()
+		await click('编辑')
+		await click('查看/编辑遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>Mine</p>')
+		history[0].comment = row('<p>A</p>' + picture)
+		update.mockImplementationOnce(async ({body}) => {
+			history[0].comment = body.comment!
+			throw new Error('Reply lost')
+		})
+		await click('保存修改')
+		expect(history[0].comment).toContain('<p>Mine</p>' + picture)
+		if (wrapper.find('.outstanding-composer').exists()) await click('保存修改')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
+		expect(update).toHaveBeenCalledOnce()
+	})
+
+	it('refuses an overlapping second edit after an independent note refresh', async () => {
+		const row = (a: string, b: string) => shared(`<li data-id="first"><p>Title</p><aside data-tasktrace-outstanding-note="true" hidden><p>${a}</p><p>${b}</p></aside></li>`)
+		history = [{id: 1, comment: row('A', 'B')}]
+		await open()
+		await click('编辑')
+		await click('查看/编辑遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>Mine</p><p>B</p>')
+		history[0].comment = row('A', 'Bob')
+		await refreshItem()
+		history[0].comment = row('Carl', 'Bob')
+		await click('保存修改')
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toContain('<p>Carl</p><p>Bob</p>')
+		expect(wrapper.get<HTMLTextAreaElement>('.mock-note-editor').element.value).toBe('<p>Mine</p><p>Bob</p>')
+		expect(wrapper.get('[role="alert"]').text()).toContain('同一内容')
 	})
 
 	it('keeps the old baseline for a disputed note as other fields refresh', async () => {

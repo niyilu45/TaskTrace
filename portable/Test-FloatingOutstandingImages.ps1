@@ -26,7 +26,52 @@ internal sealed partial class FloatingWindow {
     static string Picture(Color color){using(var bitmap=new Bitmap(8,8)){using(var graphics=Graphics.FromImage(bitmap))graphics.Clear(color);using(var stream=new MemoryStream()){bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);return "data:image/png;base64,"+Convert.ToBase64String(stream.ToArray());}}}
     List<GalleryImage> Images(string body,string note=null){var images=new List<GalleryImage>();CollectImages(images,body,"正文");CollectImages(images,note,"备注");return images;}
     void Row(TreeNode node,int count,string message){Require(node.Text.Contains("遗留事项正文")&&!node.Text.Contains("仅在编辑窗可见的备注"),message+": note text leaked into the floating row");Require(count==0?!Regex.IsMatch(node.Text,@"\d+ 张图片"):node.Text.Contains(count+" 张图片"),message+": wrong picture count in row: "+node.Text.Trim());Require(tasks.SimpleImageAvailable(node)==(count>0),message+": picture link availability disagreed with count");var state=(OutstandingLeaf)node.Tag;Require(node.Text.Contains("(注)")==HasOutstandingNote(state.NoteHtml),message+": note indicator was missing or stale");Require(OutstandingImageCount(state)==count && Images(OutstandingImageHtml(state)).Count==count,message+": clicked gallery payload disagreed with the row count");node.EnsureVisible();tasks.Refresh();Require(tasks.SimpleImageBounds(node).IsEmpty==(count==0),message+": picture link bounds were missing/stale");}
+    static void OutstandingParagraphCases(){
+        const string a="<p>A</p>",b="<p>B</p>",c="<p>C</p>",d="<p>D</p>",x="<p>X</p>",y="<p>Y</p>",z="<p>Z</p>";
+        const string src=a+b+c,pic="<p><img src='/api/v1/tasks/42/attachments/5'></p>";
+        foreach(var check in new[]{
+            new[]{a+x+c,src+d,a+x+c+d},
+            new[]{a+x+c,b+c,x+c},
+            new[]{a+x+c,a+b,a+x},
+            new[]{a+x+c,a+pic+b+c,a+pic+x+c},
+            new[]{a+x+c,a+y+b+c,a+y+x+c},
+            new[]{a+x+c,a+y+z+b,a+y+z+x},
+            new[]{src+x+y,src+z,src+x+y+z},
+            new[]{src+x+y,src+z+x+y,src+z+x+y},
+            new[]{a+x+b+c,a+y+b+c,a+x+y+b+c},
+            new[]{a+pic+b+c,a+"<p><img alt='copy' src='/api/v1/tasks/42/attachments/5'></p>"+b+c,a+pic+b+c},
+        }) {
+            Require(SameProgressEditorContent(MergeOutstandingHtml(src,check[0],check[1]),check[2]) &&
+                SameProgressEditorContent(MergeOutstandingHtml(src,check[1],check[0]),check[2]),"Independent changes were not symmetric: "+String.Join(" | ",check));
+        }
+        foreach(var check in new[]{
+            new[]{src,a+x+c,a+c},new[]{src,a+x+c,""},new[]{a+b,a,b},
+            new[]{src,a+x+c,c+a+b},new[]{src,src+x+y,src+y+z},new[]{src,src+x,a+x+b+c},
+            new[]{src,a+x+c,a+y+c},new[]{src,a+x+c,a+b+b+c},new[]{src,a+x+c,a+y+z+c},
+            new[]{a,"<p><br></p>",a+b},new[]{a+"<p><br></p>"+c,a+"<p><br></p>","<p><br></p>"+c},
+        }){
+            bool blocked=false;
+            try{MergeOutstandingHtml(check[0],check[1],check[2]);}catch(Exception e){blocked=e.Message.Contains("其他窗口");}
+            Require(blocked,"Ambiguous deletion, move or overlap was silently merged: "+String.Join(" | ",check));
+        }
+        Console.WriteLine("PASS independent additions, removals and pictures, stable order for concurrent inserts and exact retry subsets; ambiguous edits conflict.");
+        var original=new PendingItem{Id="alarm",Html=a,ReminderAt="2035-08-19T10:00:00Z",RepeatRule="mo"};
+        var time=original.Copy();time.ReminderAt="2035-08-19T11:00:00Z";
+        var weekdays=original.Copy();weekdays.RepeatRule="mo,we";
+        Func<PendingItem,PendingItem,PendingItem> merge=(mine,theirs)=>MergeOutstandingEdits(new List<PendingItem>{original},new List<PendingItem>{mine},new List<PendingItem>{theirs}).Single();
+        foreach(var pair in new[]{new[]{time,weekdays},new[]{weekdays,time}}){
+            bool blocked=false;try{merge(pair[0],pair[1]);}catch(Exception e){blocked=e.Message.Contains("提醒");}
+            Require(blocked,"A time and rule from different authors were combined without approval");
+        }
+        var zone=original.Copy();zone.ReminderAt="2035-08-19T18:00:00+08:00";zone.NoteHtml=x;
+        var accepted=merge(weekdays,zone);
+        Require(SameOutstandingReminder(accepted,weekdays) && accepted.NoteHtml==x,"Equivalent time or an unrelated note conflicted");
+        zone.RepeatRule=weekdays.RepeatRule;
+        Require(merge(weekdays,zone).ReminderAt==zone.ReminderAt,"A repeated save rewrote an equivalent reminder");
+        Console.WriteLine("PASS reminder time and recurrence are atomic, including timestamps with equivalent offsets.");
+    }
     void OutstandingConcurrencyCases(){
+        OutstandingParagraphCases();
         const string img="<img src='/api/v1/tasks/42/attachments/3'>";
         var basis=new PendingItem{Id="mine",Html="<p>A</p>",NoteHtml="<p>first</p><p>second</p>",Priority=7,Completion=20,RepeatRule="mo"};
         var mine=basis.Copy();mine.Html="<p>B</p>";

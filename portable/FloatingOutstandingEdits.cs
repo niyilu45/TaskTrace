@@ -27,7 +27,13 @@ internal sealed partial class FloatingWindow {
         outstandingWriteGates.Remove(taskId);
         gate.Semaphore.Dispose();
     }
-    static bool SameOutstandingItem(PendingItem a,PendingItem b){return SameProgressEditorContent(a.Html,b.Html) && SameProgressEditorContent(a.NoteHtml,b.NoteHtml) && a.Priority==b.Priority && a.Completion==b.Completion && a.Done==b.Done && a.CompletedAt==b.CompletedAt && a.ReminderAt==b.ReminderAt && a.RepeatRule==b.RepeatRule;}
+    static bool SameOutstandingItem(PendingItem a,PendingItem b){return SameProgressEditorContent(a.Html,b.Html) && SameProgressEditorContent(a.NoteHtml,b.NoteHtml) && a.Priority==b.Priority && a.Completion==b.Completion && a.Done==b.Done && a.CompletedAt==b.CompletedAt && SameOutstandingReminder(a,b);}
+    static bool SameOutstandingReminder(PendingItem a,PendingItem b) {
+        return (a.RepeatRule??"")==(b.RepeatRule??"") && (a.ReminderAt==b.ReminderAt || SameReminderValue(a.ReminderAt,b.ReminderAt));
+    }
+    static bool SameOutstandingList(List<PendingItem> a,List<PendingItem> b) {
+        return a!=null && a.Count==b.Count && a.Zip(b,(left,right)=>left.Id==right.Id && SameOutstandingItem(left,right)).All(same=>same);
+    }
     static T MergeOutstandingField<T>(T original,T proposed,T latest){if(EqualityComparer<T>.Default.Equals(original,proposed))return latest;if(!EqualityComparer<T>.Default.Equals(original,latest) && !EqualityComparer<T>.Default.Equals(proposed,latest))throw new Exception("这条遗留事项的同一内容已在其他窗口修改，当前输入已保留，请重新读取后合并。");return proposed;}
     // Titles and their gallery are stored together. Only split off a run of
     // trailing images: an embedded picture may be anchored to a specific word.
@@ -59,39 +65,84 @@ internal sealed partial class FloatingWindow {
         if(SameProgressEditorContent(original,proposed) || SameProgressEditorContent(proposed,latest))return latest;
         return SameProgressEditorContent(original,latest)?proposed:null;
     }
-    // Only combine edits at unambiguous positions. Reordering, duplicate
-    // paragraphs or two competing replacements still need a user decision.
-    static string MergeOutstandingParagraphs(string original,string proposed,string latest) {
-        var source=ProgressBlocks(original);
-        if(source==null || source.Count==0 || !source.All(CompleteProgressParagraph))return null;
-        var mine=ProgressBlocks(proposed);
-        var theirs=ProgressBlocks(latest);
-        if(mine==null || theirs==null || source.Count!=mine.Count || mine.Count!=theirs.Count ||
-            !mine.All(CompleteProgressParagraph) || !theirs.All(CompleteProgressParagraph))return null;
-        var positions=UniqueProgressBlocks(source,0,source.Count);
-        if(positions.Count!=source.Count || mine.Distinct().Count()!=mine.Count || theirs.Distinct().Count()!=theirs.Count)return null;
-        var merged=new List<string>(source.Count);
-        for(int i=0;i<source.Count;i++) {
-            string before=source[i],left=mine[i],right=theirs[i];
-            int pos;
-            if((positions.TryGetValue(left,out pos) && pos!=i) || (positions.TryGetValue(right,out pos) && pos!=i))return null;
-            if(SameProgressEditorContent(before,left) || SameProgressEditorContent(left,right))merged.Add(right);
-            else if(SameProgressEditorContent(before,right))merged.Add(left);
-            else {
-                if(Regex.IsMatch(left,@"<img\b",RegexOptions.IgnoreCase) == Regex.IsMatch(right,@"<img\b",RegexOptions.IgnoreCase))return null;
-                string block=MergeProgressEdgeImages(before,new List<List<string>>{new List<string>{left},new List<string>{right}});
-                if(block==null)return null;
-                merged.Add(block);
+    // Match content rather than the browser's attribute case or preview bytes.
+    static string OutstandingBlockKey(string block) {
+        return EditorContentLayout(block)+String.Concat(ProgressEditorImageKeys(block).Select(key=>key.Length+":"+key));
+    }
+    // Each original paragraph occupies an odd slot. Even slots hold insertions
+    // between them. An edit changing the size of a replacement is ambiguous.
+    static bool OutstandingBlock(string block) {
+        return CompleteProgressParagraph(block) || Regex.IsMatch(block,@"^<img\b",RegexOptions.IgnoreCase);
+    }
+    static string[] AlignOutstandingParagraphs(List<string> original,List<string> blocks,Dictionary<string,int> positions) {
+        if(blocks==null || blocks.Count==0 || !blocks.All(OutstandingBlock))return null;
+        var keys=blocks.Select(OutstandingBlockKey).ToList();
+        if(keys.Distinct().Count()!=keys.Count)return null;
+        var counts=new int[2*original.Count+1];
+        for(int i=1;i<counts.Length;i+=2)counts[i]=1;
+        var edits=new List<ProgressEdit>();
+        SplitProgressEdits(original,keys,0,edits);
+        foreach(var edit in edits) {
+            if(edit.Start==edit.End)counts[2*edit.Start]=edit.Length;
+            else if(edit.Length==0)for(int j=edit.Start;j<edit.End;j++)counts[2*j+1]=0;
+            else if(edit.End-edit.Start!=edit.Length)return null;
+        }
+        var result=new string[counts.Length];
+        int offset=0;
+        for(int i=0;i<counts.Length;i++) {
+            result[i]=counts[i]==0?"":counts[i]==1?blocks[offset]:String.Concat(blocks.GetRange(offset,counts[i]));
+            for(int j=0;j<counts[i];j++,offset++) {
+                int slot;
+                if(positions.TryGetValue(keys[offset],out slot) && slot!=i)return null;
+                positions[keys[offset]]=i;
             }
         }
-        return String.Concat(merged);
+        return result;
+    }
+    static string JoinOutstandingInsertions(string left,string right) {
+        var a=ProgressBlocks(left).Select(OutstandingBlockKey).ToList();
+        var b=ProgressBlocks(right).Select(OutstandingBlockKey).ToList();
+        // A retry may already contain the other writer's entire run. Keep its
+        // position, but do not infer the order of partially overlapping edits.
+        int at=b.IndexOf(a[0]);
+        if(at>=0 && b.Skip(at).Take(a.Count).SequenceEqual(a))return right;
+        at=a.IndexOf(b[0]);
+        if(at>=0 && a.Skip(at).Take(b.Count).SequenceEqual(b))return left;
+        if(a.Intersect(b).Any())return null;
+        return String.CompareOrdinal(a[0],b[0])<0?left+right:right+left;
+    }
+    static string MergeOutstandingParagraphs(string original,string proposed,string latest) {
+        var source=ProgressBlocks(original);
+        if(source==null || source.Count==0 || !source.All(OutstandingBlock))return null;
+        var keys=source.Select(OutstandingBlockKey).ToList();
+        var positions=new Dictionary<string,int>(StringComparer.Ordinal);
+        for(int i=0;i<keys.Count;i++)positions[keys[i]]=2*i+1;
+        if(positions.Count!=keys.Count)return null;
+        var mine=AlignOutstandingParagraphs(keys,ProgressBlocks(proposed),positions);
+        var theirs=AlignOutstandingParagraphs(keys,ProgressBlocks(latest),positions);
+        if(mine==null || theirs==null)return null;
+        for(int i=0;i<mine.Length;i++) {
+            bool inserted=i%2==0;
+            string before=inserted?"":source[i/2],left=mine[i],right=theirs[i];
+            string value=MergeOutstandingPart(before,left,right);
+            if(value==null) {
+                if(inserted)value=JoinOutstandingInsertions(left,right);
+                else if(Regex.IsMatch(left,@"<img\b",RegexOptions.IgnoreCase)!=Regex.IsMatch(right,@"<img\b",RegexOptions.IgnoreCase))
+                    value=MergeProgressEdgeImages(before,new List<List<string>>{new List<string>{left},new List<string>{right}});
+                if(value==null)return null;
+            }
+            mine[i]=value;
+        }
+        string merged=String.Concat(mine);
+        return merged.Length==0?null:merged;
     }
     static string MergeOutstandingHtml(string original,string proposed,string latest) {
         if(SameProgressEditorContent(original,proposed) || SameProgressEditorContent(proposed,latest))return latest;
         if(SameProgressEditorContent(original,latest))return proposed;
-        string merged=MergeOutstandingParts(original??"",proposed??"",latest??"") ??
-            MergeOutstandingParagraphs(original??"",proposed??"",latest??"");
-        if(merged==null)throw new Exception("这条遗留事项的正文或备注已在其他窗口修改，当前输入已保留，请重新读取后合并。");
+        string merged=null;
+        if(HasOutstandingNote(proposed) && HasOutstandingNote(latest))
+            merged=MergeOutstandingParagraphs(original??"",proposed,latest) ?? MergeOutstandingParts(original??"",proposed,latest);
+        if(!HasOutstandingNote(merged))throw new Exception("这条遗留事项的正文或备注已在其他窗口修改，当前输入已保留，请重新读取后合并。");
         return merged;
     }
     static void CheckOutstandingDeletion(PendingItem opened,PendingItem latest) {
@@ -143,8 +194,12 @@ internal sealed partial class FloatingWindow {
             } else if(current.Done==before.Done) {
                 current.CompletedAt=MergeOutstandingField(before.CompletedAt,desired.CompletedAt,current.CompletedAt);
             }
-            current.ReminderAt=MergeOutstandingField(before.ReminderAt,desired.ReminderAt,current.ReminderAt);
-            current.RepeatRule=MergeOutstandingField(before.RepeatRule,desired.RepeatRule,current.RepeatRule);
+            // The next occurrence and its recurrence form one scheduling choice.
+            if(!SameOutstandingReminder(before,desired) && !SameOutstandingReminder(current,desired)) {
+                if(!SameOutstandingReminder(current,before))throw new Exception("这条遗留事项的提醒已在其他窗口修改，请重新读取后再设置。");
+                current.ReminderAt=desired.ReminderAt;
+                current.RepeatRule=desired.RepeatRule;
+            }
         }
         foreach(var added in proposed.Where(item=>!original.Any(before=>before.Id==item.Id))) {
             var current=result.FirstOrDefault(item=>item.Id==added.Id);

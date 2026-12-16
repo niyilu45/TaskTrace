@@ -77,17 +77,52 @@ internal sealed partial class FloatingWindow {
         return menu;
     }
     int NodeManualCompletion(TreeNode node){var leaf=node.Tag as OutstandingLeaf;return leaf!=null?leaf.Completion:node.Tag is long&&taskCache.ContainsKey((long)node.Tag)?TaskManualCompletion(taskCache[(long)node.Tag]):0;}
+    async Task SaveSelectedTaskCompletion(long id,object expected,int percent) {
+        string path="/tasks/"+id;
+        try {
+            await Api("PATCH",path,new object[]{
+                new {op="test",path="/percent_done",value=expected},
+                new {op="replace",path="/percent_done",value=percent/100.0}
+            });
+            return;
+        } catch(FloatingApiException error) {
+            if(error.Status!=422 && error.Status!=409 && error.Status!=412)throw;
+        }
+        // If both editors selected the same percentage, the change is already complete.
+        if(TaskManualCompletion(await Api("GET",path,null))!=percent)
+            throw new Exception("任务完成度已在其他窗口修改，请核对最新数值后再设置。");
+    }
+    static bool ApplyOutstandingCompletion(PendingItem item,OutstandingLeaf leaf,int percent) {
+        if(item.Completion==percent)return true;
+        if(item.Completion!=leaf.Completion)return false;
+        item.Completion=percent;
+        return true;
+    }
     async Task ApplySelectedProgress(int percent) {
         if(busy||closing)return;var selected=SelectedActionNodes();if(selected.Count==0)return;
         SetBusy(true);timer.Stop();Point viewport=tasks.NativeScrollPosition();var failures=new List<string>();int saved=0;
         try {
-            foreach(var node in selected.Where(node=>node.Tag is long))try{await Api("PATCH","/tasks/"+(long)node.Tag,new{percent_done=percent/100.0});saved++;}catch(Exception error){failures.Add(node.Text+"："+error.Message);}
+            var displayed=taskCache;
+            foreach(var node in selected.Where(node=>node.Tag is long))try {
+                long id=(long)node.Tag;
+                Dictionary<string,object> task;object expected;
+                if(!displayed.TryGetValue(id,out task)||!task.TryGetValue("percent_done",out expected))
+                    throw new Exception("任务已变更，请刷新后重试。");
+                await SaveSelectedTaskCompletion(id,expected,percent);
+                saved++;
+            }catch(Exception error){failures.Add(node.Text+"："+error.Message);}
             foreach(var group in selected.Where(node=>node.Tag is OutstandingLeaf).GroupBy(node=>((OutstandingLeaf)node.Tag).TaskId))try {
                 var shared=ReadShared(await ReadHistory(group.Key));int count=0;
-                foreach(var node in group){var leaf=(OutstandingLeaf)node.Tag;var item=shared.Items.FirstOrDefault(candidate=>candidate.Id==leaf.Id);if(item==null){failures.Add(node.Text+"：已被移动或移除，请刷新后重试。");continue;}item.Completion=percent;count++;}
+                foreach(var node in group) {
+                    var leaf=(OutstandingLeaf)node.Tag;
+                    var item=shared.Items.FirstOrDefault(candidate=>candidate.Id==leaf.Id);
+                    if(item==null){failures.Add(node.Text+"：已被移动或移除，请刷新后重试。");continue;}
+                    if(!ApplyOutstandingCompletion(item,leaf,percent)){failures.Add(node.Text+"：完成度已被修改，请核对后再设置。");continue;}
+                    count++;
+                }
                 if(count>0){await WriteShared(group.Key,shared);saved+=count;}
             }catch(Exception error){failures.Add(error.Message);}
-            if(saved>0)await LoadTasks();tasks.RestoreNativeScroll(viewport);status.Text="已保存 "+saved+" 项的填写完成度。勾选完成的条目仍显示 100%。";
+            if(saved>0 || failures.Count>0)await LoadTasks();tasks.RestoreNativeScroll(viewport);status.Text="已保存 "+saved+" 项的填写完成度。勾选完成的条目仍显示 100%。";
             if(failures.Count>0)MessageBox.Show(this,String.Join("\r\n",failures),"部分完成度未保存",MessageBoxButtons.OK,MessageBoxIcon.Warning);
         }catch(Exception error){Error(error);}finally{SetBusy(false);timer.Start();}
     }

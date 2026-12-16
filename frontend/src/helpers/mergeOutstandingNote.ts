@@ -1,0 +1,131 @@
+import {editorContentSignature} from './editorContentSignature'
+import {attachmentImageKey} from './tasktraceImages'
+
+// Independent additions keep the published order. A retry may already see
+// the whole addition within a longer sequence. Partial overlap is ambiguous.
+function additions<T>(live: T[], mine: T[], key: (item: T) => string) {
+	if (!mine.length) return live
+	if (!live.length) return mine
+	const includes = (all: T[], part: T[]) => {
+		const start = all.findIndex(item => key(item) === key(part[0]))
+		return start >= 0 && start + part.length <= all.length && part.every((item, i) => key(item) === key(all[start + i]))
+	}
+	if (includes(live, mine)) return live
+	if (includes(mine, live)) return mine
+	const seen = new Set(live.map(key))
+	if (mine.some(item => seen.has(key(item)))) return
+	return [...live, ...mine]
+}
+
+// Only combine competing gallery changes when neither writer removed,
+// replaced or reordered any picture seen at the start of the edit.
+export function mergeOutstandingPictures<T>(base: string[], mine: T[], live: T[], key: (item: T) => string) {
+	if (base.length > mine.length || base.length > live.length ||
+		base.some((id, i) => id !== key(mine[i]) || id !== key(live[i]))) return
+	const extra = additions(live.slice(base.length), mine.slice(base.length), key)
+	if (extra) return [...live.slice(0, base.length), ...extra]
+}
+
+type Block = {key: string, element: Element}
+const blockKey = (block: Block) => block.key
+const imageKey = (image: Element) => attachmentImageKey(image.getAttribute('data-tasktrace-src') || image.getAttribute('data-src') || image.getAttribute('src') || '')
+
+function blocks(html: string, signature: string) {
+	const raw = document.createElement('template'), canonical = document.createElement('template')
+	raw.innerHTML = html
+	canonical.innerHTML = signature
+	const elements = Array.from(raw.content.children)
+	if (!elements.length || elements.length !== canonical.content.children.length ||
+		Array.from(raw.content.childNodes).some(node => node.nodeType !== Node.ELEMENT_NODE && node.textContent?.trim())) return
+	const result = elements.map((element, i) => ({element, key: canonical.content.children[i].outerHTML}))
+	if (new Set(result.map(blockKey)).size !== result.length || elements.some(element => !element.matches('p,img'))) return
+	return result
+}
+
+// Odd slots correspond to original paragraphs. Even slots hold insertions
+// between them. Unique, ordered anchors separate independent replacements.
+function align(base: Block[], branch: Block[]) {
+	const positions = new Map(base.map((block, i) => [block.key, i]))
+	const slots = Array.from({length: base.length * 2 + 1}, (): Block[] => [])
+	let from = 0, next = 0
+	for (let i = 0; i <= branch.length; i++) {
+		const at = i === branch.length ? base.length : positions.get(branch[i].key)
+		if (at === undefined) continue
+		if (at < from) return
+		if (at === from) slots[2 * from] = branch.slice(next, i)
+		else if (i !== next) {
+			if (at - from !== i - next) return
+			for (let j = from; j < at; j++) slots[2 * j + 1] = [branch[next + j - from]]
+		}
+		if (at < base.length) slots[2 * at + 1] = [branch[i]]
+		from = at + 1
+		next = i + 1
+	}
+	return slots
+}
+
+function inlineParts(element: Element) {
+	if (element.tagName !== 'P') return
+	const before: Element[] = [], after: Element[] = []
+	let text: string | undefined
+	for (const node of element.childNodes) {
+		if (node instanceof Element && node.tagName === 'IMG') (text === undefined ? before : after).push(node)
+		else if (node.nodeType === Node.TEXT_NODE && text === undefined) text = node.textContent || ''
+		else return
+	}
+	if (text?.trim()) return {before, after, text, shell: element.cloneNode(false) as Element}
+}
+
+// An image anchored to a word inside the paragraph cannot be moved safely.
+// Only the two edges of an originally plain paragraph have stable positions.
+function mergeInline(base: Block, mine: Block, live: Block) {
+	const original = inlineParts(base.element), local = inlineParts(mine.element), current = inlineParts(live.element)
+	if (!original || !local || !current || original.before.length || original.after.length ||
+		original.shell.outerHTML !== local.shell.outerHTML || original.shell.outerHTML !== current.shell.outerHTML) return
+	if (local.text !== original.text && current.text !== original.text && local.text !== current.text) return
+	const before = additions(current.before, local.before, imageKey)
+	const after = additions(current.after, local.after, imageKey)
+	if (!before || !after) return
+	original.shell.append(...before, local.text === original.text ? current.text : local.text, ...after)
+	return original.shell.outerHTML
+}
+
+export function mergeOutstandingNote(base: string, mine: string, live: string): string | undefined {
+	if (mine === base || mine === live) return live
+	if (live === base) return mine
+	const original = editorContentSignature(base), proposed = editorContentSignature(mine), current = editorContentSignature(live)
+	if (proposed === original || proposed === current) return live
+	if (original === current) return mine
+	const source = blocks(base, original), local = blocks(mine, proposed), latest = blocks(live, current)
+	if (!source || !local || !latest) return
+	const left = align(source, local), right = align(source, latest)
+	if (!left || !right) return
+
+	const output: string[] = []
+	for (let i = 0; i < left.length; i++) {
+		if (i % 2 === 0) {
+			const inserted = additions(right[i], left[i], blockKey)
+			if (!inserted) return
+			for (const block of inserted) output.push(block.element.outerHTML)
+			continue
+		}
+		const old = source[(i - 1) / 2], a = left[i][0], b = right[i][0]
+		if (a?.key === old.key || a?.key === b?.key) {
+			if (b) output.push(b.element.outerHTML)
+		} else if (b?.key === old.key) {
+			if (a) output.push(a.element.outerHTML)
+		} else {
+			const merged = a && b && mergeInline(old, a, b)
+			if (!merged) return
+			output.push(merged)
+		}
+	}
+	// A duplicated paragraph or picture can indicate a move between slots.
+	// Never silently drop one occurrence or remove all surviving content.
+	const result = output.join('')
+	const check = document.createElement('template')
+	check.innerHTML = result
+	const images = Array.from(check.content.querySelectorAll('img'), imageKey)
+	if (!result || new Set(images).size !== images.length || !blocks(result, editorContentSignature(result))) return
+	return result
+}

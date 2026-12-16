@@ -55,7 +55,14 @@ internal sealed class SelectionApi : HttpMessageHandler {
                 Writes.Add(method+" "+path);IEnumerable<string> undoGroups;Groups.Add(request.Headers.TryGetValues("X-TaskTrace-Undo-Group",out undoGroups)?undoGroups.Single():null);
             }
             if(parts.Length==3) {
-                if(method=="PATCH")foreach(var pair in json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync()))Tasks[id][pair.Key]=pair.Value;
+                if(method=="PATCH" && request.Content.Headers.ContentType.MediaType=="application/json-patch+json"){
+                    var patch=json.Deserialize<Dictionary<string,object>[]>(await request.Content.ReadAsStringAsync());
+                    if((string)patch[0]["op"]!="test"||(string)patch[1]["op"]!="replace"||patch.Any(op=>(string)op["path"]!="/percent_done"))
+                        throw new Exception("expected conditional completion patch");
+                    if(Convert.ToDouble(Tasks[id]["percent_done"])!=Convert.ToDouble(patch[0]["value"]))
+                        return new HttpResponseMessage((HttpStatusCode)422){Content=new StringContent("{}")};
+                    Tasks[id]["percent_done"]=patch[1]["value"];
+                } else if(method=="PATCH")foreach(var pair in json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync()))Tasks[id][pair.Key]=pair.Value;
                 response=Tasks[id];
             } else if(parts[3]=="comments") {
                 if(method=="GET") {
@@ -240,6 +247,21 @@ internal sealed partial class FloatingWindow {
         Check(!tasks.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Any(item=>item.Text.Contains("设置任务状态")||item.Text.Contains("设置完成状态")),"Duplicate modal status menu remains");
         Console.WriteLine("PASS direct four-state menu, saved checkmarks, batch compatibility, no-op writes, preserved manual completion and no duplicate status action.");
     }
+    internal async Task TestConcurrentCompletion(SelectionApi api) {
+        api.Tasks[52]=new Dictionary<string,object>{{"id",52},{"percent_done",0.3},{"title","Keep"}};
+        await SaveSelectedTaskCompletion(52,0.3,70);
+        await SaveSelectedTaskCompletion(52,0.3,70);
+        bool rejected=false;
+        try{await SaveSelectedTaskCompletion(52,0.3,80);}catch(Exception error){rejected=error.Message.Contains("其他窗口");}
+        Check(rejected && TaskManualCompletion(api.Tasks[52])==70 && (string)api.Tasks[52]["title"]=="Keep","stale task completion overwrote another edit");
+        var item=new PendingItem{Completion=40,NoteHtml="Keep"};
+        var shown=new OutstandingLeaf{Completion=30};
+        Check(!ApplyOutstandingCompletion(item,shown,70)&&item.Completion==40,"stale selection replaced a newer percentage");
+        Check(ApplyOutstandingCompletion(item,shown,40),"identical completion raised a conflict");
+        shown.Completion=40;
+        Check(ApplyOutstandingCompletion(item,shown,80)&&item.Completion==80&&item.NoteHtml=="Keep","current selection did not update the percentage alone");
+        Console.WriteLine("PASS stale and concurrent completion values on tasks and outstanding items.");
+    }
     internal async Task TestOutstandingCheckboxSave(SelectionApi api) {
         const long id=91;
         const string otherTimestamp="2026-12-09T01:02:03.000Z";
@@ -309,7 +331,7 @@ internal static class FloatingMultiSelectionTests {
             using(var api=new SelectionApi())using(var window=new FloatingWindow(AppDomain.CurrentDomain.BaseDirectory,api)){
                 int result=0;window.ShowInTaskbar=false;window.Opacity=0;
                 window.Shown+=async delegate {
-                    try{window.TestSelectionAndColors();window.TestBranchMenu(api);window.TestTaskDragRedirect(api);await window.TestBatchWrites(api);await window.TestStateMenu(api);await window.TestOutstandingCheckboxSave(api);}
+                    try{window.TestSelectionAndColors();window.TestBranchMenu(api);window.TestTaskDragRedirect(api);await window.TestBatchWrites(api);await window.TestStateMenu(api);await window.TestOutstandingCheckboxSave(api);await window.TestConcurrentCompletion(api);}
                     catch(Exception error){Console.Error.WriteLine(error);result=1;}finally{window.Close();}
                 };
                 Application.Run(window);if(result!=0)return result;

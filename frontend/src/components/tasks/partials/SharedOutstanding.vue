@@ -407,8 +407,9 @@ import {dataUrlAsFile, deleteTaskTraceDraft, fileAsDataUrl, readTaskTraceDraft, 
 import {deduplicateHtmlImages} from '@/helpers/tasktraceImages'
 import {countProgressImages, persistProgressImages, stageProgressImages} from '@/helpers/progressEditorImages'
 import {isEditorContentEmpty} from '@/helpers/editorContentEmpty'
-import {taskSaveProblem} from '@/helpers/taskSave'
+import {taskSaveProblem, withTaskSaveDeadline} from '@/helpers/taskSave'
 import {editorContentSignature} from '@/helpers/editorContentSignature'
+import {mergeOutstandingNote, mergeOutstandingPictures} from '@/helpers/mergeOutstandingNote'
 import Editor from '@/components/input/AsyncEditor'
 import ReminderDetail from './ReminderDetail.vue'
 import TaskReminderModel from '@/models/taskReminder'
@@ -663,6 +664,16 @@ function sameValues(left: string[], right: string[]) {
 	return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
+// A write can succeed even if its reply is lost. Its exact combined result
+// may no longer have an anchor in the original (e.g. rename the only line
+// while a peer appends an image). Accept only that same draft and receipt.
+const pendingNotes = new WeakMap<Draft, {base: string, mine: string, result: string}>()
+function mergeDraftNote(value: Draft, mine: string, live: string) {
+	const previous = pendingNotes.get(value)
+	if (previous && previous.base === value.base.note && previous.mine === mine && previous.result === live) return live
+	return mergeOutstandingNote(value.base.note, mine, live)
+}
+
 // Advance only untouched or already-converged fields. A disputed edit must
 // still be compared to the version the writer actually started editing.
 function refreshDraftFields(local: Draft, latest: Draft) {
@@ -673,12 +684,24 @@ function refreshDraftFields(local: Draft, latest: Draft) {
 	else baseline.priority = local.base.priority
 	const note = editorContentSignature(local.note)
 	if (note === editorContentSignature(local.base.note) || note === editorContentSignature(latest.note)) local.note = latest.note
-	else baseline.note = local.base.note
-	const images = local.images.map(image => image.source ? imageSourceKey(image.source) : String(image.attachmentId ?? image.preview))
+	else {
+		const merged = local.unverified ? undefined : mergeDraftNote(local, local.note, latest.note)
+		if (merged === undefined) baseline.note = local.base.note
+		else local.note = merged
+	}
+	const pictureKey = (image: ImageDraft) => image.source ? imageSourceKey(image.source) : String(image.attachmentId ?? image.preview)
+	const images = local.images.map(pictureKey)
 	if (sameValues(images, local.base.imageKeys) || sameValues(images, latest.base.imageKeys)) {
 		for (const image of local.images) if (image.file) URL.revokeObjectURL(image.preview)
 		local.images = latest.images
-	} else baseline.imageKeys = local.base.imageKeys
+	} else if (!sameValues(local.base.imageKeys, latest.base.imageKeys)) {
+		const merged = local.unverified ? undefined : mergeOutstandingPictures(local.base.imageKeys, local.images, latest.images, pictureKey)
+		if (merged) {
+			const retained = new Set(merged)
+			for (const image of local.images) if (image.file && !retained.has(image)) URL.revokeObjectURL(image.preview)
+			local.images = merged
+		} else baseline.imageKeys = local.base.imageKeys
+	}
 	local.base = baseline
 	local.original = latest.original
 }
@@ -715,7 +738,14 @@ async function cacheDraft(key: string, value: Draft) {
 	try {
 		await writeTaskTraceDraft('outstanding', taskId, itemKey, {text: value.text, note: value.note, images, itemId: value.itemId, priority: value.priority, base: needsReview(value) ? undefined : value.base})
 	} catch (error) {
-		if (cachedSignatures.get(key) === signature) cachedSignatures.set(key, '')
+		if (cachedSignatures.get(key) === signature) {
+			cachedSignatures.set(key, '')
+			if (mounted && !retiredDrafts.has(value) && draftSignature(value) === signature && key === `${props.taskId}:${activeId.value}`) {
+				message.value = taskSaveProblem(error).status === 412
+					? '其他窗口已改动草稿，本次输入仍在当前窗口。请核对后再保存。'
+					: '草稿缓存失败，输入仍在当前窗口。请在离开前保存。'
+			}
+		}
 		throw error
 	}
 	if (!mounted || retiredDrafts.has(value) || draftSignature(value) !== signature) return
@@ -815,49 +845,98 @@ function delayCompletedItem(id: string) {
 function itemReminder(item: OutstandingItem) {
 	return new TaskReminderModel({reminder: item.reminderAt ? new Date(item.reminderAt) : null, repeatRule: item.repeatRule || ''})
 }
+function sameInstant(a?: string, b?: string) {
+	return a === b || (!!a && !!b && Date.parse(a) === Date.parse(b))
+}
+
+function sameSchedule(a: OutstandingItem, b: OutstandingItem) {
+	return sameInstant(a.reminderAt, b.reminderAt) && (a.repeatRule || '') === (b.repeatRule || '')
+}
+
+class OutstandingActionConflict extends Error {
+	constructor(public latest: OutstandingItem[], field: string) {
+		super(`其他成员或窗口已修改这条遗留事项的${field}，已显示最新内容，请确认后再操作。`)
+	}
+}
+
+function currentItem(items: OutstandingItem[], id: string) {
+	const item = items.find(candidate => candidate.id === id)
+	if (!item) throw new Error('这条遗留事项已被移动或删除。')
+	return item
+}
+
 async function setItemReminder(item: OutstandingItem, reminder: ITaskReminder | undefined) {
 	if (blocked.value) return
+	const desired = {...item, reminderAt: reminder?.reminder?.toISOString(), repeatRule: reminder?.repeatRule || undefined}
+	if (sameSchedule(item, desired)) return
 	const taskId = props.taskId
 	busy.value = true
 	error.value = ''
+	message.value = ''
 	try {
-		if (item.reminderAt) {
-			const task = await tasksRead({path: {task: taskId}})
-			const previous = task.data.reminders || []
-			const reminders = previous.filter(value => !(new Date(value.reminder || '').getTime() === new Date(item.reminderAt || '').getTime() && (value.repeat_rule || '') === (item.repeatRule || '')))
-			if (reminders.length !== previous.length && !items.value.some(other => other.id !== item.id && other.reminderAt === item.reminderAt && (other.repeatRule || '') === (item.repeatRule || ''))) {
-				await patchTasksRead({path: {task: taskId}, body: [{op: 'test', path: '/reminders', value: previous}, {op: 'replace', path: '/reminders', value: reminders}]})
+		// Old installations also stored a copy on the parent. Take its snapshot
+		// before writing, but never remove it until the checklist edit succeeds.
+		const previous = item.reminderAt
+			? await withTaskSaveDeadline(signal => tasksRead({path: {task: taskId}, signal})).then(task => task.data.reminders || [], () => null)
+			: []
+		let submitted = false
+		const result = await changeOutstanding(taskId, existing => {
+			const current = currentItem(existing, item.id)
+			if (sameSchedule(current, desired)) return existing
+			if (!sameSchedule(current, item)) throw new OutstandingActionConflict(existing, '提醒')
+			submitted = true
+			return existing.map(candidate => candidate === current ? {...current, reminderAt: desired.reminderAt, repeatRule: desired.repeatRule} : candidate)
+		})
+		let cleanupFailed = false
+		if (submitted && item.reminderAt && !result.some(other => other.id !== item.id && sameSchedule(other, item))) {
+			if (!previous) cleanupFailed = true
+			else {
+				const index = previous.findIndex(value => !value.relative_to && !value.relative_period &&
+					sameInstant(value.reminder, item.reminderAt) && (value.repeat_rule || '') === (item.repeatRule || ''))
+				if (index >= 0) {
+					const reminders = previous.filter((_, i) => i !== index)
+					try {
+						await withTaskSaveDeadline(signal => patchTasksRead({path: {task: taskId}, signal, body: [
+							{op: 'test', path: '/reminders', value: previous},
+							{op: 'replace', path: '/reminders', value: reminders},
+						]}))
+					} catch { cleanupFailed = true }
+				}
 			}
 		}
-		const result = await changeOutstanding(taskId, existing => {
-			if (!existing.some(candidate => candidate.id === item.id)) throw new Error('这条遗留事项已被移动或删除。')
-			return existing.map(candidate => candidate.id === item.id ? {...candidate, reminderAt: reminder?.reminder?.toISOString(), repeatRule: reminder?.repeatRule || undefined} : candidate)
-		})
 		if (taskId !== props.taskId || !mounted) return
 		items.value = result
-		message.value = '提醒已保存，并同步到悬浮窗。'
+		if (cleanupFailed) error.value = '遗留事项提醒已保存，未能清理任务中的旧提醒，请检查任务提醒。'
+		else message.value = '提醒已保存，并同步到悬浮窗。'
 		emit('saved')
 	} catch (cause) {
-		if (taskId === props.taskId && mounted) error.value = `提醒保存失败：${getErrorText(cause)}`
+		if (taskId !== props.taskId || !mounted) return
+		if (cause instanceof OutstandingActionConflict) items.value = cause.latest
+		error.value = `提醒保存失败：${getErrorText(cause)}`
 	} finally { busy.value = false }
 }
 
 async function setCompletion(item: OutstandingItem, value: number) {
 	if (blocked.value || manualCompletion(item.completion) === value) return
+	message.value = ''
 	const taskId = props.taskId
 	busy.value = true
 	error.value = ''
 	try {
 		const result = await changeOutstanding(taskId, existing => {
-			if (!existing.some(candidate => candidate.id === item.id)) throw new Error('Outstanding item no longer exists')
-			return existing.map(candidate => candidate.id === item.id ? {...candidate, completion: manualCompletion(value)} : candidate)
+			const current = currentItem(existing, item.id)
+			if (manualCompletion(current.completion) === value) return existing
+			if (manualCompletion(current.completion) !== manualCompletion(item.completion)) throw new OutstandingActionConflict(existing, '填写完成度')
+			return existing.map(candidate => candidate === current ? {...current, completion: manualCompletion(value)} : candidate)
 		})
 		if (taskId !== props.taskId || !mounted) return
 		items.value = result
 		message.value = item.done ? '填写完成度已保存；当前已勾选完成，显示为 100%。' : '完成度已保存。'
 		emit('saved')
 	} catch (cause) {
-		if (taskId === props.taskId && mounted) error.value = `完成度保存失败：${getErrorText(cause)}`
+		if (taskId !== props.taskId || !mounted) return
+		if (cause instanceof OutstandingActionConflict) items.value = cause.latest
+		error.value = `完成度保存失败：${getErrorText(cause)}`
 	} finally { busy.value = false }
 }
 
@@ -874,8 +953,10 @@ async function toggleDone(item: OutstandingItem, done: boolean) {
 	message.value = ''
 	try {
 		const result = await changeOutstanding(taskId, existing => {
-			if (!existing.some(candidate => candidate.id === item.id)) throw new Error('Outstanding item no longer exists')
-			return existing.map(candidate => candidate.id === item.id ? {...candidate, done, completedAt} : candidate)
+			const current = currentItem(existing, item.id)
+			if (!!current.done === done) return existing
+			if (!done && !sameInstant(current.completedAt, item.completedAt)) throw new OutstandingActionConflict(existing, '完成状态')
+			return existing.map(candidate => candidate === current ? {...current, done, completedAt} : candidate)
 		})
 		if (taskId !== props.taskId || !mounted) return
 		items.value = result
@@ -883,7 +964,7 @@ async function toggleDone(item: OutstandingItem, done: boolean) {
 		emit('saved')
 	} catch (cause) {
 		if (taskId !== props.taskId || !mounted) return
-		items.value = previous
+		items.value = cause instanceof OutstandingActionConflict ? cause.latest : previous
 		clearCompletionTimer(item.id)
 		error.value = `完成状态保存失败：${getErrorText(cause)}`
 	} finally {
@@ -998,13 +1079,22 @@ async function save() {
 				const imagesChanged = !sameValues(desiredImageKeys, savedDraft.base.imageKeys)
 				const priorityChanged = savedDraft.priority !== savedDraft.base.priority
 				if (textChanged && latest.text !== savedDraft.base.text && latest.text !== savedDraft.text) throw new Error('Outstanding edit conflict')
-				if (noteChanged && editorContentSignature(current.note || '') !== editorContentSignature(savedDraft.base.note) && editorContentSignature(current.note || '') !== editorContentSignature(savedNote)) throw new Error('Outstanding edit conflict')
-				if (imagesChanged && !sameValues(latest.imageKeys, savedDraft.base.imageKeys) && !sameValues(latest.imageKeys, desiredImageKeys)) throw new Error('Outstanding edit conflict')
+				if (noteChanged) {
+					const merged = mergeDraftNote(savedDraft, savedNote, current.note || '')
+					if (merged === undefined) throw new Error('Outstanding edit conflict')
+					note = merged
+				}
+				if (imagesChanged && !sameValues(latest.imageKeys, savedDraft.base.imageKeys) && !sameValues(latest.imageKeys, desiredImageKeys)) {
+					const merged = mergeOutstandingPictures(savedDraft.base.imageKeys, images, latest.imageSources, imageSourceKey)
+					if (!merged) throw new Error('Outstanding edit conflict')
+					mergedImages = merged
+				}
 				if (priorityChanged && (current.priority ?? TASKTRACE_DEFAULT_PRIORITY) !== savedDraft.base.priority && (current.priority ?? TASKTRACE_DEFAULT_PRIORITY) !== savedDraft.priority) throw new Error('Outstanding edit conflict')
 				if (!noteChanged) note = current.note || ''
+				else if (note !== savedNote && note !== current.note) pendingNotes.set(savedDraft, {base: savedDraft.base.note, mine: savedNote, result: note})
 				if (!priorityChanged) priority = current.priority ?? TASKTRACE_DEFAULT_PRIORITY
 				if (!textChanged) {
-					const html = imagesChanged ? editOutstandingImages(current.html, images) : current.html
+					const html = imagesChanged ? editOutstandingImages(current.html, mergedImages) : current.html
 					return existing.map(item => item.id === targetId ? {...item, html, note, priority} : item)
 				}
 				if (!imagesChanged) mergedImages = latest.imageSources

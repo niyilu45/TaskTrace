@@ -402,25 +402,29 @@ internal sealed partial class FloatingWindow : Form {
             return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(html))).Replace("-","").ToLowerInvariant();
         }
     }
-    async Task WriteShared(long id, SharedList list) {
+    async Task WriteShared(long id, SharedList list,Action<List<PendingItem>> onSubmit=null) {
         var gate=RetainOutstandingWriteLock(id);
         bool acquired=false;
         try {
             acquired=await gate.Semaphore.WaitAsync(TimeSpan.FromSeconds(15),SaveCancellation);
             if(!acquired)throw new TimeoutException("这项任务的遗留事项正在其他窗口保存，请稍后重试。");
             var original=list.OriginalItems??new List<PendingItem>();
+            List<PendingItem> submitted=null;
             for(int attempt=0;;attempt++) {
                 try {
                     var notes=await ReadHistory(id);
                     var latest=ReadShared(notes);
-                    var merged=MergeOutstandingEdits(original,list.Items,latest.Items);
+                    // The previous PUT may have committed a combined insertion
+                    // and correction whose boundaries cannot be inferred again.
+                    var merged=SameOutstandingList(submitted,latest.Items)?latest.Items:MergeOutstandingEdits(original,list.Items,latest.Items);
                     long commentId=latest.CommentId;
-                    bool unchanged=commentId>0 && merged.Count==latest.Items.Count &&
-                        merged.Zip(latest.Items,(item,current)=>item.Id==current.Id && SameOutstandingItem(item,current)).All(same=>same);
+                    bool unchanged=commentId>0 && SameOutstandingList(merged,latest.Items);
                     if(!unchanged) {
                         string path="/tasks/"+id+"/comments"+(commentId==0?"":"/"+commentId);
                         // Hash the exact server HTML, before parsing or applying local defaults.
                         string version=commentId==0?null:CommentDigest((string)notes.First(note=>Convert.ToInt64(note["id"])==commentId)["comment"]);
+                        submitted=merged;
+                        if(onSubmit!=null)onSubmit(merged);
                         var saved=await Api(commentId==0?"POST":"PUT",path,new {comment=OutstandingListHtml(merged)},commentVersion:version);
                         commentId=Convert.ToInt64(saved["id"]);
                     } else if(attempt>0 && undoRecording)await RefreshUndo();
@@ -579,7 +583,7 @@ internal sealed partial class FloatingWindow : Form {
             bool teamSync=path=="/tasktrace/team/sync" || path.StartsWith("/tasktrace/team/sync?",StringComparison.Ordinal);
             bool recordUndo = undoRecording && method != "GET" && path != "/tasktrace/undo" && !teamSync && !path.StartsWith("/tasktrace/exports/", StringComparison.Ordinal) && !path.StartsWith("/oauth/", StringComparison.Ordinal);
             if(recordUndo) { request.Headers.Add("X-TaskTrace-Undo", "1"); if(undoGroup.Value!=null)request.Headers.Add("X-TaskTrace-Undo-Group",undoGroup.Value); }
-            if(body != null) request.Content = new StringContent(json.Serialize(body), Encoding.UTF8, method == "PATCH" ? "application/merge-patch+json" : "application/json");
+            if(body != null) request.Content = new StringContent(json.Serialize(body), Encoding.UTF8, method == "PATCH" ? (body is object[] ? "application/json-patch+json" : "application/merge-patch+json") : "application/json");
             using(var response = await SendLocalRequest(path == "/tasktrace/exports/markdown" ? markdownExportHttp : teamSync ? teamSyncHttp : http,request,path == "/tasktrace/exports/markdown" ? (TimeSpan?)TimeSpan.FromMinutes(10) : teamSync ? TimeSpan.FromSeconds(90) : (TimeSpan?)null)) {
                 if(response.StatusCode == HttpStatusCode.Unauthorized && retry) {
                     await RefreshDesktopSession(requestToken);

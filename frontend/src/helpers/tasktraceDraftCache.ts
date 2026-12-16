@@ -1,5 +1,14 @@
 import {apiV2Url, AuthenticatedHTTPFactory} from '@/helpers/fetcher'
-import {withTaskSaveDeadline} from './taskSave'
+import {taskSaveStatus, withTaskSaveDeadline} from './taskSave'
+
+// Each tab must keep its own baseline. Never advance it on a rejected write.
+const serverTags = new Map<string, string>()
+const emergencyVersions = new Map<string, string>()
+
+function writeHeaders(id: string): Record<string, string> {
+	const tag = serverTags.get(id)
+	return tag ? {'If-Match': tag} : {'If-None-Match': '*'}
+}
 
 const draftWrites = new Map<string, Promise<void>>()
 // Keep generations only while requests are pending, so a save that clears the
@@ -15,31 +24,62 @@ function queueDraftWrite(key: string, operation: () => Promise<void>) {
 
 export type TaskTraceDraftKind = 'progress' | 'outstanding'
 
-type EmergencyDraft<T> = {updated: number, value: T}
+type EmergencyDraft<T> = {revision?: string, base?: string, updated: number, value: T}
+
+function localVersion(draft: EmergencyDraft<unknown>) {
+	return draft.revision ?? String(draft.updated)
+}
 
 function emergencyKey(kind: TaskTraceDraftKind, taskId: number, key: string) {
 	return `tasktrace-emergency-draft:${kind}:${taskId}:${key}`
 }
 
-function readEmergencyDraft<T>(kind: TaskTraceDraftKind, taskId: number, key: string): EmergencyDraft<T> | null {
+function readEmergencyDraft<T>(id: string): EmergencyDraft<T> | null {
 	try {
-		const value = JSON.parse(localStorage.getItem(emergencyKey(kind, taskId, key)) || 'null')
+		const value = JSON.parse(localStorage.getItem(id) || 'null')
 		return Number.isFinite(value?.updated) && value && 'value' in value ? value as EmergencyDraft<T> : null
 	} catch {
 		return null
 	}
 }
 
-export function rememberTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string, value: unknown) {
+function canReplaceEmergency(id: string) {
+	const seen = emergencyVersions.get(id)
 	try {
-		localStorage.setItem(emergencyKey(kind, taskId, key), JSON.stringify({updated: Date.now(), value}))
+		const raw = localStorage.getItem(id)
+		if (!raw) return !seen
+		// Images make these values large. Only legacy entries need parsing on each edit.
+		if (raw.startsWith('{"revision":')) return !!seen && raw.startsWith(`{"revision":"${seen}",`)
+	} catch { return true }
+	const current = readEmergencyDraft(id)
+	return !current || localVersion(current) === seen
+}
+
+export function rememberTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string, value: unknown) {
+	const id = emergencyKey(kind, taskId, key)
+	if (!canReplaceEmergency(id)) return false
+	try {
+		const revision = crypto.getRandomValues(new Uint32Array(3)).join('-')
+		localStorage.setItem(id, JSON.stringify({revision, base: serverTags.get(id) ?? '', updated: Date.now(), value}))
+		emergencyVersions.set(id, revision)
 	} catch { /* The regular .cache writer remains available when browser storage is full. */ }
+	return true
 }
 
 export function forgetRememberedTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string) {
 	const id = emergencyKey(kind, taskId, key)
 	draftReads.delete(id)
-	try { localStorage.removeItem(id) } catch { /* Ignore unavailable browser storage. */ }
+	if (!canReplaceEmergency(id)) return false
+	try {
+		localStorage.removeItem(id)
+		emergencyVersions.delete(id)
+	} catch { /* Ignore unavailable browser storage. */ }
+	return true
+}
+
+function observeEmergency<T>(id: string, draft: EmergencyDraft<T> | null) {
+	if (draft) emergencyVersions.set(id, localVersion(draft))
+	else emergencyVersions.delete(id)
 }
 
 function path(kind: TaskTraceDraftKind, taskId: number, key: string) {
@@ -51,17 +91,39 @@ export async function readTaskTraceDraft<T>(kind: TaskTraceDraftKind, taskId: nu
 	const generation = draftReads.get(id) ?? {count: 0}
 	generation.count++
 	draftReads.set(id, generation)
-	const hadLocalCopy = !!readEmergencyDraft<T>(kind, taskId, key)
+	const hadLocalCopy = !!readEmergencyDraft<T>(id)
 	try {
 		await draftWrites.get(id)?.catch(() => {})
-		const {data} = await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().get(path(kind, taskId, key), {signal}), 10_000)
-		const emergency = readEmergencyDraft<T>(kind, taskId, key)
-		if (draftReads.get(id) !== generation || (!emergency && hadLocalCopy) || !data?.exists || typeof data.content !== 'string') return emergency?.value ?? null
+		const {data, headers} = await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().get(path(kind, taskId, key), {signal}), 10_000)
+		const emergency = readEmergencyDraft<T>(id)
+		if (draftReads.get(id) !== generation || (!emergency && hadLocalCopy)) return emergency?.value ?? null
+		observeEmergency(id, emergency)
+		if (!data?.exists || typeof data.content !== 'string') {
+			// A pending edit based on a deleted draft is not a new draft.
+			if (emergency?.base) serverTags.set(id, emergency.base)
+			else if (!emergency) serverTags.delete(id)
+			return emergency?.value ?? null
+		}
+		if (headers?.etag) serverTags.set(id, headers.etag)
+		else serverTags.delete(id)
 		const remoteUpdated = Date.parse(data.updated || '')
-		if (emergency && (!Number.isFinite(remoteUpdated) || emergency.updated >= remoteUpdated)) return emergency.value
+		if (emergency && (!Number.isFinite(remoteUpdated) || emergency.updated >= remoteUpdated)) {
+			// A rejected edit must never silently acquire the other tab's ETag.
+			if (headers?.etag && emergency.base !== undefined && emergency.base !== headers.etag && JSON.stringify(emergency.value) !== data.content) {
+				if (emergency.base) serverTags.set(id, emergency.base)
+				else serverTags.delete(id)
+			}
+			return emergency.value
+		}
 		return JSON.parse(data.content) as T
 	} catch (error) {
-		const emergency = readEmergencyDraft<T>(kind, taskId, key)
+		const status = taskSaveStatus(error)
+		if (status === 401 || status === 403 || status === 404 || status === 410) throw error
+		const emergency = readEmergencyDraft<T>(id)
+		if (draftReads.get(id) === generation) {
+			observeEmergency(id, emergency)
+			if (emergency?.base && !serverTags.has(id)) serverTags.set(id, emergency.base)
+		}
 		if (emergency) return emergency.value
 		if (hadLocalCopy || draftReads.get(id) !== generation) return null
 		throw error
@@ -71,17 +133,22 @@ export async function readTaskTraceDraft<T>(kind: TaskTraceDraftKind, taskId: nu
 }
 
 export async function writeTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string, value: unknown) {
-	rememberTaskTraceDraft(kind, taskId, key, value)
+	const id = emergencyKey(kind, taskId, key)
+	if (!rememberTaskTraceDraft(kind, taskId, key, value)) throw new Error('其他窗口已更新草稿，请核对后重试。')
+	draftReads.delete(id)
 	const content = JSON.stringify(value)
-	await queueDraftWrite(emergencyKey(kind, taskId, key), async () => {
-		await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().put(path(kind, taskId, key), {content}, {signal}), 10_000)
+	await queueDraftWrite(id, async () => {
+		const response = await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().put(path(kind, taskId, key), {content}, {signal, headers: writeHeaders(id)}), 10_000)
+		if (response?.headers?.etag) serverTags.set(id, response.headers.etag)
 	})
 }
 
 export async function deleteTaskTraceDraft(kind: TaskTraceDraftKind, taskId: number, key: string) {
-	forgetRememberedTaskTraceDraft(kind, taskId, key)
-	await queueDraftWrite(emergencyKey(kind, taskId, key), async () => {
-		await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().delete(path(kind, taskId, key), {signal}), 10_000)
+	const id = emergencyKey(kind, taskId, key)
+	if (!forgetRememberedTaskTraceDraft(kind, taskId, key)) return
+	await queueDraftWrite(id, async () => {
+		await withTaskSaveDeadline(signal => AuthenticatedHTTPFactory().delete(path(kind, taskId, key), {signal, headers: writeHeaders(id)}), 10_000)
+		serverTags.delete(id)
 	})
 }
 

@@ -274,74 +274,108 @@ internal sealed partial class FloatingWindow {
         dialog.Activate();
     }
 
-    async Task PatchTaskReminders(long taskId,List<Dictionary<string,object>> values) {
-        Exception failure=null;
-        for(int attempt=0;attempt<3;attempt++) {
-            try {await Api("PATCH","/tasks/"+taskId,new Dictionary<string,object>{{"reminders",values}});InvalidateReminderSnapshot();return;}
-            catch(OperationCanceledException){throw;}
-            catch(Exception error) {failure=error;}
-            if(attempt<2)await Task.Delay(150*(attempt+1),SaveCancellation);
-        }
-        throw failure??new Exception("提醒保存失败，请重试。");
+    static string TaskReminderKey(Dictionary<string,object> value) {
+        object raw,period,relative;
+        value.TryGetValue("reminder",out raw);
+        value.TryGetValue("relative_period",out period);
+        value.TryGetValue("relative_to",out relative);
+        DateTimeOffset due;
+        string instant=TryReminderTime(raw,out due)?ReminderMomentKey(due):Convert.ToString(raw);
+        return Convert.ToString(relative)+"|"+Convert.ToInt64(period)+"|"+instant+"|"+RepeatValue(value);
     }
-
-    async Task SaveOutstandingReminderCore(long taskId,string itemId,string reminderAt,string repeatRule=null) {
-        var task=await Api("GET","/tasks/"+taskId,null);
-        var shared=ReadShared(await ReadHistory(taskId));
-        var outstanding=shared.Items.FirstOrDefault(item=>item.Id==itemId);
-        if(outstanding==null)throw new Exception("这条遗留事项已被移动或删除，请刷新后重试。");
-        string oldValue=outstanding.ReminderAt,oldRule=outstanding.RepeatRule;
-        if(!String.IsNullOrWhiteSpace(repeatRule)&&FloatingReminderRepeatRule.Parse(repeatRule)==null)throw new Exception("周期提醒格式无效。");
-        DateTimeOffset oldDue=DateTimeOffset.MinValue,newDue=DateTimeOffset.MinValue;
-        bool hadOld=TryReminderTime(oldValue,out oldDue),hasNew=TryReminderTime(reminderAt,out newDue);
-        string desiredValue=hasNew?ReminderStamp(newDue):null;
-        outstanding.ReminderAt=desiredValue;outstanding.RepeatRule=repeatRule;
-        Exception writeFailure=null;
-        for(int attempt=0;attempt<3;attempt++) {
-            writeFailure=null;
-            try {await WriteShared(taskId,shared);}
-            catch(OperationCanceledException){throw;}
-            catch(Exception error) {writeFailure=error;}
-            if(writeFailure==null)break;
-            // A request can reach the server even when its response is interrupted. Re-read before
-            // retrying so a successful POST is not duplicated and unrelated list edits are retained.
-            shared=ReadShared(await ReadHistory(taskId));
-            outstanding=shared.Items.FirstOrDefault(item=>item.Id==itemId);
-            if(outstanding==null)throw new Exception("这条遗留事项已被移动或删除，请刷新后重试。");
-            if(SameReminderValue(outstanding.ReminderAt,desiredValue)&&(outstanding.RepeatRule??"")==(repeatRule??"")){writeFailure=null;break;}
-            outstanding.ReminderAt=desiredValue;outstanding.RepeatRule=repeatRule;
-            if(attempt<2)await Task.Delay(150*(attempt+1),SaveCancellation);
-        }
-        if(writeFailure!=null)throw writeFailure;
-        Exception syncFailure=null;
-        try {
-            var taskValues=TaskReminderValues(task);
-            if(hadOld&&!shared.Items.Any(item=>item.Id!=itemId&&SameReminderTime(item.ReminderAt,oldDue))) {
-                int match=taskValues.FindIndex(value=>SameReminderTime(value,oldDue)&&RepeatValue(value)==(oldRule??""));
-                if(match>=0)taskValues.RemoveAt(match);
+    static bool IsAbsoluteReminder(Dictionary<string,object> value) {
+        object raw;
+        return (!value.TryGetValue("relative_to",out raw)||String.IsNullOrEmpty(Convert.ToString(raw))) &&
+               (!value.TryGetValue("relative_period",out raw)||Convert.ToInt64(raw)==0);
+    }
+    static List<Dictionary<string,object>> RebaseReminders(List<Dictionary<string,object>> original,
+            List<Dictionary<string,object>> desired,List<Dictionary<string,object>> latest) {
+        // Preserve concurrent additions and count identical entries individually.
+        // Removing an old time and adding a new one is a single reschedule.
+        var result=new List<Dictionary<string,object>>(latest);
+        var oldByKey=original.ToLookup(TaskReminderKey);
+        var newByKey=desired.ToLookup(TaskReminderKey);
+        var liveByKey=latest.ToLookup(TaskReminderKey);
+        var keys=oldByKey.Select(group=>group.Key).Union(newByKey.Select(group=>group.Key));
+        bool missingSource=false,missingDestination=false;
+        foreach(string key in keys) {
+            int before=oldByKey[key].Count();
+            var requested=newByKey[key];
+            int after=requested.Count(),now=liveByKey[key].Count();
+            if(before==after)continue;
+            if(after<before) {
+                if(now<before)missingSource=true;
+                foreach(var value in liveByKey[key].Take(Math.Min(before-after,now-after)))result.Remove(value);
+            } else if(now<after) {
+                missingDestination=true;
+                result.AddRange(requested.Skip(Math.Max(before,now)));
             }
-            // Outstanding reminders are now edited on their own web row; do not create a second task reminder.
-            if(taskValues.Count!=TaskReminderValues(task).Count)await PatchTaskReminders(taskId,taskValues);
-        } catch(Exception error) {syncFailure=error;}
-        if(syncFailure!=null) {
-            // Restore only the field changed by this operation, using the newest shared list so
-            // unrelated outstanding edits made while the request was in flight are preserved.
-            SharedList rollback=null;
+        }
+        if(missingSource && missingDestination)throw new Exception("原提醒已被其他窗口修改或删除，请重新打开提醒核对时间。");
+        return result;
+    }
+
+    async Task PatchTaskReminders(long taskId,Dictionary<string,object> snapshot,List<Dictionary<string,object>> values) {
+        var original=TaskReminderValues(snapshot);
+        string path="/tasks/"+taskId;
+        for(int attempt=0;;attempt++) {
+            var latest=TaskReminderValues(snapshot);
+            var merged=RebaseReminders(original,values,latest);
+            if(merged.SequenceEqual(latest)){InvalidateReminderSnapshot();return;}
+            object raw;
+            snapshot.TryGetValue("reminders",out raw);
             try {
-                rollback=ReadShared(await ReadHistory(taskId));
-                var current=rollback.Items.FirstOrDefault(item=>item.Id==itemId);
-                if(current!=null) {
-                    if(!SameReminderValue(current.ReminderAt,desiredValue)||(current.RepeatRule??"")!=(repeatRule??""))throw syncFailure;
-                    current.ReminderAt=oldValue;current.RepeatRule=oldRule;
-                    await WriteShared(taskId,rollback);
-                }
-            } catch { }
-            throw syncFailure;
+                // Use the exact wire representation for the test: an empty list is often null.
+                await Api("PATCH",path,new object[]{
+                    new {op="test",path="/reminders",value=raw},
+                    new {op="replace",path="/reminders",value=merged}
+                });
+                InvalidateReminderSnapshot();
+                return;
+            } catch(OperationCanceledException){throw;}
+            catch(Exception error) {
+                var apiError=error as FloatingApiException;
+                bool retry=apiError!=null && !apiError.SessionRenewal && apiError.Code!=5033 &&
+                    (apiError.Status==422 || apiError.Status==409 || apiError.Status==500 ||
+                     apiError.Status==502 || apiError.Status==503 || apiError.Status==504);
+                if(attempt>=2 || SaveCancellation.IsCancellationRequested ||
+                   (!retry && !(error is TimeoutException) && !(error is System.Net.Http.HttpRequestException)))throw;
+            }
+            await Task.Delay(150*(attempt+1),SaveCancellation);
+            snapshot=await Api("GET",path,null);
         }
     }
 
-    async Task SaveOutstandingReminder(long taskId,string itemId,string reminderAt,string repeatRule=null) {
-        using(await AcquireReminderMutation(taskId))await SaveOutstandingReminderCore(taskId,itemId,reminderAt,repeatRule);
+    async Task<bool> SaveOutstandingReminderCore(long taskId,PendingItem expected,string reminderAt,string repeatRule=null) {
+        if(!String.IsNullOrWhiteSpace(repeatRule)&&FloatingReminderRepeatRule.Parse(repeatRule)==null)throw new Exception("周期提醒格式无效。");
+        DateTimeOffset oldDue,newDue;
+        bool hadOld=TryReminderTime(expected.ReminderAt,out oldDue);
+        var desired=new PendingItem{ReminderAt=TryReminderTime(reminderAt,out newDue)?ReminderStamp(newDue):null,RepeatRule=repeatRule};
+        if(SameOutstandingReminder(expected,desired))return true;
+        var task=hadOld?await Api("GET","/tasks/"+taskId,null):null;
+        var shared=ReadShared(await ReadHistory(taskId));
+        var outstanding=shared.Items.FirstOrDefault(item=>item.Id==expected.Id);
+        if(outstanding==null)throw new Exception("这条遗留事项已被移动或删除，请刷新后重试。");
+        if(SameOutstandingReminder(outstanding,desired))return true;
+        if(!SameOutstandingReminder(outstanding,expected))throw new Exception("这条遗留事项的提醒已在其他窗口修改，请重新读取后再设置。");
+        outstanding.ReminderAt=desired.ReminderAt;
+        outstanding.RepeatRule=desired.RepeatRule;
+        // WriteShared retries with the original edit base. Reconstructing that base
+        // after a conflict would silently replace a newly rescheduled reminder.
+        await WriteShared(taskId,shared);
+        InvalidateReminderSnapshot();
+        if(!hadOld || shared.Items.Any(item=>item.Id!=expected.Id && SameOutstandingReminder(item,expected)))return true;
+        var taskValues=TaskReminderValues(task);
+        int match=taskValues.FindIndex(value=>IsAbsoluteReminder(value) && SameReminderTime(value,oldDue) && RepeatValue(value)==(expected.RepeatRule??""));
+        if(match<0)return true;
+        taskValues.RemoveAt(match);
+        // A failed clean-up of an old task-level mirror must not undo the shared edit.
+        try {await PatchTaskReminders(taskId,task,taskValues);return true;}
+        catch(Exception) {return false;}
+    }
+
+    async Task<bool> SaveOutstandingReminder(long taskId,PendingItem expected,string reminderAt,string repeatRule=null) {
+        using(await AcquireReminderMutation(taskId))return await SaveOutstandingReminderCore(taskId,expected,reminderAt,repeatRule);
     }
 
     async Task DeleteReminderTarget(ReminderTarget target) {
@@ -352,7 +386,7 @@ internal sealed partial class FloatingWindow {
                 var item=shared.Items.FirstOrDefault(value=>value.Id==target.ItemId);
                 // A newer reminder replaced the one shown in this popup. Do not delete it.
                 if(item==null||!String.IsNullOrWhiteSpace(item.RepeatRule)||!SameReminderTime(item.ReminderAt,target.Due))return;
-                await SaveOutstandingReminderCore(target.TaskId,target.ItemId,null);
+                if(!await SaveOutstandingReminderCore(target.TaskId,item,null))status.Text="遗留事项提醒已移除，请检查任务中的旧提醒。";
                 return;
             }
             var task=await Api("GET","/tasks/"+target.TaskId,null);
@@ -360,7 +394,7 @@ internal sealed partial class FloatingWindow {
             int index=values.FindIndex(value=>SameReminderTime(value,target.Due)&&String.IsNullOrWhiteSpace(RepeatValue(value)));
             if(index<0)return;
             values.RemoveAt(index);
-            await PatchTaskReminders(target.TaskId,values);
+            await PatchTaskReminders(target.TaskId,task,values);
         }
     }
 
@@ -481,11 +515,12 @@ internal sealed partial class FloatingWindow {
                 try {
                     using(saveOperation=BeginFloatingSave()) {
                     if(itemId==null) {
-                        using(await AcquireReminderMutation(taskId))await PatchTaskReminders(taskId,values);
+                        using(await AcquireReminderMutation(taskId))await PatchTaskReminders(taskId,task,values);
                     } else {
                         DateTimeOffset newDue;
                         string reminderAt=values.Count>0 && TryReminderTime(values[0]["reminder"],out newDue)?ReminderStamp(newDue):null;
-                        await SaveOutstandingReminder(taskId,itemId,reminderAt,values.Count>0?RepeatValue(values[0]):null);
+                        if(!await SaveOutstandingReminder(taskId,outstanding,reminderAt,values.Count>0?RepeatValue(values[0]):null))
+                            MessageBox.Show(dialog,"遗留事项提醒已保存，未能清理任务中的旧提醒，请检查任务提醒。","TaskTrace",MessageBoxButtons.OK,MessageBoxIcon.Warning);
                     }
                     InvalidateReminderSnapshot();saved=true;writing=false;dialog.Close();
                     }
