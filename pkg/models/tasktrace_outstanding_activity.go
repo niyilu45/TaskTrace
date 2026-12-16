@@ -129,14 +129,16 @@ func taskTraceRecordOutstandingActivity(s *xorm.Session, actor *user.User, taskI
 			}
 		}
 	}
+	var removed []string
 	for _, item := range before {
 		if !current[item.id] {
+			removed = append(removed, item.id)
 			if err := write(item, "删除", false); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return taskTraceQueueItemRemovals(s, taskID, removed)
 }
 
 func taskTraceOutstandingLocalActivity(body string) bool {

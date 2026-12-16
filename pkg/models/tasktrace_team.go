@@ -100,19 +100,20 @@ type TaskTraceTeamAttachment struct {
 }
 
 type TaskTraceTeamTask struct {
-	NodeID      string                    `json:"node_id"`
-	ParentNode  string                    `json:"parent_node,omitempty"`
-	Title       string                    `json:"title"`
-	Description string                    `json:"description"`
-	Owner       string                    `json:"owner,omitempty"`
-	Assignees   []string                  `json:"assignees,omitempty"`
-	Done        bool                      `json:"done"`
-	Status      TaskStatus                `json:"status"`
-	PercentDone *float64                  `json:"percent_done,omitempty"`
-	Outstanding string                    `json:"outstanding,omitempty"`
-	Comments    []TaskTraceTeamComment    `json:"comments"`
-	Attachments []TaskTraceTeamAttachment `json:"attachments,omitempty"`
-	Updated     time.Time                 `json:"updated"`
+	NodeID       string                    `json:"node_id"`
+	ParentNode   string                    `json:"parent_node,omitempty"`
+	Title        string                    `json:"title"`
+	Description  string                    `json:"description"`
+	Owner        string                    `json:"owner,omitempty"`
+	Assignees    []string                  `json:"assignees,omitempty"`
+	Done         bool                      `json:"done"`
+	Status       TaskStatus                `json:"status"`
+	PercentDone  *float64                  `json:"percent_done,omitempty"`
+	Outstanding  string                    `json:"outstanding,omitempty"`
+	RemovedItems []string                  `json:"removed_items,omitempty"`
+	Comments     []TaskTraceTeamComment    `json:"comments"`
+	Attachments  []TaskTraceTeamAttachment `json:"attachments,omitempty"`
+	Updated      time.Time                 `json:"updated"`
 }
 
 type TaskTraceTeamSnapshot struct {
@@ -692,6 +693,7 @@ func taskTraceTeamWalkSubtree(s *xorm.Session, root int64, include func(Task) bo
 type taskTraceTeamMarkerValue struct {
 	ID     string `json:"id"`
 	Author string `json:"author"`
+	Editor string `json:"editor,omitempty"`
 }
 
 func taskTraceTeamReadMarker(body string) (taskTraceTeamMarkerValue, bool) {
@@ -1108,6 +1110,9 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 		}
 		snapshot.Tasks = append(snapshot.Tasks, shared)
 	}
+	if err := taskTraceCollectItemRemovals(s, &snapshot); err != nil {
+		return snapshot, err
+	}
 	return snapshot, nil
 }
 
@@ -1176,12 +1181,18 @@ func taskTraceTeamLatestProgressChange(previous *TaskTraceTeamSnapshot, current 
 			if comment.Deleted {
 				continue
 			}
-			if !strings.EqualFold(comment.Author, actor) {
-				continue
-			}
 			key := task.NodeID + "\x00" + comment.ID
 			body := taskTraceTeamCommentContent(comment.Body)
 			if previousBody, exists := previousComments[key]; exists && previousBody == body {
+				continue
+			}
+			// A revision of another member's progress keeps the original author
+			// for grouping. Only the editor's device should announce that revision.
+			writer := comment.Author
+			if marker, ok := taskTraceTeamReadMarker(comment.Body); ok && marker.ID == comment.ID && strings.TrimSpace(marker.Editor) != "" {
+				writer = marker.Editor
+			}
+			if !taskTraceTeamMembersEqual(writer, actor) {
 				continue
 			}
 			candidate := &taskTraceTeamProgressChange{NodeID: task.NodeID, TaskTitle: task.Title, Comment: comment}
@@ -1928,6 +1939,9 @@ func taskTraceTeamApplyResolution(s *xorm.Session, a web.Auth, binding *TaskTrac
 			return err
 		}
 		id := strings.TrimPrefix(record.Field, "outstanding:")
+		if err := taskTraceDropRemovalCheckpoint(s, taskTraceRemovalCheckpoint(binding.ShareID, record.NodeID, id)); err != nil {
+			return err
+		}
 		index := taskTraceFindItem(list.items, id)
 		// LI attributes take precedence over the transport span. Keep the
 		// personal priority but replace all shared state with the chosen value.
@@ -2288,7 +2302,7 @@ func taskTraceTeamMissingTaskPlan(binding *TaskTraceTeamBinding, snapshots []Tas
 				return 0, fmt.Errorf("shared task node %s refers to missing parent %s", node, parent)
 			}
 		}
-		if level > MaxTaskHierarchyDepth {
+		if level > MaxTaskHierarchyDepth && binding.RootTaskID == 0 {
 			return 0, fmt.Errorf("shared task hierarchy exceeds %d levels at node %s", MaxTaskHierarchyDepth, node)
 		}
 		state[node] = 2
@@ -2310,84 +2324,72 @@ func taskTraceTeamMissingTaskPlan(binding *TaskTraceTeamBinding, snapshots []Tas
 	return plan, nil
 }
 
-func taskTraceTeamValidateMissingTaskDepth(s *xorm.Session, binding *TaskTraceTeamBinding, plan []TaskTraceTeamTask) error {
-	planned := make(map[string]TaskTraceTeamTask, len(plan))
-	for _, task := range plan {
-		planned[task.NodeID] = task
-	}
-	for _, task := range plan {
-		chainLength := 1
-		parent := task.ParentNode
-		for parent != "" && binding.NodeTasks[parent] == 0 {
-			parentTask, ok := planned[parent]
-			if !ok {
-				return fmt.Errorf("shared task node %s refers to missing parent %s", task.NodeID, parent)
-			}
-			chainLength++
-			parent = parentTask.ParentNode
-		}
-		above := 0
-		if parent != "" {
-			var err error
-			above, err = taskHierarchySpan(s, binding.NodeTasks[parent], RelationKindParenttask, 1)
-			if err != nil {
-				return err
-			}
-		}
-		if above+chainLength > MaxTaskHierarchyDepth {
-			return fmt.Errorf("shared task hierarchy exceeds %d levels at node %s", MaxTaskHierarchyDepth, task.NodeID)
-		}
-	}
-	return nil
-}
-
-func taskTraceTeamCreateMissingTasks(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, snapshots []TaskTraceTeamSnapshot, excluded ...map[string]bool) error {
+// Parents precede children in the plan. If a valid incoming branch does not
+// fit the receiver's personal placement, keep it in the repository for retry.
+// Never reparent it silently or stop updates on unrelated tasks.
+func taskTraceTeamCreateMissingTasks(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, snapshots []TaskTraceTeamSnapshot, excluded map[string]bool) (int, error) {
 	if len(snapshots) == 0 {
-		return nil
+		return 0, nil
 	}
 	if binding.NodeTasks == nil {
 		binding.NodeTasks = map[string]int64{}
 	}
 	plan, err := taskTraceTeamMissingTaskPlan(binding, snapshots)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if len(excluded) != 0 && len(excluded[0]) != 0 {
-		skip := excluded[0]
-		included := plan[:0]
-		for _, task := range plan {
-			if skip[task.NodeID] || skip[task.ParentNode] {
-				skip[task.NodeID] = true
-				continue
-			}
-			included = append(included, task)
+	if excluded == nil {
+		excluded = map[string]bool{}
+	}
+	depths := map[string]int{}
+	pending := 0
+	for _, shared := range plan {
+		if excluded[shared.NodeID] || (excluded[shared.ParentNode] && depths[shared.ParentNode] <= MaxTaskHierarchyDepth) {
+			excluded[shared.NodeID] = true
+			continue
 		}
-		plan = included
-	}
-	if err := taskTraceTeamValidateMissingTaskDepth(s, binding, plan); err != nil {
-		return err
+		depth := 1
+		if shared.ParentNode != "" {
+			above, ok := depths[shared.ParentNode]
+			if !ok {
+				above, err = taskHierarchySpan(s, binding.NodeTasks[shared.ParentNode], RelationKindParenttask, 1)
+				if err != nil {
+					return 0, err
+				}
+				depths[shared.ParentNode] = above
+			}
+			depth += above
+		}
+		depths[shared.NodeID] = depth
+		if depth > MaxTaskHierarchyDepth {
+			pending++
+			excluded[shared.NodeID] = true
+		}
 	}
 	for _, shared := range plan {
+		if excluded[shared.NodeID] {
+			continue
+		}
 		task := &Task{Title: shared.Title, Description: shared.Description, ProjectID: binding.ProjectID, Done: shared.Done, Status: shared.Status, PercentDone: taskTraceCompletionValue(shared.PercentDone), Priority: 10 - taskTraceDefaultDisplayPriority()}
 		if shared.ParentNode != "" {
 			parent, err := GetTaskByIDSimple(s, binding.NodeTasks[shared.ParentNode])
 			if err != nil {
-				return err
+				return 0, err
 			}
 			task.ProjectID, task.TaskTraceHiddenBy = parent.ProjectID, parent.TaskTraceHiddenBy
 		}
 		if err := task.Create(s, a); err != nil {
-			return err
+			return 0, err
 		}
 		binding.NodeTasks[shared.NodeID] = task.ID
 		if shared.ParentNode != "" {
 			relation := &TaskRelation{TaskID: binding.NodeTasks[shared.ParentNode], OtherTaskID: task.ID, RelationKind: RelationKindSubtask}
 			if err := relation.Create(s, a); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
-	return nil
+	return pending, nil
 }
 
 func taskTraceTeamEnsureAttachments(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, snapshots []TaskTraceTeamSnapshot, excluded ...map[string]bool) error {
@@ -2662,7 +2664,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	for node := range retainPending {
 		excluded[node] = true
 	}
-	if err := taskTraceTeamCreateMissingTasks(s, a, binding, snapshots, excluded); err != nil {
+	deferredNodes, err := taskTraceTeamCreateMissingTasks(s, a, binding, snapshots, excluded)
+	if err != nil {
 		return fmt.Errorf("import shared tasks: %w", err)
 	}
 	if restoredRoot := binding.NodeTasks[manifest.RootNode]; restoredRoot != 0 {
@@ -2885,6 +2888,15 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		if previous, exists := manifest.Base[node]; !exists || previous != merged {
 			manifestBaseChanged = true
 		}
+		taskTraceRememberItemRemovals(&manifest, node, merged.Outstanding)
+		for _, id := range localTask.RemovedItems {
+			if _, unresolved := unresolvedBases[node]["outstanding:"+id]; unresolved {
+				continue
+			}
+			if err := taskTraceDropRemovalCheckpoint(s, taskTraceRemovalCheckpoint(binding.ShareID, node, id)); err != nil {
+				return err
+			}
+		}
 		mergedBase[node] = merged
 	}
 	previousBase := binding.Base
@@ -2921,6 +2933,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		binding.LastError = "写入权限已变更，未同步的修改已保留在本机，恢复写入权限后将继续同步。" //nolint:gosmopolitan // Shown directly in the TaskTrace UI.
 	} else if pendingRemoved {
 		binding.LastError = "移除的任务还有未同步改动，请恢复共享任务的写入权限后重试。" //nolint:gosmopolitan // This status is shown directly in the TaskTrace UI.
+	}
+	if deferredNodes > 0 {
+		binding.LastError += fmt.Sprintf("有 %d 个子任务在本机超过 %d 层，暂未导入。请调整父任务位置后重新同步。", deferredNodes, MaxTaskHierarchyDepth) //nolint:gosmopolitan // Local sync status.
 	}
 	if binding.Notify && localChanged && progressChange != nil {
 		created := progressChange.Comment.Updated
@@ -2993,8 +3008,11 @@ func taskTraceTeamUpdateMembersLocked(s *xorm.Session, a web.Auth, state taskTra
 	defer release()
 	manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
 	var manifest TaskTraceTeamManifest
-	if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
+	if err := taskTraceTeamReadManagementManifest(binding, actor, &manifest); err != nil {
 		return nil, err
+	}
+	if !taskTraceTeamMembersEqual(manifest.Owner, actor) {
+		return nil, ErrGenericForbidden{}
 	}
 	for _, permissions := range manifest.Permissions {
 		for _, permission := range permissions {
@@ -3226,7 +3244,7 @@ func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImpor
 	if !taskTraceTeamCan(&manifest, manifest.RootNode, "", u.Username, false) {
 		return nil, ErrGenericForbidden{}
 	}
-	if err := taskTraceTeamCreateMissingTasks(s, a, &binding, snapshots, taskTraceTeamUnreadable(&manifest, u.Username, snapshots)); err != nil {
+	if _, err := taskTraceTeamCreateMissingTasks(s, a, &binding, snapshots, taskTraceTeamUnreadable(&manifest, u.Username, snapshots)); err != nil {
 		return nil, err
 	}
 	binding.RootTaskID = binding.NodeTasks[manifest.RootNode]

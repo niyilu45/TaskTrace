@@ -57,7 +57,7 @@
 						</legend>
 						<section
 							v-for="version in versions"
-							:key="version.key"
+							:key="`${active.id}-${version.key}`"
 							class="conflict-version"
 							:class="{'is-selected': selected === version.key}"
 						>
@@ -78,7 +78,7 @@
 									:class="{'is-changed': isChanged(version.key, detail)}"
 								>
 									<dt>{{ detail.label }}<span v-if="isChanged(version.key, detail)">有差异</span></dt>
-									<dd>
+									<dd v-if="!detail.images">
 										<template
 											v-for="(part, index) in segments(version.key, detail)"
 											:key="index"
@@ -87,10 +87,13 @@
 										</template>
 									</dd>
 									<dd
-										v-if="detail.images"
+										v-else
 										class="version-images"
 									>
-										<ReadonlyRichText :html="detail.images" />
+										<ReadonlyRichText
+											:html="detail.images"
+											:deduplicate-images="false"
+										/>
 									</dd>
 								</div>
 							</dl>
@@ -142,6 +145,7 @@
 
 <script setup lang="ts">
 import {computed, ref, watch} from 'vue'
+import equal from 'fast-deep-equal'
 import Modal from '@/components/misc/Modal.vue'
 import XButton from '@/components/input/Button.vue'
 import ReadonlyRichText from '@/components/tasks/partials/ReadonlyRichText.vue'
@@ -167,7 +171,21 @@ watch(() => conflicts.value.map(item => item.id), (ids, previous) => {
 		activeId.value = ids[Math.min(index, ids.length - 1)] || ''
 	}
 }, {immediate: true})
-watch(activeId, () => { selected.value = ''; saveError.value = '' })
+// The server hashes the options, but not the baseline, into the conflict id.
+// Ignore local attachment previews, which can change without changing a choice.
+const review = computed(() => ({
+	id: active.value?.id,
+	share: active.value?.share_id,
+	field: active.value?.field,
+	base: active.value?.base || '',
+	options: active.value?.options?.map(({author, value}) => ({author, value})),
+}))
+watch(review, (current, previous) => {
+	if (equal(current, previous)) return
+	if (current.id === previous.id && selected.value) resultMessage.value = '版本内容已变化，请重新核对并选择。'
+	selected.value = ''
+	saveError.value = ''
+})
 function isChanged(key: string, detail: ConflictDetail) {
 	return key !== 'base' && versions.value[0]?.details.find(base => base.key === detail.key)?.comparison !== detail.comparison
 }
@@ -186,9 +204,9 @@ async function save() {
 	saving.value = true
 	saveError.value = ''
 	try {
-		// Revalidate the selected immutable conflict ID before applying it.
+		const reviewed = review.value
 		await teamStore.refresh(true)
-		if (!conflicts.value.some(item => item.id === conflict.id)) {
+		if (!equal(reviewed, review.value)) {
 			resultMessage.value = '这一项已被更新或处理，请重新查看当前差异。'
 			return
 		}

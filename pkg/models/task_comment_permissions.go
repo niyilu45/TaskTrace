@@ -18,6 +18,7 @@ package models
 
 import (
 	"net/http"
+	"strings"
 
 	"code.vikunja.io/api/pkg/web"
 	"xorm.io/xorm"
@@ -95,9 +96,23 @@ func (tc *TaskComment) canUserModifyTaskComment(s *xorm.Session, a web.Auth, del
 		return false, err
 	}
 
+	// A replica stores imported comments under the local account. Use the
+	// saved marker, never the submitted body, to identify the actual writer.
+	// A correction keeps its original progress author but belongs to its editor.
+	own := a.GetID() == saved.AuthorID
+	if access.shared && !access.owner {
+		if marker, marked := taskTraceTeamReadMarker(saved.Comment); marked && !taskTraceTeamIsOutstanding(saved.Comment) {
+			writer := strings.TrimSpace(marker.Editor)
+			if writer == "" {
+				writer = marker.Author
+			}
+			own = writer != "" && taskTraceTeamMembersEqual(writer, access.actor)
+		}
+	}
+
 	// Another writer may edit only the current shared list. This exception
 	// does not allow deleting comments or replacing the list with prose.
-	if !canWrite || (a.GetID() != saved.AuthorID && !access.owner) {
+	if !canWrite || (!own && !access.owner) {
 		if deleting || !access.shared || !taskTraceTeamIsOutstanding(tc.Comment) {
 			return false, nil
 		}

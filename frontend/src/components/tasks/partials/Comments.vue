@@ -69,7 +69,7 @@
 				</div>
 			</div>
 			<span
-				v-if="taskCommentService.loading && saving === null && !creating"
+				v-if="taskCommentService.loading && !saving.size && !creating"
 				class="is-flex is-align-items-center mbs-4 mbe-4 mis-2"
 			>
 				<span class="loader is-inline-block mie-2" />
@@ -136,10 +136,7 @@
 						</a>
 						<CustomTransition name="fade">
 							<span
-								v-if="
-									taskCommentService.loading &&
-										saving === c.id
-								"
+								v-if="saving.has(c.id)"
 								class="is-inline-flex"
 							>
 								<span class="loader is-inline-block mie-2" />
@@ -192,17 +189,23 @@
 						:enable-mentions="true"
 						:project-id="projectId"
 						initial-mode="preview"
-						@update:modelValue="
-							() => {
-								toggleEdit(c)
-								editCommentWithDelay()
-							}
-						"
-						@save="() => {
-							toggleEdit(c)
-							editComment()
-						}"
+						@update:modelValue="queueEdit(c)"
+						@save="queueEdit(c, true)"
 					/>
+					<div
+						v-if="failures.has(c.id)"
+						role="alert"
+						class="notification is-warning"
+					>
+						{{ failures.get(c.id) }}
+						<button
+							type="button"
+							class="button is-small"
+							@click="reloadComment(c)"
+						>
+							放弃本次编辑，读取最新内容
+						</button>
+					</div>
 					<ProgressBacklinks :items="progressBacklinkMap[c.id] || []" />
 					<Reactions 
 						v-model="c.reactions"
@@ -226,7 +229,10 @@
 				class="media comment d-print-none"
 				:class="{'new-comment-top': commentSortOrder === 'desc'}"
 			>
-				<figure class="media-left is-hidden-mobile">
+				<figure
+					v-if="authStore.info"
+					class="media-left is-hidden-mobile"
+				>
 					<UserAvatar
 						:user="authStore.info"
 						:size="48"
@@ -255,7 +261,7 @@
 								:class="{
 									'is-loading':
 										taskCommentService.loading &&
-										!isCommentEdit,
+										!saving.size,
 								}"
 								:upload-callback="attachmentUpload"
 								:placeholder="$t('task.comment.placeholder')"
@@ -267,7 +273,7 @@
 						</div>
 						<div class="field">
 							<XButton
-								:loading="taskCommentService.loading && !isCommentEdit"
+								:loading="taskCommentService.loading && !saving.size"
 								:disabled="newCommentText === ''"
 								@click="addComment()"
 							>
@@ -281,9 +287,9 @@
 
 
 		<Modal
-			:enabled="showDeleteModal"
-			@close="showDeleteModal = false"
-			@submit="() => deleteComment(commentToDelete)"
+			:enabled="!!commentToDelete"
+			@close="!deleting && (commentToDelete = null)"
+			@submit="deleteComment"
 		>
 			<template #header>
 				<span>{{ $t('task.comment.delete') }}</span>
@@ -307,7 +313,9 @@ import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {isEditorContentEmpty} from '@/helpers/editorContentEmpty'
 import {useI18n} from 'vue-i18n'
 import {useRoute} from 'vue-router'
-import {taskCommentsRead, type TaskComment} from '@/client/generated'
+import {taskCommentsRead, taskCommentsUpdate, taskCommentsDelete, type TaskComment} from '@/client/generated'
+import {commentWriteHeaders, taskSaveFailureMessage, taskSaveStatus, withTaskSaveDeadline} from '@/helpers/taskSave'
+import {invalidateTaskHistory} from '@/helpers/sharedOutstanding'
 import {parseProgressNote, progressBacklinks} from '@/helpers/progressNotes'
 import ReadonlyRichText from './ReadonlyRichText.vue'
 import ProgressBacklinks from './ProgressBacklinks.vue'
@@ -336,7 +344,7 @@ import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import Reactions from '@/components/input/Reactions.vue'
 import {useCopyToClipboard} from '@/composables/useCopyToClipboard'
 import {commentReplyContextKey, scrollAndHighlightComment} from '@/components/tasks/partials/commentReplyContext'
-import {readTeamCommentMarker, teamCommentActor} from '@/helpers/tasktraceTeam'
+import {readTeamCommentMarker, serializeTeamCommentMarker, stripTeamCommentMarkers, teamCommentActor} from '@/helpers/tasktraceTeam'
 import {teamMemberKey} from '@/helpers/tasktraceTeamMembers'
 import {isOutstandingComment, isOutstandingActivity} from '@/helpers/tasktraceCommentTypes'
 
@@ -452,16 +460,12 @@ async function refreshDailyProgressHistory() {
 	return await dailyProgress.value?.refreshHistory()
 }
 
-const showDeleteModal = ref(false)
-const commentToDelete = reactive(new TaskCommentModel())
-
-const isCommentEdit = ref(false)
-const commentEdit = reactive(new TaskCommentModel())
-
+const commentToDelete = ref<{task: number, commentid: number, original: string} | null>(null)
+const deleting = ref(false)
+const saving = reactive(new Set<number>())
 const newCommentText = ref('')
 
 const saved = ref<ITask['id'] | null>(null)
-const saving = ref<ITask['id'] | null>(null)
 
 const currentUserId = computed(() => authStore.info?.id)
 const enabled = computed(() => configStore.taskCommentsEnabled)
@@ -562,7 +566,7 @@ async function dailyProgressSaved() {
 }
 
 async function loadComments(taskId: ITask['id'], force = false) {
-	if (!enabled.value) {
+	if (!enabled.value || hasEdits()) {
 		return
 	}
 
@@ -570,9 +574,6 @@ async function loadComments(taskId: ITask['id'], force = false) {
 		taskCommentService.totalPages = 0
 		taskCommentService.resultCount = 0
 	}
-
-	commentEdit.taskId = taskId
-	commentToDelete.taskId = taskId
 
 	if (!force && commentSortOrder.value === 'asc' && typeof props.initialComments !== 'undefined' && currentPage.value === 1) {
 		if (props.initialComments.length < configStore.maxItemsPerPage) {
@@ -583,47 +584,44 @@ async function loadComments(taskId: ITask['id'], force = false) {
 		}
 	}
 
+	const version = viewVersion
 	const before = JSON.stringify(comments.value)
 	const selectedPage = currentPage.value
 	const loaded = await taskCommentService.getAll({taskId}, {order_by: commentSortOrder.value}, selectedPage)
-	if (taskId !== props.taskId || selectedPage !== currentPage.value || before !== JSON.stringify(comments.value)) return false
+	if (disposed || version !== viewVersion || hasEdits() || taskId !== props.taskId || selectedPage !== currentPage.value || before !== JSON.stringify(comments.value)) return false
 	comments.value = loaded
 	rememberComments()
 	return await refreshDailyProgressHistory()
 }
 
 async function changePage(page: number) {
+	if (hasEdits()) {
+		commentRefreshWarning.value = '请先保存或放弃当前评论修改，再翻页。'
+		return
+	}
 	commentsRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'nearest' })
 	currentPage.value = page
 	await loadComments(props.taskId)
 }
 
-watch(
-	() => [props.taskId, props.initialComments],
-	() => {
-		currentPage.value = 1 // Reset to first page when task changes
-		loadComments(props.taskId)
-	},
-	{immediate: true},
-)
-
-watch(() => route.hash, revealSourceComment)
-
 const editorActive = ref(true)
 const creating = ref(false)
 
 async function addComment() {
-	if (undoInProgress.value || newCommentText.value === '') {
+	if (undoInProgress.value || creating.value || newCommentText.value === '') {
 		return
 	}
 
+	const version = viewVersion
 	creating.value = true
 
 	try {
 		const newComment = new TaskCommentModel()
 		newComment.taskId = props.taskId
-		newComment.comment = newCommentText.value
+		const submitted = newCommentText.value
+		newComment.comment = submitted
 		const comment = await taskCommentService.create(newComment)
+		if (disposed || version !== viewVersion) return
 		savedComments.set(comment.id, comment.comment)
 
 		if (commentSortOrder.value === 'desc' && currentPage.value > 1) {
@@ -634,10 +632,11 @@ async function addComment() {
 		} else {
 			comments.value.push(comment)
 		}
-		newCommentText.value = ''
-
-		// Ensure draft is cleared from localStorage
-		clearEditorDraft(commentStorageKey.value)
+		if (disposed || version !== viewVersion) return
+		if (newCommentText.value === submitted) {
+			newCommentText.value = ''
+			clearEditorDraft(commentStorageKey.value)
+		}
 
 		if (commentSortOrder.value === 'desc') {
 			commentsRef.value?.scrollIntoView({behavior: 'smooth', block: 'start', inline: 'nearest'})
@@ -645,82 +644,230 @@ async function addComment() {
 
 		success({message: t('task.comment.addedSuccess')})
 	} finally {
-		creating.value = false
+		if (version === viewVersion) creating.value = false
 	}
-}
-
-function toggleEdit(comment: ITaskComment) {
-	isCommentEdit.value = !isCommentEdit.value
-	Object.assign(commentEdit, comment)
 }
 
 function toggleDelete(commentId: ITaskComment['id']) {
-	showDeleteModal.value = !showDeleteModal.value
-	commentToDelete.id = commentId
+	const original = savedComments.get(commentId)
+	if (original === undefined || deleting.value) return
+	if (edits.has(commentId)) {
+		commentRefreshWarning.value = '这条评论有尚未保存的修改，请先保存或放弃修改。'
+		return
+	}
+	commentToDelete.value = {task: props.taskId, commentid: commentId, original}
 }
 
-const changeTimeout = ref<ReturnType<typeof setTimeout> | null>(null)
-let disposed = false
-useTasktraceTaskChanges(() => loadComments(props.taskId, true), change => change.task_id === props.taskId,
-	() => creating.value || saving.value !== null || changeTimeout.value !== null || comments.value.some(comment => savedComments.get(comment.id) !== comment.comment))
+interface CommentEdit {
+	task: number
+	row: ITaskComment
+	original: string
+	timer?: ReturnType<typeof setTimeout>
+	writing: boolean
+	queued: boolean
+}
 
-useTasktraceUndoGuard(() => !isEditorContentEmpty(newCommentText.value) || uploading.value > 0 || creating.value || saving.value !== null || changeTimeout.value !== null || comments.value.some(comment => savedComments.get(comment.id) !== comment.comment), '请先保存或清空评论草稿，再撤销。')
-onBeforeUnmount(() => {
-	if (changeTimeout.value !== null) {
-		clearTimeout(changeTimeout.value)
-		changeTimeout.value = null
-		if (!undoInProgress.value) void editComment()
+const edits = new Map<number, CommentEdit>()
+const failures = reactive(new Map<number, string>())
+let disposed = false
+const hasEdits = () => saving.size > 0 || comments.value.some(comment => savedComments.get(comment.id) !== comment.comment)
+const busy = () => creating.value || deleting.value || hasEdits()
+useTasktraceTaskChanges(() => loadComments(props.taskId, true), change => change.task_id === props.taskId, busy)
+
+useTasktraceUndoGuard(() => !isEditorContentEmpty(newCommentText.value) || uploading.value > 0 || busy(), '请先保存或清空评论草稿，再撤销。')
+function flushEdits() {
+	for (const edit of edits.values()) {
+		if (edit.timer === undefined) continue
+		clearTimeout(edit.timer)
+		edit.timer = undefined
+		if (!undoInProgress.value) void saveEdit(edit)
 	}
+	edits.clear()
+	saving.clear()
+	failures.clear()
+}
+
+onBeforeUnmount(() => {
+	flushEdits()
 	sourceRequest++
 	disposed = true
 })
 
-async function editCommentWithDelay() {
-	if (changeTimeout.value !== null) {
-		clearTimeout(changeTimeout.value)
-	}
-
-	changeTimeout.value = setTimeout(async () => {
-		await editComment()
+// Keep the draft, timer and original version together, even when the user
+// starts editing a second comment before the first write finishes.
+function queueEdit(row: ITaskComment, immediate = false) {
+	const original = savedComments.get(row.id)
+	if (undoInProgress.value || disposed || original === undefined) return
+	const edit: CommentEdit = edits.get(row.id) ?? {task: props.taskId, row, original, writing: false, queued: false}
+	edits.set(row.id, edit)
+	clearTimeout(edit.timer)
+	edit.timer = undefined
+	if (immediate) void saveEdit(edit)
+	else edit.timer = setTimeout(() => {
+		edit.timer = undefined
+		void saveEdit(edit)
 	}, 5000)
 }
 
-async function editComment() {
-	if (changeTimeout.value !== null) {
-		clearTimeout(changeTimeout.value)
-		changeTimeout.value = null
+async function versionHeaders(path: {task: number, commentid: number}, original: string) {
+	const headers = await commentWriteHeaders({}, original)
+	// Web Crypto is unavailable on some non-local HTTP origins.
+	if (!headers['X-TaskTrace-Comment-SHA256']) {
+		const {data} = await withTaskSaveDeadline(signal => taskCommentsRead({path, signal}))
+		if (data.comment !== original) throw Object.assign(new Error(), {status: 409})
 	}
-	if (undoInProgress.value || disposed || commentEdit.comment === '') return
-	const submitted = new TaskCommentModel({...commentEdit, taskId: props.taskId})
-	saving.value = submitted.id
+	return headers
+}
+
+async function saveEdit(edit: CommentEdit) {
+	if (undoInProgress.value) return
+	if (edit.writing) {
+		edit.queued = true
+		return
+	}
+	const {row, task, original} = edit
+	const id = row.id
+	const current = () => !disposed && task === props.taskId && edits.get(id) === edit
+	const submitted = row.comment
+	if (!submitted || submitted === original) {
+		if (current()) {
+			edits.delete(id)
+			failures.delete(id)
+		}
+		return
+	}
+	// Rich-text editors can drop HTML comments. Keep this record's shared
+	// identity, never a marker pasted from another comment.
+	const marker = readTeamCommentMarker(original)
+	const comment = stripTeamCommentMarkers(submitted) + (marker ? serializeTeamCommentMarker(marker) : '')
+	const path = {task, commentid: id}
+	edit.writing = true
+	if (current()) saving.add(id)
 	try {
-		const comment = await taskCommentService.update(submitted)
-		for (let c = 0; c < comments.value.length; c++) {
-			if (comments.value[c].id === submitted.id) {
-				comments.value[c] = comment
+		const headers = await versionHeaders(path, original)
+		const {data} = await withTaskSaveDeadline(signal => taskCommentsUpdate({path, headers, body: {comment}, signal}))
+		edit.original = data.comment ?? comment
+		invalidateTaskHistory(task)
+		if (current()) {
+			savedComments.set(id, edit.original)
+			failures.delete(id)
+			if (row.comment === submitted) {
+				row.comment = edit.original
+				if (data.updated) row.updated = new Date(data.updated)
+				saved.value = id
+				setTimeout(() => { if (saved.value === id) saved.value = null }, 2000)
 			}
 		}
-		savedComments.set(comment.id, comment.comment)
-		saved.value = submitted.id
-		setTimeout(() => {
-			saved.value = null
-		}, 2000)
+	} catch (cause) {
+		clearTimeout(edit.timer)
+		edit.timer = undefined
+		edit.queued = false
+		if (current()) failures.set(id, taskSaveStatus(cause) === 404
+			? '评论已删除或无法访问。当前输入已保留，请先复制需要的内容。'
+			: taskSaveFailureMessage(cause))
+		return
 	} finally {
-		isCommentEdit.value = false
-		saving.value = null
+		edit.writing = false
+		if (current()) saving.delete(id)
+	}
+	if (edit.queued) {
+		edit.queued = false
+		await saveEdit(edit)
+	} else if (current() && edit.timer === undefined) edits.delete(id)
+}
+
+function forgetComment(id: number) {
+	const index = comments.value.findIndex(row => row.id === id)
+	if (index >= 0) comments.value.splice(index, 1)
+	savedComments.delete(id)
+	edits.delete(id)
+	failures.delete(id)
+	if (linkedComment.value?.id === id) linkedComment.value = null
+}
+
+async function reloadComment(row: ITaskComment) {
+	const edit = edits.get(row.id)
+	if (!edit || edit.writing || edit.timer !== undefined) return
+	const draft = row.comment
+	const current = () => edits.get(row.id) === edit && row.comment === draft && !edit.writing && edit.timer === undefined
+	try {
+		const path = {task: edit.task, commentid: row.id}
+		const {data} = await withTaskSaveDeadline(signal => taskCommentsRead({path, signal}))
+		if (!current()) return
+		row.comment = data.comment ?? ''
+		savedComments.set(row.id, row.comment)
+		edits.delete(row.id)
+		failures.delete(row.id)
+	} catch (cause) {
+		if (!current()) return
+		if (taskSaveStatus(cause) === 404) forgetComment(row.id)
+		else failures.set(row.id, taskSaveFailureMessage(cause))
 	}
 }
 
-async function deleteComment(commentToDelete: ITaskComment) {
+async function deleteComment() {
+	const target = commentToDelete.value
+	if (!target || deleting.value || undoInProgress.value) return
+	const {task, commentid, original} = target
+	const path = {task, commentid}
+	const active = () => !disposed && task === props.taskId && commentToDelete.value === target
+	deleting.value = true
 	try {
-		await taskCommentService.delete(commentToDelete)
-		const index = comments.value.findIndex(({id}) => id === commentToDelete.id)
-		comments.value.splice(index, 1)
+		const headers = await versionHeaders(path, original)
+		await withTaskSaveDeadline(signal => taskCommentsDelete({path, headers, signal}))
+		invalidateTaskHistory(task)
+		if (!active()) return
+		forgetComment(commentid)
+		commentRefreshWarning.value = ''
 		success({message: t('task.comment.deleteSuccess')})
+	} catch (cause) {
+		if (!active()) return
+		if (taskSaveStatus(cause) === 404) {
+			forgetComment(commentid)
+			commentRefreshWarning.value = '这条评论已删除或无法访问。'
+		} else if (taskSaveStatus(cause) === 409) {
+			commentRefreshWarning.value = '评论已被修改，本次没有删除。请核对最新内容后再操作。'
+			if (savedComments.get(commentid) === original) {
+				await loadComments(task, true).catch(() => undefined)
+			}
+		} else {
+			commentRefreshWarning.value = '未能删除评论。' + taskSaveFailureMessage(cause)
+		}
 	} finally {
-		showDeleteModal.value = false
+		if (active()) {
+			commentToDelete.value = null
+			deleting.value = false
+		}
 	}
 }
+
+let viewVersion = 0
+watch(
+	[() => props.taskId, () => props.initialComments],
+	([task], [previous]) => {
+		if (previous && previous !== task) {
+			flushEdits()
+			viewVersion++
+			sourceRequest++
+			comments.value = []
+			savedComments.clear()
+			commentToDelete.value = null
+			deleting.value = false
+			creating.value = false
+			saved.value = null
+			newCommentText.value = ''
+			linkedComment.value = null
+			commentRefreshWarning.value = ''
+			sourceMessage.value = ''
+		}
+		if (hasEdits()) return
+		currentPage.value = 1
+		void loadComments(task)
+	},
+	{immediate: true},
+)
+
+watch(() => route.hash, revealSourceComment)
 
 function getCommentUrl(commentId: string) {
 	const baseUrl = frontendUrl.value.endsWith('/') ? frontendUrl.value.slice(0, -1) : frontendUrl.value

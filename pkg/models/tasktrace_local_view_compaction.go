@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -179,39 +178,27 @@ func taskTracePruneLocalTask(s *xorm.Session, id int64) error {
 	return err
 }
 
-func taskTraceHydrateLocalViews(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, actor, device string, roots []int64) error {
-	views, err := taskTraceTeamRemovedLocalViews(s, binding)
-	if err != nil {
-		return err
-	}
-	selected := map[string]*Task{}
-	for node, view := range views {
-		if view.TaskTraceViewPruned && slices.Contains(roots, view.TaskTraceHiddenBy) {
-			selected[node] = view
-		}
-	}
-	if len(selected) == 0 {
-		return nil
+func (plan *taskTraceLocalViewPlan) hydrate(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, actor, device string) (*TaskTraceTeamSnapshot, error) {
+	if len(plan.pruned) == 0 {
+		return nil, nil
 	}
 	snapshot, err := taskTraceTeamReadPublishedView(binding, actor, device)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var manifest TaskTraceTeamManifest
-	if err := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json"), &manifest); err != nil {
-		return err
+	if plan.restricted {
+		if err := taskTraceProjectRestoredViews(s, binding, &plan.manifest, actor, plan.pruned, snapshot); err != nil {
+			return nil, err
+		}
 	}
 	byNode := taskTraceTeamTaskMap(*snapshot)
-	for node, view := range selected {
-		if !taskTraceTeamCan(&manifest, node, "", actor, false) {
-			return ErrGenericForbidden{}
-		}
+	for node, view := range plan.pruned {
 		task, ok := byNode[node]
 		if !ok {
-			return errors.New("the shared repository no longer has the removed task")
+			return nil, errors.New("the shared repository no longer has the removed task")
 		}
 		if err := taskTraceRestorePublishedTask(s, a, binding, view.ID, actor, task); err != nil {
-			return err
+			return nil, err
 		}
 		if base, ok := snapshot.Base[node]; ok {
 			if binding.Base == nil {
@@ -219,6 +206,38 @@ func taskTraceHydrateLocalViews(s *xorm.Session, a web.Auth, binding *TaskTraceT
 			}
 			binding.Base[node] = base
 		}
+	}
+	return snapshot, nil
+}
+
+// Filter before restoring comments or downloading blobs, not just before the
+// transaction commits. Use the same view as the local comparison snapshot so
+// omitted activities are not replayed as user deletions. The shared base and
+// every other task (including unsent edits) remain untouched.
+func taskTraceProjectRestoredViews(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor string, selected taskTraceRemovedViews, snapshot *TaskTraceTeamSnapshot) error {
+	views := []TaskTraceTeamSnapshot{*snapshot}
+	restricted := taskTraceTeamFilterPrivateItems(views, manifest, actor)
+	excluded := make(map[string]bool)
+	for node := range binding.NodeTasks {
+		if selected[node] == nil {
+			excluded[node] = true
+		}
+	}
+	if err := restricted.apply(s, binding, *snapshot, excluded); err != nil {
+		return err
+	}
+	for i, task := range views[0].Tasks {
+		if selected[task.NodeID] == nil {
+			continue
+		}
+		items, order := taskTraceTeamOutstandingItems(task.Outstanding)
+		for id := range items {
+			if !taskTraceTeamCan(manifest, task.NodeID, id, actor, false) {
+				delete(items, id)
+			}
+		}
+		task.Outstanding = taskTraceTeamOutstandingHTML(items, order)
+		snapshot.Tasks[i] = task
 	}
 	return nil
 }

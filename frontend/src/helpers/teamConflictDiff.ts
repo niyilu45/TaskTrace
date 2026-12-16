@@ -1,5 +1,6 @@
 import type {TaskTraceTeamConflict} from '@/client/generated'
 import {manualCompletion} from './tasktraceCompletion'
+import {repeatRuleText} from './reminderRepeat'
 import {attachmentImageKey} from './tasktraceImages'
 
 export type ConflictDetail = {key: string, label: string, text: string, images?: string, comparison: string}
@@ -12,17 +13,36 @@ const statusLabels: Record<string, string> = {todo: '待办', 'to-do': '待办',
 function richDetail(key: string, label: string, html: string): ConflictDetail {
 	const doc = new DOMParser().parseFromString(html, 'text/html')
 	doc.querySelectorAll('script, style, [data-tasktrace-outstanding-state]').forEach(node => node.remove())
-	const images = [...doc.querySelectorAll('img')]
-	const imageKeys = images.map(image => attachmentImageKey(image.getAttribute('data-tasktrace-src') || image.getAttribute('data-src') || image.getAttribute('src') || ''))
-	const imageHtml = images.map(image => {
-		const source = image.getAttribute('src') || ''
-		return source.startsWith('tasktrace-team-attachment:') ? '<p>图片尚未同步到本机</p>' : image.outerHTML
-	}).join('')
-	images.forEach(image => image.remove())
 	doc.querySelectorAll('br').forEach(node => node.replaceWith(doc.createTextNode('\n')))
 	doc.querySelectorAll('p, div, li, h1, h2, h3, blockquote').forEach(node => node.append(doc.createTextNode('\n')))
 	const text = (doc.body.textContent || '').trim()
-	return {key, label, text: text || (images.length ? '仅包含图片' : '无'), images: imageHtml, comparison: JSON.stringify([text, imageKeys])}
+	if (!doc.body.querySelector('img')) return {key, label, text: text || '无', comparison: JSON.stringify([text])}
+
+	// Keep text runs and images in the same order for both preview and comparison.
+	// Only copy text and the image source, never arbitrary markup from the share.
+	const preview = doc.createElement('div')
+	const parts: string[] = []
+	const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
+	let run = ''
+	for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+		if (node.nodeType === Node.TEXT_NODE) run += node.textContent || ''
+		if (node.nodeName !== 'IMG') continue
+		const image = node as Element
+		const source = image.getAttribute('data-tasktrace-src') || image.getAttribute('data-src') || image.getAttribute('src') || ''
+		parts.push(run, attachmentImageKey(source))
+		preview.append(run)
+		run = ''
+		if (!source || source.startsWith('tasktrace-team-attachment:')) {
+			preview.append('〔图片尚未同步到本机〕')
+		} else {
+			const picture = doc.createElement('img')
+			picture.setAttribute('src', source)
+			preview.append(picture)
+		}
+	}
+	parts.push(run)
+	preview.append(run)
+	return {key, label, text: text || '仅包含图片', images: preview.innerHTML, comparison: JSON.stringify(parts)}
 }
 function plain(key: string, label: string, text: string): ConflictDetail { return {key, label, text, comparison: text} }
 
@@ -37,6 +57,7 @@ export function conflictDetails(field = '', value = ''): ConflictDetail[] {
 		const state = doc.querySelector('[data-tasktrace-outstanding-state], li[data-id]')
 		const done = state?.getAttribute('data-done') === 'true'
 		const reminder = state?.getAttribute('data-reminder') || ''
+		const repeat = state?.getAttribute('data-reminder-repeat') || ''
 		const note = doc.querySelector('aside[data-tasktrace-outstanding-note]')
 		const noteHtml = note?.innerHTML || ''
 		note?.remove()
@@ -44,6 +65,7 @@ export function conflictDetails(field = '', value = ''): ConflictDetail[] {
 		const details = [plain('presence', '条目', '保留遗留事项'), richDetail('content', '内容', doc.body.innerHTML), plain('done', '完成状态', done ? '已完成' : '未完成'), richDetail('note', '备注', noteHtml)]
 		details.push(plain('completion', '填写完成度', `${manualCompletion(state?.getAttribute('data-progress'))}%`))
 		details.push(plain('reminder', '提醒时间', reminder ? (Number.isNaN(Date.parse(reminder)) ? reminder : new Date(reminder).toLocaleString()) : '未设置'))
+		details.push(plain('repeat', '周期提醒', repeatRuleText(repeat) || repeat || '不重复'))
 		return details
 	}
 	return [plain('content', conflictFieldLabel(field), value || '空')]

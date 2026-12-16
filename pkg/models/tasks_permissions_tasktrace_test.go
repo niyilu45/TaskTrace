@@ -99,7 +99,7 @@ func TestTaskTraceTeamConfigurePermissionsPersistsMemberWrite(t *testing.T) {
 	t.Setenv("TASKTRACE_TEAM_ROOT", root)
 	t.Setenv("TASKTRACE_DATA_ROOT", dataRoot)
 	binding := TaskTraceTeamBinding{
-		ShareID: "permissions", Repository: root, Owner: "user1", Members: []string{"user1", "user2"},
+		ShareID: "permissions", Repository: root, Secret: "permission-test-secret", Owner: "user1", Members: []string{"user1", "user2"},
 		RootTaskID: 1, NodeTasks: map[string]int64{"root": 1}, Base: map[string]TaskTraceTeamBase{"root": {}},
 	}
 	require.NoError(t, taskTraceTeamWriteJSON(filepath.Join(dataRoot, "team-sync.json"), &taskTraceTeamState{
@@ -107,7 +107,7 @@ func TestTaskTraceTeamConfigurePermissionsPersistsMemberWrite(t *testing.T) {
 	}))
 	manifestPath := filepath.Join(taskTraceTeamShareDir(root, binding.ShareID), "manifest.json")
 	manifest := TaskTraceTeamManifest{
-		Schema: taskTraceTeamSchema, ShareID: binding.ShareID, Owner: binding.Owner, Members: binding.Members,
+		Schema: taskTraceTeamSchema, ShareID: binding.ShareID, RootNode: "root", TokenHash: taskTraceTeamTokenHash(binding.Secret), Owner: binding.Owner, Members: binding.Members,
 		Permissions: map[string][]TaskTraceTeamMemberPermission{"root": {
 			{Username: "user1", Read: true, Write: true, Owner: true},
 			{Username: "user2", Read: true},

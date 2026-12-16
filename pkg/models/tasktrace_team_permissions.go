@@ -192,6 +192,7 @@ func taskTraceTeamCanWriteLocalTask(a web.Auth, taskID int64, sessions ...*xorm.
 // Do not cache these between requests: a member may be granted or lose access
 // while an editor remains open.
 type taskTraceTeamWriteAccess struct {
+	actor         string
 	shared        bool
 	owner         bool
 	readOnly      map[string]bool
@@ -284,7 +285,8 @@ func (state *taskTraceTeamState) canWriteTaskPath(s *xorm.Session, taskID int64,
 				// The local binding continues to grant the owner's access
 				// while the network share is reconnecting.
 				owner := taskTraceTeamMembersEqual(binding.Owner, username)
-				if access != nil && level == 0 && nodeID != "" {
+				if access != nil && level == 0 {
+					access.actor = username
 					access.shared = true
 					access.owner = owner
 				}
@@ -346,13 +348,14 @@ func (state *taskTraceTeamState) canWriteTaskPath(s *xorm.Session, taskID int64,
 }
 
 type taskTraceTeamPermissionParentRow struct {
+	TaskID         int64
 	SharedParentID *int64
 	LocalParentID  int64
 }
 
 func taskTraceTeamPermissionParents(s *xorm.Session) *xorm.Session {
 	return s.Table("tasks").Alias("t").
-		Select("t.task_trace_shared_parent_id AS shared_parent_id, COALESCE(r.other_task_id, 0) AS local_parent_id").
+		Select("t.id AS task_id, t.task_trace_shared_parent_id AS shared_parent_id, COALESCE(r.other_task_id, 0) AS local_parent_id").
 		Join("LEFT", []string{"task_relations", "r"}, "r.task_id = t.id AND r.relation_kind = ?", RelationKindParenttask)
 }
 
@@ -609,8 +612,10 @@ func taskTraceTeamProtectSnapshotPermissions(current *TaskTraceTeamSnapshot, pre
 		if !taskTraceTeamCan(manifest, task.NodeID, "", actor, true) && hasOld {
 			currentOutstanding := task.Outstanding
 			currentAttachments := task.Attachments
+			removals := task.RemovedItems
 			comments := taskTraceWritableItemActivities(old.Comments, task, manifest, actor)
 			task = old
+			task.RemovedItems = removals
 			task.Comments = comments
 			task.Outstanding = taskTraceTeamProtectOutstandingChanges(currentOutstanding, old.Outstanding, task.NodeID, actor, manifest)
 			task.Attachments = taskTraceTeamMergeAttachmentMetadata(old.Attachments, currentAttachments)
@@ -811,34 +816,103 @@ func taskTraceTeamInheritPermissions(child, parent []TaskTraceTeamMemberPermissi
 	return result
 }
 
-func taskTraceTeamPermissionHierarchy(s *xorm.Session, binding *TaskTraceTeamBinding, rootNode string) ([]string, map[string]string) {
-	result := []string{rootNode}
-	parentNodes := map[string]string{}
-	included := map[string]bool{rootNode: true}
-	ids, parents, err := taskTraceTeamSubtree(s, binding.RootTaskID)
-	if err != nil {
-		return result, parentNodes
+// Read the same parent links that are published in snapshots. A moved task
+// may be in a different local project or underneath an unrelated local task.
+// Its saved shared parent (including an explicit zero) remains authoritative.
+func taskTraceTeamPermissionHierarchy(s *xorm.Session, binding *TaskTraceTeamBinding, rootNode string) ([]string, map[string]string, error) {
+	nodes := make(map[int64]string, len(binding.NodeTasks))
+	ids := make([]int64, 0, len(binding.NodeTasks))
+	for node, id := range binding.NodeTasks {
+		if id > 0 && !taskTraceTeamTaskDeleted(binding, node) {
+			nodes[id] = node
+			ids = append(ids, id)
+		}
 	}
-	for _, taskID := range ids {
-		node := taskTraceTeamNodeForTask(binding, taskID)
-		parentNode := taskTraceTeamNodeForTask(binding, parents[taskID])
-		if node == "" || node == rootNode || !included[parentNode] {
+	var rows []taskTraceTeamPermissionParentRow
+	if err := taskTraceTeamPermissionParents(s).In("t.id", ids).Where("t.deleted_at IS NULL").
+		Asc("t.id", "r.other_task_id").Find(&rows); err != nil {
+		return nil, nil, err
+	}
+	parents := map[string]string{}
+	children := map[string][]string{}
+	for _, row := range rows {
+		if row.TaskID == binding.RootTaskID {
 			continue
 		}
-		result = append(result, node)
-		parentNodes[node] = parentNode
-		included[node] = true
+		parentID := row.LocalParentID
+		if row.SharedParentID != nil {
+			parentID = *row.SharedParentID
+		}
+		node, parent := nodes[row.TaskID], nodes[parentID]
+		// As in the shared snapshot, a legacy task with several mapped
+		// local parents uses the first one ordered by task ID.
+		if node == "" || parent == "" || parents[node] != "" {
+			continue
+		}
+		parents[node] = parent
+		children[parent] = append(children[parent], node)
 	}
-	return result, parentNodes
+	// Apply each parent's actual changes before visiting its descendants.
+	ordered := []string{rootNode}
+	seen := map[string]bool{rootNode: true}
+	for i := 0; i < len(ordered); i++ {
+		for _, child := range children[ordered[i]] {
+			if seen[child] {
+				return nil, nil, errors.New("shared task permission hierarchy contains a cycle")
+			}
+			seen[child] = true
+			ordered = append(ordered, child)
+		}
+	}
+	return ordered, parents, nil
 }
 
-func taskTraceTeamPermissionParent(s *xorm.Session, binding *TaskTraceTeamBinding, nodeID string) string {
-	_, parents, err := taskTraceTeamSubtree(s, binding.RootTaskID)
-	if err != nil {
-		return ""
+// Check the current repository identity both before preparing folder access
+// and under the share lock. A saved local owner or an old per-node owner
+// entry alone is not authority to change collaboration permissions.
+func taskTraceTeamReadManagementManifest(binding *TaskTraceTeamBinding, actor string, manifest *TaskTraceTeamManifest) error {
+	if binding.Secret == "" || binding.RootTaskID <= 0 {
+		return ErrGenericForbidden{}
 	}
-	taskID := binding.NodeTasks[nodeID]
-	return taskTraceTeamNodeForTask(binding, parents[taskID])
+	if err := taskTraceTeamReadBindingManifest(binding, actor, manifest); err != nil {
+		if errors.Is(err, errTaskTraceMembershipRemoved) || (manifest.ShareID != "" &&
+			(manifest.ShareID != binding.ShareID || manifest.TokenHash != taskTraceTeamTokenHash(binding.Secret))) {
+			return ErrGenericForbidden{}
+		}
+		return err
+	}
+	if !taskTraceTeamMembersEqual(manifest.Owner, binding.Owner) || manifest.RootNode == "" || binding.NodeTasks[manifest.RootNode] != binding.RootTaskID {
+		return ErrGenericForbidden{}
+	}
+	return nil
+}
+
+func taskTraceTeamReadPermissionTarget(binding *TaskTraceTeamBinding, actor, node string, request TaskTraceTeamPermissionsRequest, manifest *TaskTraceTeamManifest) ([]TaskTraceTeamMemberPermission, error) {
+	if err := taskTraceTeamReadManagementManifest(binding, actor, manifest); err != nil {
+		return nil, err
+	}
+	existing := manifest.Permissions[taskTraceTeamPermissionKey(node, request.OutstandingID)]
+	if request.OutstandingID != "" && len(existing) == 0 {
+		existing = manifest.Permissions[node]
+	}
+	if !taskTraceTeamMembersEqual(manifest.Owner, actor) && !taskTraceTeamMembersEqual(taskTraceTeamPermissionOwner(existing, manifest.Owner), actor) {
+		return nil, ErrGenericForbidden{}
+	}
+	if request.OutstandingID != "" {
+		items, _ := taskTraceTeamOutstandingItems(binding.Base[node].Outstanding)
+		if _, exists := items[request.OutstandingID]; !exists {
+			return nil, errors.New("outstanding item does not exist")
+		}
+	}
+	if len(request.Permissions) == 0 && request.Assignees == nil {
+		return nil, errors.New("permissions or assignees are required")
+	}
+	for _, permission := range request.Permissions {
+		if !taskTraceTeamContainsMember(manifest.Members, permission.Username) {
+			return nil, errors.New("permission member does not belong to this collaboration")
+		}
+	}
+	return existing, nil
 }
 
 func TaskTraceTeamConfigurePermissions(s *xorm.Session, a web.Auth, request TaskTraceTeamPermissionsRequest) (*TaskTraceTeamStatus, error) {
@@ -870,26 +944,16 @@ func TaskTraceTeamConfigurePermissions(s *xorm.Session, a web.Auth, request Task
 	defer release()
 	var manifest TaskTraceTeamManifest
 	manifestPath := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json")
-	if err := taskTraceTeamReadManifest(manifestPath, &manifest); err != nil {
+	existing, err := taskTraceTeamReadPermissionTarget(binding, u.Username, nodeID, request, &manifest)
+	if err != nil {
 		return nil, err
 	}
-	key := taskTraceTeamPermissionKey(nodeID, request.OutstandingID)
-	existing := manifest.Permissions[key]
-	if request.OutstandingID != "" {
-		base := binding.Base[nodeID]
-		items, _ := taskTraceTeamOutstandingItems(base.Outstanding)
-		if _, ok := items[request.OutstandingID]; !ok {
-			return nil, errors.New("outstanding item does not exist")
-		}
-		if len(existing) == 0 {
-			existing = manifest.Permissions[nodeID]
-		}
+	if manifest.Permissions == nil {
+		manifest.Permissions = make(map[string][]TaskTraceTeamMemberPermission)
 	}
+	key := taskTraceTeamPermissionKey(nodeID, request.OutstandingID)
 	if len(existing) == 0 {
 		existing = taskTraceTeamNormalizePermissions(manifest.Members, manifest.Owner, nil, nil)
-	}
-	if !strings.EqualFold(binding.Owner, u.Username) && !strings.EqualFold(taskTraceTeamPermissionOwner(existing, manifest.Owner), u.Username) {
-		return nil, ErrGenericForbidden{}
 	}
 	updates := map[string]TaskTraceTeamPermissionUpdate{}
 	for _, permission := range request.Permissions {
@@ -897,9 +961,6 @@ func TaskTraceTeamConfigurePermissions(s *xorm.Session, a web.Auth, request Task
 		if username != "" {
 			updates[strings.ToLower(username)] = permission
 		}
-	}
-	if len(request.Permissions) == 0 && request.Assignees == nil {
-		return nil, errors.New("permissions or assignees are required")
 	}
 	if request.Assignees != nil {
 		if request.OutstandingID != "" {
@@ -930,7 +991,11 @@ func TaskTraceTeamConfigurePermissions(s *xorm.Session, a web.Auth, request Task
 			owner := taskTraceTeamPermissionOwner(existing, manifest.Owner)
 			assignees := taskTraceTeamPermissionAssignees(existing)
 			updatedParent := taskTraceTeamNormalizePermissions(manifest.Members, owner, assignees, taskTraceTeamApplyPermissionUpdates(existing, updates))
-			if parentNode := taskTraceTeamPermissionParent(s, binding, nodeID); parentNode != "" {
+			targetNodes, parentNodes, err := taskTraceTeamPermissionHierarchy(s, binding, nodeID)
+			if err != nil {
+				return nil, err
+			}
+			if parentNode := parentNodes[nodeID]; parentNode != "" {
 				if parentPermissions := manifest.Permissions[taskTraceTeamPermissionKey(parentNode, "")]; len(parentPermissions) > 0 {
 					updatedParent = taskTraceTeamNormalizePermissions(manifest.Members, owner, assignees, taskTraceTeamInheritPermissions(updatedParent, parentPermissions, nil))
 				}
@@ -941,7 +1006,6 @@ func TaskTraceTeamConfigurePermissions(s *xorm.Session, a web.Auth, request Task
 			// Propagate only the parent's actual changes. Existing child-only members
 			// and stronger unchanged permissions remain intact, while every child is
 			// still guaranteed at least the access currently granted by its parent.
-			targetNodes, parentNodes := taskTraceTeamPermissionHierarchy(s, binding, nodeID)
 			for _, targetNode := range targetNodes {
 				targetKey := taskTraceTeamPermissionKey(targetNode, "")
 				if targetNode != nodeID {

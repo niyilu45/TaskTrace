@@ -83,6 +83,9 @@ func (t *Task) canCreateUnderParent(s *xorm.Session, a web.Auth) (bool, error) {
 	if depth >= MaxTaskHierarchyDepth {
 		return false, ErrTaskHierarchyDepth{}
 	}
+	if err := taskTraceCheckSharedSubtaskDepth(s, parent, depth); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 

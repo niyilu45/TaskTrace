@@ -42,6 +42,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
+from itertools import permutations
 from pathlib import Path
 
 BUILD = Path(__file__).resolve().parents[1] / ".local-build"
@@ -64,8 +65,11 @@ def write_json(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
-def progress(author, body):
-    metadata = json.dumps({"id": str(uuid.uuid4()), "author": author}).encode()
+def progress(author, body, editor=None):
+    details = {"id": str(uuid.uuid4()), "author": author}
+    if editor:
+        details["editor"] = editor
+    metadata = json.dumps(details).encode()
     marker = base64.urlsafe_b64encode(metadata).decode().rstrip("=")
     return f"<h3>每日进展 · 2026-12-10</h3><p>{body}</p><!--tasktrace-team:{marker}-->"
 
@@ -180,12 +184,14 @@ log:
             self.process.terminate()
             self.process.wait(timeout=15)
 
-    def request(self, method, path, body=None, *, status=None, previous=None, content_type=None):
+    def request(self, method, path, body=None, *, status=None, previous=None, content_type=None, undo=False):
         if not content_type:
             content_type = "application/merge-patch+json" if method == "PATCH" else "application/json"
         headers = {"Content-Type": content_type}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
+        if undo:
+            headers["X-TaskTrace-Undo"] = "1"
         if previous is not None:
             headers["X-TaskTrace-Comment-SHA256"] = hashlib.sha256(previous.encode()).hexdigest()
         if body is not None and not isinstance(body, bytes):
@@ -228,12 +234,12 @@ log:
         check(len(lists) == 1, f"{self.name}: expected one checklist, found {len(lists)}")
         return lists[0]
 
-    def replace_list(self, before, after, status=200):
+    def replace_list(self, before, after, status=200, *, undo=False):
         row = self.current_list()
         check(before in row["comment"], f"{self.name}: missing text {before!r}")
         body = {"comment": row["comment"].replace(before, after)}
         return self.request(
-            "PUT", f'{self.comments}/{row["id"]}', body, previous=row["comment"], status=status
+            "PUT", f'{self.comments}/{row["id"]}', body, previous=row["comment"], status=status, undo=undo
         )
 
     def post(self, html, status=201):
@@ -494,6 +500,46 @@ def change_access(owner, member, target, writable, *, readable=True):
     write_json(path, manifest)
 
 
+def test_comment_access(server):
+    """Imported comments belong to the actual writer despite local database IDs."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, other = peers
+        owner.post("<p>Owner discussion</p>")
+        writer.post("<p>Writer discussion</p>")
+        writer.post(progress(other.name, "Correction by Bob", editor="ORG\\bob"))
+        owner.post(checklist(item("one", "Removable")))
+        exchange(*peers)
+
+        def change(peer, text, updated=None, status=None):
+            row, = [row for row in peer.rows() if text in row["comment"]]
+            body = {"comment": row["comment"].replace(text, updated)} if updated else None
+            peer.request(
+                "PUT" if body else "DELETE", f'{peer.comments}/{row["id"]}',
+                body, previous=row["comment"], status=status,
+            )
+
+        change(writer, "Owner discussion", "Overwrite", status=403)
+        change(other, "Writer discussion", status=403)
+        change(other, "Correction by Bob", status=403)
+        change(writer, "Correction by Bob", "Revised by Bob")
+        change(writer, "Writer discussion", "Written by Bob")
+        # Removing the last writable checklist entry is still a shared list operation.
+        last = writer.current_list()
+        writer.request("DELETE", f'{writer.comments}/{last["id"]}', previous=last["comment"])
+        exchange(*peers)
+        change(owner, "Written by Bob", "Updated by owner")
+        exchange(*peers)
+        for peer in peers:
+            history = peer.history()
+            for text in ("Owner discussion", "Updated by owner", "Revised by Bob"):
+                check(sum(text in row for row in history) == 1, f"{peer.name}: lost {text}")
+            check(not any(CHECKLIST in row for row in history), "last item reappeared")
+        change(owner, "Updated by owner")
+        exchange(*peers)
+        for peer in peers:
+            check(not any("Updated by owner" in row for row in peer.history()), "owner deletion lost")
+
+
 def test_item_access(server):
     with clients(server, "bob") as (owner, member):
         owner.post(checklist(item("x", "item-x"), item("y", "item-y")))
@@ -714,6 +760,46 @@ def test_conflicts(server):
             for text in ("alice-x", "bob-y", "new-alice", "new-bob"):
                 check(html.count(text) == 1, f"{peer.name}: lost or duplicated {text}")
             check("bob-x" not in html and "alice-y" not in html, "rejected values resurfaced")
+
+
+def test_multi_writer_order(server):
+    """Repeat independent writes from the same base in all six publication orders."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("one", "Entry0", "Memo0")))
+        exchange(*peers)
+        reports = set()
+        for i, order in enumerate(permutations(peers), 1):
+            title = f"Phase {i}"
+            status = "doing" if i % 2 else "hold"
+            description = f"<p>Detail {i}</p>"
+            change_task(owner, title=title)
+            change_task(writer, status=status)
+            change_task(reviewer, description=description)
+            owner.replace_list(f"Entry{i - 1}", f"Entry{i}")
+            writer.replace_list(f"Memo{i - 1}", f"Memo{i}")
+            reviewer.replace_list(f'data-progress="{(i - 1) * 10}"', f'data-progress="{i * 10}"')
+            for peer in peers:
+                report = f"report-{peer.name}-{i}"
+                reports.add(report)
+                peer.post(progress(peer.name, report))
+
+            for peer in order:
+                peer.sync()
+            for peer in reversed(order):
+                peer.sync()
+
+            for peer in peers:
+                check_task(peer, title=title, status=status, description=description)
+                html = peer.current_list()["comment"]
+                expected = (f"Entry{i}", f"Memo{i}", f'data-progress="{i * 10}"')
+                check(all(html.count(text) == 1 for text in expected), f"{peer.name}: item lost in round {i}")
+                history = peer.history()
+                for report in reports:
+                    check(
+                        sum(report in row for row in history) == 1,
+                        f"{peer.name}: missing or duplicated {report} in round {i}",
+                    )
 
 
 def test_item_parallel_fields(server):
@@ -937,6 +1023,94 @@ def test_repeated_title_conflict(server):
             check_task(peer, title=original)
 
 
+def remove_item(peer, key, *, undo=False):
+    html = peer.current_list()["comment"]
+    row, = re.findall(rf'<li [^>]*data-id="{re.escape(key)}"[^>]*>.*?</li>', html, re.S)
+    peer.replace_list(row, "", undo=undo)
+
+
+def test_removal_after_activity_cleanup(server):
+    """The activity comment may be deleted before or after the first publication."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, late = peers
+        for i, author in enumerate((owner, writer, owner, writer)):
+            key = f"remove-{i}"
+            entry = item(key, f"{key} title", "private memo")
+            if i == 0:
+                owner.post(checklist(item("keep", "Unrelated"), entry))
+            else:
+                owner.replace_list("</ul>", entry + "</ul>")
+            exchange(*peers)
+            remove_item(author, key)
+            if i >= 2:
+                author.sync()
+            activity, = [
+                row for row in author.rows()
+                if f'data-item-id="{key}"' in row["comment"]
+                and 'data-tasktrace-item-action="delete"' in row["comment"]
+            ]
+            author.request("DELETE", f'{author.comments}/{activity["id"]}', previous=activity["comment"])
+            author.stop()
+            author.start()
+            author.sync()
+            # The third client has not seen the deletion at all.
+            check(key in late.current_list()["comment"], "missing stale copy")
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check(html.count("<li ") == 1 and "Unrelated" in html, f"{peer.name}: item resurrected")
+
+
+def test_removal_and_undo(server):
+    """Undo before publication, then undo after all devices received a removal."""
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        owner.post(checklist(item("keep", "Unrelated"), item("one", "Restored", "memo")))
+        exchange(*peers)
+        for published in (False, True):
+            remove_item(writer, "one", undo=True)
+            if published:
+                exchange(*peers)
+                check("Restored" not in owner.current_list()["comment"], "removal did not publish")
+            history = writer.request("GET", "/tasktrace/undo")
+            check(history["id"] > 0, "absent undo step")
+            writer.request("POST", "/tasktrace/undo", {"id": history["id"]})
+            writer.stop()
+            writer.start()
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check(html.count("Restored") == html.count("memo") == 1, "undo lost item or note")
+            with closing(sqlite3.connect(writer.database)) as db:
+                pending = db.execute(
+                    "SELECT count(*) FROM tasktrace_team_sync_checkpoints WHERE id LIKE 'item:%'"
+                ).fetchone()[0]
+                check(pending == 0, "undo retained a stale deletion")
+
+
+def test_removal_after_writer_downgrade(server):
+    """Access changes cannot undo a deletion committed with write permission."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, late = peers
+        owner.post(checklist(item("keep", "Unrelated"), item("one", "Remove")))
+        exchange(*peers)
+        remove_item(writer, "one")
+        writer.sync()
+        change_access(owner, writer, "root/outstanding/one", False)
+        owner.sync()
+        check("Remove" not in owner.current_list()["comment"], "downgrade restored removed item")
+        late.replace_list("Remove", "Unsynced edit")
+        conflict, = late.sync(conflicts=1)["conflicts"]
+        check(conflict["field"] == "outstanding:one", "wrong delete/edit conflict")
+        check(any(not opt["value"] for opt in conflict["options"]), "missing removal choice")
+        check("Unsynced edit" in late.current_list()["comment"], "lost local edit")
+        resolve_choice(late, conflict, "")
+        exchange(*peers)
+        for peer in peers:
+            html = peer.current_list()["comment"]
+            check(html.count("<li ") == 1 and "Unrelated" in html, f"{peer.name}: late edit resurfaced")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -963,11 +1137,13 @@ def main():
         test_sqlite_writer,
         test_images_and_restart,
         test_disconnect,
+        test_comment_access,
         test_item_access,
         test_pending_access,
         test_revoked_access,
         test_notice_access,
         test_conflicts,
+        test_multi_writer_order,
         test_item_parallel_fields,
         test_item_concurrent_completion,
         test_title_conflict_persistence,
@@ -976,6 +1152,9 @@ def main():
         test_item_conflict_independent_fields,
         test_offline_title_after_resolution,
         test_repeated_title_conflict,
+        test_removal_after_activity_cleanup,
+        test_removal_and_undo,
+        test_removal_after_writer_downgrade,
     )
     for test in tests:
         print("Running", test.__name__, flush=True)

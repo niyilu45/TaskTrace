@@ -40,6 +40,9 @@ func taskTraceTeamHasOutstandingRemoval(snapshots []TaskTraceTeamSnapshot, manif
 		if !exists || taskTraceTeamFieldValue(task, field) != "" {
 			continue
 		}
+		if taskTraceItemRemovalRequested(task, snapshot, id) {
+			return true
+		}
 		for _, comment := range task.Comments {
 			if !comment.Deleted && taskTraceOutstandingDeletionActivity(comment.Body, id) {
 				return true
@@ -108,6 +111,12 @@ func taskTraceTeamFindMergeField(snapshots []TaskTraceTeamSnapshot, manifest *Ta
 		if merged, choices, ok := taskTraceMergeItemParts(candidates, node, field, base, local); ok {
 			return merged, choices, len(choices) > 0
 		}
+	}
+	// An accepted removal is independent of the original author's current
+	// access. Keep the normal three-way result, including a genuine edit
+	// versus delete conflict, even if the activity comment has been cleared.
+	if base == "" && manifest != nil && manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, node, id)] == "removed" {
+		return value, options, conflict
 	}
 	if taskTraceTeamHasOutstandingRemoval(candidates, manifest, node, id, requiredResolution) {
 		return value, options, conflict

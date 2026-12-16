@@ -55,10 +55,23 @@ func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTrace
 	for _, id := range binding.NodeTasks {
 		ids = append(ids, id)
 	}
-	if err := taskTraceHydrateLocalViews(s, a, binding, actor, state.DeviceID, ids); err != nil {
+	plan, err := taskTracePlanLocalView(s, state, binding, actor, ids, 0)
+	if err != nil {
 		return nil, err
 	}
-	if err := taskTraceShowLocalView(s, a, ids); err != nil {
+	restored, err := plan.hydrate(s, a, binding, actor, state.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	if restored != nil {
+		// Only these pruned rows were rebuilt from the destination. Keep
+		// the original fork comparison for all remaining local edits.
+		if previous == nil {
+			previous = &TaskTraceTeamSnapshot{}
+		}
+		previous = taskTraceKeepRemoteViewRows(plan.pruned.prunedNodes(), previous, restored)
+	}
+	if err := plan.show(s, a); err != nil {
 		return nil, err
 	}
 	if err := taskTraceTeamMergeBinding(s, a, state, binding, actor, previous); err != nil {

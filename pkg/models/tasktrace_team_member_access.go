@@ -5,7 +5,6 @@ package models
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -189,7 +188,7 @@ func taskTraceTeamPrepareShareMembers(s *xorm.Session, a web.Auth, request TaskT
 		}
 		root = binding.Repository
 		currentBinding = binding
-		if err := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(root, binding.ShareID), "manifest.json"), &manifest); err != nil {
+		if err := taskTraceTeamReadManagementManifest(binding, u.Username, &manifest); err != nil {
 			return nil, err
 		}
 		break
@@ -270,24 +269,8 @@ func taskTraceTeamPreparePermissionAccess(a web.Auth, request TaskTraceTeamPermi
 		return errors.New("task does not belong to this collaboration")
 	}
 	var manifest TaskTraceTeamManifest
-	if err := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json"), &manifest); err != nil {
+	if _, err := taskTraceTeamReadPermissionTarget(binding, u.Username, nodeID, request, &manifest); err != nil {
 		return err
-	}
-	existing := manifest.Permissions[taskTraceTeamPermissionKey(nodeID, request.OutstandingID)]
-	if request.OutstandingID != "" && len(existing) == 0 {
-		existing = manifest.Permissions[nodeID]
-	}
-	if !taskTraceTeamMembersEqual(binding.Owner, u.Username) && !taskTraceTeamMembersEqual(taskTraceTeamPermissionOwner(existing, manifest.Owner), u.Username) {
-		return ErrGenericForbidden{}
-	}
-	if request.OutstandingID != "" {
-		items, _ := taskTraceTeamOutstandingItems(binding.Base[nodeID].Outstanding)
-		if _, exists := items[request.OutstandingID]; !exists {
-			return errors.New("outstanding item does not exist")
-		}
-	}
-	if len(request.Permissions) == 0 && request.Assignees == nil {
-		return errors.New("permissions or assignees are required")
 	}
 	// The Windows share lives on its host. A member managing a child of an
 	// imported remote share must not try to create an SMB share for a UNC path.
@@ -296,9 +279,6 @@ func taskTraceTeamPreparePermissionAccess(a web.Auth, request TaskTraceTeamPermi
 	}
 	required := []TaskTraceTeamRepositoryMember{}
 	for _, permission := range request.Permissions {
-		if !taskTraceTeamContainsMember(manifest.Members, permission.Username) {
-			return errors.New("permission member does not belong to this collaboration")
-		}
 		if permission.Read || permission.Write {
 			access := TaskTraceTeamAccessRead
 			if permission.Write {
