@@ -17,6 +17,7 @@
 package models
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 
@@ -45,7 +46,6 @@ func TestTaskTraceTeamParagraphSafety(t *testing.T) {
 		{{base, "<p>B</p><p>A</p>"}, {base, second}},
 		{{base, "<p>B</p><p>B</p>"}, {base, second}},
 		{{base, "<p>A</p>"}, {base, second}},
-		{{base, "<p>A</p><p>B</p><p>C</p>"}, {base, second}},
 		{{base, "<ul><li>A</li></ul><p>B</p>"}, {base, second}},
 		{{base, "<p>A</p>extra<p>B</p>"}, {base, second}},
 		{{base, `<p><img src="/api/v2/tasks/1/attachments/2"/></p><p>B</p>`}, {base, second}},
@@ -53,7 +53,10 @@ func TestTaskTraceTeamParagraphSafety(t *testing.T) {
 		_, ok := taskTraceMergeParagraphs(base, changes)
 		require.False(t, ok, "ambiguous edits %#v", changes)
 	}
-	_, ok := taskTraceMergeParagraphs("<p>B</p><p>A</p>", []taskTraceParagraphEdit{{base, first}})
+	added, ok := taskTraceMergeParagraphs(base, []taskTraceParagraphEdit{{base, base + "<p>C</p>"}, {base, second}})
+	require.True(t, ok)
+	require.Equal(t, second+"<p>C</p>", added)
+	_, ok = taskTraceMergeParagraphs("<p>B</p><p>A</p>", []taskTraceParagraphEdit{{base, first}})
 	require.False(t, ok, "shared paragraphs moved")
 	require.True(t, taskTraceParagraphDeltaAccepted(base, first, both))
 	require.False(t, taskTraceParagraphDeltaAccepted(base, first, second))
@@ -71,6 +74,77 @@ func TestTaskTraceTeamParagraphSafety(t *testing.T) {
 	value, _, conflict := taskTraceTeamFindField(filtered, "root", "description", latest, "")
 	require.False(t, conflict)
 	require.Equal(t, latest, value)
+}
+
+func TestTaskTraceTeamParagraphAnchors(t *testing.T) {
+	const base = "<p>A</p><p>B</p>"
+	const published = base + "<p>Shared</p>"
+	const edited = base + "<p>Updated</p>"
+	const extra = "<p>More</p>"
+	changes := []taskTraceParagraphEdit{{base, published + extra}, {published, edited}}
+	for range 2 {
+		value, ok := taskTraceMergeParagraphs(published, changes)
+		require.True(t, ok)
+		require.Equal(t, edited+extra, value)
+		slices.Reverse(changes)
+	}
+	require.True(t, taskTraceParagraphDeltaAccepted(base, published+extra, published+extra))
+	const moved = "<p>B</p><p>A</p>"
+	value, ok := taskTraceMergeParagraphs(edited, []taskTraceParagraphEdit{{published, moved + "<p>Shared</p>"}})
+	require.True(t, ok)
+	require.Equal(t, moved+"<p>Updated</p>", value)
+	plan, ok := taskTracePlanParagraphs(edited, []taskTraceParagraphEdit{{published, moved + "<p>Shared</p>"}, {published, "<p>C</p><p>B</p><p>Shared</p>"}})
+	require.True(t, ok)
+	require.True(t, plan.disputed)
+	require.Equal(t, []string{moved + "<p>Updated</p>", "<p>C</p><p>B</p><p>Updated</p>"}, plan.choices)
+}
+
+func TestTaskTraceTeamParagraphAlternatives(t *testing.T) {
+	const base = "<p>A</p><p>B</p><p>C</p>"
+	const a = "<p>Mine</p><p>One</p><p>C</p>"
+	const b = "<p>Yours</p><p>B</p><p>Two</p>"
+	const mine = "<p>Mine</p><p>One</p><p>Two</p>"
+	const yours = "<p>Yours</p><p>One</p><p>Two</p>"
+	plan, ok := taskTracePlanParagraphs(base, []taskTraceParagraphEdit{{base, a}, {base, b}})
+	require.True(t, ok)
+	require.True(t, plan.disputed)
+	require.False(t, plan.sharedChoice)
+	require.Equal(t, "<p>A</p><p>One</p><p>Two</p>", plan.base)
+	require.Equal(t, []string{mine, yours}, plan.choices)
+	plan, ok = taskTracePlanParagraphs(a, []taskTraceParagraphEdit{{base, b}})
+	require.True(t, ok)
+	require.True(t, plan.sharedChoice)
+	require.Equal(t, mine, plan.base)
+	require.Equal(t, []string{yours}, plan.choices)
+	plan, ok = taskTracePlanParagraphs(base, []taskTraceParagraphEdit{{base, "<p>A</p><p>C</p>"}, {base, "<p>A</p><p>Edited</p><p>Two</p>"}})
+	require.True(t, ok)
+	require.True(t, plan.disputed)
+	require.Equal(t, []string{"<p>A</p><p>Two</p>", "<p>A</p><p>Edited</p><p>Two</p>"}, plan.choices)
+}
+
+func TestTaskTraceTeamParagraphGaps(t *testing.T) {
+	const original = "<p>A</p><p>B</p><p>C</p>"
+	const one = "<p>1</p><p>2</p>"
+	const two = "<p>3</p>"
+	for _, tc := range []struct{ name, first, second, want string }{
+		{"different endings", original + one, original + two, original + one + two},
+		{"replay", original + one, original + one, original + one},
+		{"middle insertion", "<p>A</p>" + one + "<p>B</p><p>C</p>", "<p>A</p><p>New</p><p>C</p>", "<p>A</p>" + one + "<p>New</p><p>C</p>"},
+		{"independent removal", "<p>A</p><p>C</p>", "<p>New</p><p>B</p><p>C</p>", "<p>New</p><p>C</p>"},
+		{"inline picture", original + `<p><img src="tasktrace-team-attachment:pic"/></p>`, one + original, one + original + `<p><img src="tasktrace-team-attachment:pic"/></p>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pair := range [][2]string{{tc.first, tc.second}, {tc.second, tc.first}} {
+				value, ok := taskTraceMergeParagraphs(original, []taskTraceParagraphEdit{{original, pair[0]}, {original, pair[1]}})
+				require.True(t, ok)
+				require.Equal(t, tc.want, value)
+			}
+		})
+	}
+	require.True(t, taskTraceParagraphDeltaAccepted(original, original+one, original+two+one))
+	require.False(t, taskTraceParagraphDeltaAccepted(original, original+one, original+two))
+	_, ok := taskTraceMergeParagraphs(original, []taskTraceParagraphEdit{{original, original + one}, {original, original + "<p>2</p><p>4</p>"}})
+	require.False(t, ok, "partially overlapping groups are not independent")
 }
 
 func TestTaskTraceTeamLegacyParagraphBaseline(t *testing.T) {
@@ -224,7 +298,7 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 	t.Run("IndependentNote", func(t *testing.T) {
 		local := peer("B", "New")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
 		require.Contains(t, binding.Base["root"].Outstanding, "Unrelated")
 		value, _, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, reviewed.Value, "", local.Tasks[0])
 		require.False(t, conflict)
@@ -233,7 +307,7 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 	t.Run("CompetingNote", func(t *testing.T) {
 		local := peer("B", "My note")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
 		_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, canonical("A", "Their note"), "", local.Tasks[0])
 		require.True(t, conflict)
 		var options []string
@@ -245,7 +319,7 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 	t.Run("RevertedTitle", func(t *testing.T) {
 		local := peer("Original", "Old")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
 		_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, reviewed.Value, "", local.Tasks[0])
 		require.True(t, conflict)
 		require.Len(t, choices, 2)
@@ -254,19 +328,19 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 		local := peer("B", "New")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
 		unseen := peer("Unreviewed", "Old")
-		require.False(t, reviewed.pendingItemEdit(binding, &unseen, local))
-		require.False(t, reviewed.pendingItemEdit(binding, nil, local))
-		require.False(t, reviewed.pendingItemEdit(binding, &previous, previous))
+		require.False(t, reviewed.pendingContentEdit(binding, &unseen, local))
+		require.False(t, reviewed.pendingContentEdit(binding, nil, local))
+		require.False(t, reviewed.pendingContentEdit(binding, &previous, previous))
 		require.True(t, reviewed.unseenEdit(local))
 		require.Equal(t, list("Original", "Old"), binding.Base["root"].Outstanding)
 	})
 	t.Run("DeletionAndOldDecisionKeepTheirOriginalBase", func(t *testing.T) {
 		local := peer("", "")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingItemEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
 		legacy := reviewed
 		legacy.Compared = nil
-		require.True(t, legacy.pendingItemEdit(binding, &previous, peer("B", "New")))
+		require.True(t, legacy.pendingContentEdit(binding, &previous, peer("B", "New")))
 		require.Equal(t, list("Original", "Old"), binding.Base["root"].Outstanding)
 	})
 }

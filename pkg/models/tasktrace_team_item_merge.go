@@ -136,15 +136,28 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 	}
 	if disputed[itemNote] && hasNoteBases {
 		var changes []taskTraceParagraphEdit
-		for _, change := range edits {
+		var writers []int
+		for i, change := range edits {
 			before, after := change.before.fields[itemNote], change.after.fields[itemNote]
 			if before != after && after != shared.fields[itemNote] {
 				changes = append(changes, taskTraceParagraphEdit{before, after})
+				writers = append(writers, i)
 			}
 		}
-		if result, ok := taskTraceMergeParagraphs(shared.fields[itemNote], changes); ok {
-			merged.fields[itemNote] = result
-			disputed[itemNote], concurrent[itemNote] = false, false
+		if plan, ok := taskTracePlanParagraphs(shared.fields[itemNote], changes); ok {
+			shared.fields[itemNote], merged.fields[itemNote] = plan.base, plan.base
+			disputed[itemNote], concurrent[itemNote] = plan.disputed, plan.sharedChoice
+			if plan.disputed {
+				// A title choice must carry the combined note even when
+				// this writer made no competing note change.
+				for i := range edits {
+					edits[i].before.fields[itemNote] = plan.base
+					edits[i].after.fields[itemNote] = plan.base
+				}
+				for i, choice := range plan.choices {
+					edits[writers[i]].after.fields[itemNote] = choice
+				}
+			}
 		}
 	}
 	if !slices.Contains(disputed[:], true) {
@@ -225,10 +238,11 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 // A device may keep editing a losing version before receiving a decision.
 // Its original baseline describes edits made both before and after the review.
 // Use the exact version that this device published and the reviewer saw as the
-// baseline for the outstanding item only. The regular three-way merge then
-// keeps later changes to independent fields and flags fresh competing edits.
-func (record taskTraceTeamResolutionRecord) pendingItemEdit(binding *TaskTraceTeamBinding, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot) bool {
-	if previous == nil || !strings.HasPrefix(record.Field, "outstanding:") {
+// baseline only for this field. Never infer a reviewed description from a
+// legacy decision that has no receipt for this exact device.
+func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTraceTeamBinding, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot) bool {
+	description := record.Field == "description" && len(record.ReviewedDevices) > 0 && len(record.Compared) > 0
+	if previous == nil || (!description && !strings.HasPrefix(record.Field, "outstanding:")) {
 		return false
 	}
 	node, field := record.NodeID, record.Field
@@ -262,7 +276,7 @@ func (record taskTraceTeamResolutionRecord) pendingItemEdit(binding *TaskTraceTe
 	if !record.reviewed(*previous, old, prior) {
 		return false
 	}
-	if edited != "" {
+	if description || edited != "" {
 		taskTraceTeamSetBaseValue(&base, field, prior)
 		binding.Base[node] = base
 	}

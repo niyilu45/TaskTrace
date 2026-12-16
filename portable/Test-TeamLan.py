@@ -891,6 +891,49 @@ def add_other_share(owner, member):
     return other, received["root_task_id"], folder
 
 
+def test_delete_pending_lock(server):
+    """A lock awaiting its last Windows handle must not cause a permissions error."""
+    from ctypes import wintypes as win
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (
+        win.LPCWSTR, win.DWORD, win.DWORD, win.LPVOID, win.DWORD, win.DWORD, win.HANDLE
+    )
+    kernel.CreateFileW.restype = win.HANDLE
+    kernel.SetFileInformationByHandle.argtypes = (win.HANDLE, win.DWORD, win.LPVOID, win.DWORD)
+    kernel.SetFileInformationByHandle.restype = win.BOOL
+    kernel.CloseHandle.argtypes = (win.HANDLE,)
+    invalid = win.HANDLE(-1).value
+
+    with clients(server, "bob") as (owner, member):
+        change_task(owner, title="After lock release")
+        owner.sync()
+        lock = owner.folder / ".tasktrace-write.lock"
+        check(BUILD in lock.resolve().parents, "lock is outside the test folder")
+        with lock.open("x", encoding="ascii", newline="\n") as output:
+            output.write(f"{uuid.uuid4()}\n{time.time_ns()}\n")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # OPEN_EXISTING, DELETE | GENERIC_READ, and allow read/write/delete sharing.
+            handle = kernel.CreateFileW(str(lock), 0x80010000, 7, None, 3, 0x80, None)
+            if handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                # FileDispositionInfo requests classic delete-on-close, without POSIX semantics.
+                pending = win.BOOL(1)
+                if not kernel.SetFileInformationByHandle(handle, 4, ctypes.byref(pending), ctypes.sizeof(pending)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                attempt = pool.submit(member.sync)
+                time.sleep(0.30)
+                early = attempt.done()
+            finally:
+                kernel.CloseHandle(handle)
+            attempt.result(timeout=15)
+            check(not early, "sync returned before the delete-pending lock was released")
+            title = member.request("GET", f"/tasks/{member.task_id}")["title"]
+            check(title == "After lock release", "sync did not pull changes after lock release")
+
+
 def test_busy_share_retry(server):
     """Attempt every available share and wait for only busy shares outside SQLite."""
     with clients(server, "bob") as (owner, member):
@@ -3607,6 +3650,211 @@ def test_conflicts(server):
             check("bob-x" not in html and "alice-y" not in html, "rejected values resurfaced")
 
 
+def test_partial_append_overlap(server):
+    """An offline draft repeats an already published paragraph before a new one."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        original = "<p>Original</p><p>Detail</p>"
+        published = original + "<p>Same</p>"
+        later = published + "<p>Extra</p>"
+        change_task(owner, description=original)
+        owner.post(checklist(item("entry", "Heading", "Original</p><p>Detail")))
+        exchange(*peers)
+        change_task(owner, description=published)
+        owner.replace_list(original, published)
+        owner.sync()
+        reviewer.sync()
+        change_task(writer, description=later)
+        writer.replace_list(original, later)
+        writer.sync()
+        exchange(*reversed(peers))
+        for peer in peers:
+            check_task(peer, description=later)
+            entry, = task_entries(peer, peer.task_id)
+            check(later in entry and entry.count("Same") == 1, f"{peer.name}: repeated shared text")
+
+
+def test_description_after_review(server):
+    """A later edit on an offline device must not reopen its reviewed change."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        original = "<p>Original</p><p>Middle</p><p>End</p>"
+        change_task(owner, description=original)
+        exchange(*peers)
+        left = original.replace("Original", "Selected")
+        right = original.replace("Original", "Other")
+        change_task(owner, description=left)
+        change_task(writer, description=right)
+        owner.sync()
+        writer.sync(conflicts=1)
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        addition = "<p>New after the review started</p>"
+        change_task(writer, description=right + addition)
+        resolve_choice(reviewer, conflict, left)
+        writer.stop()
+        writer.start()
+        writer.sync()
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, description=left + addition)
+
+
+def test_parallel_shared_photos(server):
+    """Image ids may coincide on different PCs. Keep each paragraph with its own photo."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        base = "<p>Overview</p><p>Detail</p>"
+        photos = {owner.name: pixel((1, 110, 51)), writer.name: pixel((1, 40, 87))}
+        change_task(owner, description=base)
+        owner.post(checklist(item("entry", "Heading", "Overview</p><p>Detail")))
+        exchange(*peers)
+        for peer in (owner, writer):
+            addition = f"<p>Added-{peer.name}{peer.upload(photos[peer.name])}</p>"
+            change_task(peer, description=base + addition)
+            peer.replace_list(base, base + addition)
+        change_task(reviewer, description=base.replace("Overview", "Revised"))
+        reviewer.replace_list("Overview", "Revised")
+        for peer in peers:
+            peer.sync()
+        exchange(*reversed(peers))
+        for cycle in range(2):
+            exchange(*peers)
+            for peer in peers:
+                entry, = task_entries(peer, peer.task_id)
+                for body in (entry, peer.request("GET", f"/tasks/{peer.task_id}")["description"]):
+                    check("Revised" in body and "Overview" not in body, f"{peer.name}: reverted opening")
+                    check(body.count("<img") == 2, f"{peer.name}: wrong image count")
+                    for author, content in photos.items():
+                        picture, = re.findall(f"Added-{author}(<img[^>]*>)", body)
+                        peer.check_image(picture, content)
+            if not cycle:
+                reviewer.stop()
+                reviewer.start()
+
+
+def test_append_at_same_boundary(server):
+    """Concurrently appended paragraphs must not hide each other or be replayed."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        base = "<p>Original</p>"
+        change_task(owner, description=base)
+        owner.post(checklist(item("entry", "Heading", "Original")))
+        exchange(*peers)
+        for peer in peers:
+            draft = base + f"<p>Added-{peer.name}</p>"
+            change_task(peer, description=draft)
+            peer.replace_list(base, draft)
+        exchange(*peers)
+        exchange(*reversed(peers))
+        for peer in peers:
+            entry, = task_entries(peer, peer.task_id)
+            for body in (entry, peer.request("GET", f"/tasks/{peer.task_id}")["description"]):
+                for person in peers:
+                    check(body.count(f"Added-{person.name}") == 1, f"{peer.name}: missing/duplicated append")
+
+
+def test_appended_shared_paragraphs(server):
+    """Changes to the original, a prefix and a suffix must each survive a later sync."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        base = "<p>A</p><p>B</p><p>C</p>"
+        change_task(owner, description=base)
+        owner.post(checklist(item("x", "Check", "placeholder").replace("<p>placeholder</p>", base)))
+        exchange(*peers)
+        middle = "<p>B</p>"
+        for n, order in enumerate(permutations(peers)):
+            lead, tail = f"<p>Intro{n}</p>", f"<p>More{n}</p>"
+            revised = base.replace(middle, f"<p>B{n}</p>")
+            middle = f"<p>B{n}</p>"
+            for peer, draft in zip(peers, (lead + base, base + tail, revised)):
+                change_task(peer, description=draft)
+                peer.replace_list(base, draft)
+            for peer in order:
+                peer.sync()
+            exchange(*reversed(order))
+            base = lead + revised + tail
+            for peer in peers:
+                check_task(peer, description=base)
+                check(peer.current_list()["comment"].count(base) == 1, f"{peer.name}: wrong note after independent insertions")
+
+
+def test_overlapping_shared_paragraphs(server):
+    """A choice about one paragraph must retain both authors' independent changes."""
+    for owner_first in (True, False):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            base = "<p>Opening</p><p>Old-left</p><p>Unchanged</p><p>Old-right</p>"
+            change_task(owner, description=base)
+            note = item("entry", "Heading", "placeholder").replace("<p>placeholder</p>", base)
+            owner.post(checklist(note, item("keep", "Neighbor")))
+            exchange(*peers)
+
+            for peer, side in ((owner, "left"), (writer, "right")):
+                draft = base.replace("Opening", "Choice-" + side).replace("Old-" + side, "New-" + side)
+                change_task(peer, description=draft)
+                peer.replace_list(base, draft)
+            first, second = (owner, writer) if owner_first else (writer, owner)
+            first.sync()
+            second.sync(conflicts=2)
+            conflicts = reviewer.sync(conflicts=2)["conflicts"]
+            expected = {"description": "left", "outstanding:entry": "right"}
+            check({c["field"] for c in conflicts} == set(expected), "unexpected paragraph conflicts")
+            choices = []
+            for conflict in conflicts:
+                side = expected[conflict["field"]]
+                options = [o["value"] for o in conflict["options"]]
+                check(len(options) == 2 and all(sum("Choice-" + s in v for v in options) == 1
+                                              for s in ("left", "right")), "missing competing paragraph")
+                selected, = [v for v in options if "Choice-" + side in v]
+                choices.append(dict(conflict_id=conflict["id"], value=selected))
+            result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+            check(not result["conflicts"], "combined review left unresolved choices")
+
+            merged = base.replace("Old-", "New-")
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    check_task(peer, description=merged.replace("Opening", "Choice-left"))
+                    entry, = task_entries(peer, peer.task_id)
+                    check(merged.replace("Opening", "Choice-right") in entry,
+                          f"{peer.name}: independent note paragraph lost after review: {entry}")
+                    check("Neighbor" in peer.current_list()["comment"], "unrelated item lost")
+            for conflict in conflicts:
+                for option in conflict["options"]:
+                    check(all(k in option["value"] for k in ("New-left", "New-right", "Unchanged")),
+                          f'{conflict["field"]}: preview omitted an independent paragraph')
+
+
+def test_append_during_title_review(server):
+    """Choosing an item title preserves contributions made before and during review."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(item("entry", "Heading", "Old-A</p><p>Old-B")))
+        exchange(*peers)
+        for peer, letter in ((owner, "A"), (writer, "B")):
+            peer.replace_list("Heading", "Title-" + letter)
+            peer.replace_list("Old-" + letter, "New-" + letter)
+            peer.sync(conflicts=int(peer is writer))
+        reviewer.replace_list('data-progress="0"', 'data-progress="80"')
+        first, = reviewer.sync(conflicts=1)["conflicts"]
+        check(all("New-A" in option["value"] and "New-B" in option["value"] for option in first["options"]),
+              "an independent edit was missing before the append")
+        reviewer.replace_list("</aside>", "<p>Added</p></aside>")
+        updated, = reviewer.sync(conflicts=1)["conflicts"]
+        values = [updated["base"], *[v["value"] for v in updated["options"]]]
+        expected = ("New-A", "New-B", "Added", 'data-progress="80"')
+        check(all(all(v.count(t) == 1 for t in expected) for v in values), "choice rolled back an independent edit")
+        resolve_choice(reviewer, updated, next(v for v in values if "Title-A" in v))
+        reviewer.stop()
+        reviewer.start()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html, = task_entries(peer, peer.task_id)
+                check(all(html.count(t) == 1 for t in (*expected, "Title-A")),
+                      f"{peer.name}: lost an independent edit after the title decision")
+
+
 def test_independent_shared_paragraphs(server):
     """Edits to separate paragraphs have independent values even on the same task."""
     with clients(server, "bob", "carol") as peers:
@@ -4205,6 +4453,7 @@ def main():
         test_reconnect_twice_same_route,
         test_overlapping_share_notifications,
         test_busy_share_retry,
+        test_delete_pending_lock,
         test_share_personal_subtree,
         test_share_move_boundaries,
         test_subtree_undo_preserves_deleted_comments,
@@ -4270,6 +4519,13 @@ def main():
         test_conflicts,
         test_multi_writer_order,
         test_independent_shared_paragraphs,
+        test_appended_shared_paragraphs,
+        test_append_at_same_boundary,
+        test_parallel_shared_photos,
+        test_description_after_review,
+        test_partial_append_overlap,
+        test_overlapping_shared_paragraphs,
+        test_append_during_title_review,
         test_item_parallel_fields,
         test_item_concurrent_completion,
         test_stale_resolution,

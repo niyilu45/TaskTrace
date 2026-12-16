@@ -378,60 +378,102 @@ func taskTraceTeamAcquireShareLock(binding *TaskTraceTeamBinding) (func(), error
 	return taskTraceTeamAcquireShareLockWithin(binding, taskTraceTeamLockWait)
 }
 
+const taskTraceLockRetryLimit = 3
+
 func taskTraceTeamAcquireShareLockWithin(binding *TaskTraceTeamBinding, wait time.Duration) (func(), error) {
 	path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), ".tasktrace-write.lock")
 	deadline := time.Now().Add(wait)
+	retries := 0
 	for {
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
-			token := uuid.NewString()
-			_, _ = fmt.Fprintf(file, "%s\n%d\n", token, time.Now().UTC().UnixNano())
-			_ = file.Sync()
-			stop := make(chan struct{})
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				ticker := time.NewTicker(taskTraceTeamLockHeartbeat)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-ticker.C:
-						content, readErr := os.ReadFile(path)
-						if readErr != nil || !strings.HasPrefix(string(content), token+"\n") {
-							return
-						}
-						now := time.Now()
-						_ = os.Chtimes(path, now, now)
-					case <-stop:
-						return
-					}
-				}
-			}()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					close(stop)
-					<-done
-					_ = file.Close()
-					content, readErr := os.ReadFile(path)
-					if readErr == nil && strings.HasPrefix(string(content), token+"\n") {
-						_ = os.Remove(path)
-					}
-				})
-			}, nil
+			return taskTraceTeamStartShareLock(file)
 		}
+		delay := 50 * time.Millisecond
 		if !os.IsExist(err) {
-			return nil, err
-		}
-		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > taskTraceTeamLockStaleAfter {
-			if removeErr := os.Remove(path); removeErr == nil || os.IsNotExist(removeErr) {
-				continue
+			// A Windows file marked for deletion can still reject CREATE_NEW
+			// until the last handle closes. Preserve persistent access errors.
+			if !taskTraceTeamTransientFileError(err) || retries >= taskTraceLockRetryLimit || !time.Now().Before(deadline) {
+				return nil, err
+			}
+			delay <<= retries
+			retries++
+		} else {
+			if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > taskTraceTeamLockStaleAfter {
+				if removeErr := os.Remove(path); removeErr == nil || os.IsNotExist(removeErr) {
+					continue
+				}
+			}
+			if !time.Now().Before(deadline) {
+				return nil, errTaskTraceShareBusy
 			}
 		}
-		if time.Now().After(deadline) {
-			return nil, errTaskTraceShareBusy
+		time.Sleep(min(delay, time.Until(deadline)))
+	}
+}
+
+func taskTraceTeamStartShareLock(file *os.File) (func(), error) {
+	path, token := file.Name(), uuid.NewString()
+	_, err := fmt.Fprintf(file, "%s\n%d\n", token, time.Now().UTC().UnixNano())
+	if err == nil {
+		err = file.Sync()
+	}
+	if err != nil {
+		// A partial token cannot prove ownership. Match the file identity
+		// before cleaning up a failed initialization.
+		created, statErr := file.Stat()
+		_ = file.Close()
+		if current, readErr := os.Stat(path); statErr == nil && readErr == nil && os.SameFile(created, current) {
+			_ = os.Remove(path)
 		}
-		time.Sleep(50 * time.Millisecond)
+		return nil, err
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(taskTraceTeamLockHeartbeat)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				content, readErr := os.ReadFile(path)
+				if taskTraceTeamTransientFileError(readErr) {
+					continue
+				}
+				if readErr != nil || !strings.HasPrefix(string(content), token+"\n") {
+					return
+				}
+				now := time.Now()
+				_ = os.Chtimes(path, now, now)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		close(stop)
+		<-done
+		_ = file.Close()
+		taskTraceTeamReleaseShareLock(path, token)
+	}), nil
+}
+
+// Another reader can momentarily deny deletion on Windows. Check the token
+// again on every retry so a replacement lock belongs only to its new writer.
+func taskTraceTeamReleaseShareLock(path, token string) {
+	for attempt := 0; ; attempt++ {
+		content, err := os.ReadFile(path)
+		if err == nil {
+			if !strings.HasPrefix(string(content), token+"\n") {
+				return
+			}
+			err = os.Remove(path)
+		}
+		if attempt >= taskTraceLockRetryLimit || !taskTraceTeamTransientFileError(err) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond << attempt)
 	}
 }
 
@@ -1910,6 +1952,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	baseValue := taskTraceTeamCanonicalFieldValue(baseTask, field, base)
 	key := node + ":" + field
 	var paragraphs []taskTraceParagraphEdit
+	var paragraphAuthors []string
 	concurrentWithCanonical := false
 	for _, snapshot := range snapshots {
 		if requiredResolution != "" && snapshot.ResolutionAcks[key] != requiredResolution {
@@ -1948,6 +1991,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 					before = ""
 				}
 				paragraphs = append(paragraphs, taskTraceParagraphEdit{before, canonical})
+				paragraphAuthors = append(paragraphAuthors, snapshot.Actor)
 			}
 			if values[canonical] == nil {
 				// Distinct computers can assign the very same numeric URL to
@@ -1972,8 +2016,26 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 			return grouped.value, nil, false
 		}
 	}
-	if merged, ok := taskTraceMergeParagraphs(baseValue, paragraphs); ok {
-		return merged, nil, false
+	if plan, ok := taskTracePlanParagraphs(baseValue, paragraphs); ok {
+		if !plan.disputed {
+			return plan.base, nil, false
+		}
+		// Present alternatives for the disputed paragraphs only. Selecting
+		// the shared version must also preserve independent contributions.
+		projected := map[string]*fieldValue{}
+		for i, choice := range plan.choices {
+			if choice == plan.base {
+				continue
+			}
+			if projected[choice] == nil {
+				projected[choice] = &fieldValue{value: choice}
+			}
+			projected[choice].actors = append(projected[choice].actors, paragraphAuthors[i])
+		}
+		if len(projected) > 1 || (len(projected) > 0 && plan.sharedChoice) {
+			base, baseValue = plan.base, plan.base
+			values, concurrentWithCanonical = projected, plan.sharedChoice
+		}
 	}
 	if concurrentWithCanonical {
 		values[baseValue] = &fieldValue{value: base, actors: []string{taskTraceTeamSharedVersion}}
@@ -2188,13 +2250,13 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 				binding.ResolutionAcks[key] = record.ID
 				continue
 			}
-			pendingItem := record.pendingItemEdit(binding, previous, before)
-			if pendingItem {
+			pendingEdit := record.pendingContentEdit(binding, previous, before)
+			if pendingEdit && record.Field != "description" {
 				if err := record.rebasePendingMove(s, binding, previous, before); err != nil {
 					return err
 				}
 			}
-			if pendingItem || record.unseenEdit(before) {
+			if pendingEdit || record.unseenEdit(before) {
 				// Submit the remaining local changes to the normal merge.
 				// Acknowledging the decision must not discard them.
 				binding.ResolutionAcks[key] = record.ID

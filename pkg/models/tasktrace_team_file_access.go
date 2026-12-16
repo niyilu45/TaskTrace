@@ -59,6 +59,13 @@ func taskTraceTeamReadFile(path string) ([]byte, error) {
 	}
 }
 
+// ERROR_ACCESS_DENIED can also indicate pending deletion. Only use this
+// classification for bounded retries of file replacement and lock operations.
+func taskTraceTeamTransientFileError(err error) bool {
+	return runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(5)) ||
+		errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33)))
+}
+
 // A Windows reader can allow concurrent reads but deny replacement of the
 // destination until it closes. Retry the same fully written file, never
 // delete the previous copy or expose a partially written replacement.
@@ -67,11 +74,7 @@ func taskTraceTeamReplaceFile(temp, destination string) error {
 	delays := [...]time.Duration{20, 40, 80, 160}
 	for attempt := 0; ; attempt++ {
 		err := os.Rename(temp, destination)
-		if err == nil || runtime.GOOS != "windows" || attempt == len(delays) {
-			return err
-		}
-		// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
-		if !errors.Is(err, syscall.Errno(5)) && !errors.Is(err, syscall.Errno(32)) && !errors.Is(err, syscall.Errno(33)) {
+		if attempt == len(delays) || !taskTraceTeamTransientFileError(err) {
 			return err
 		}
 		time.Sleep(delays[attempt] * time.Millisecond)

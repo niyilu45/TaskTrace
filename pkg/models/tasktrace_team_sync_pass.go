@@ -35,8 +35,29 @@ var errTaskTraceShareBusy = errors.New("another computer is updating this collab
 // Each pass attempts all ready shares once. Select by share ID because another
 // request can move, reimport or remove a binding while waiting for a writer.
 type taskTraceSyncPass struct {
-	selected map[string]bool
-	waiting  map[string]bool
+	selected  map[string]bool
+	waiting   map[string]bool
+	transient map[string]int
+}
+
+// Queue retries outside the transaction. A genuine access failure on one
+// share must not exhaust the retry budget for another or block all shares
+// until the full busy-lock deadline.
+func (pass *taskTraceSyncPass) deferLock(shareID string, err error) bool {
+	if pass == nil || pass.waiting == nil || err == nil {
+		return false
+	}
+	if !errors.Is(err, errTaskTraceShareBusy) {
+		if !taskTraceTeamTransientFileError(err) || pass.transient[shareID] >= taskTraceLockRetryLimit {
+			return false
+		}
+		if pass.transient == nil {
+			pass.transient = make(map[string]int)
+		}
+		pass.transient[shareID]++
+	}
+	pass.waiting[shareID] = true
+	return true
 }
 
 func (pass *taskTraceSyncPass) acquire(s *xorm.Session, binding *TaskTraceTeamBinding, started bool) (func(), error) {
@@ -47,8 +68,7 @@ func (pass *taskTraceSyncPass) acquire(s *xorm.Session, binding *TaskTraceTeamBi
 		wait = 0
 	}
 	release, err := taskTraceTeamAcquireShareLockWithin(binding, wait)
-	if errors.Is(err, errTaskTraceShareBusy) && pass != nil && pass.waiting != nil {
-		pass.waiting[binding.ShareID] = true
+	if pass.deferLock(binding.ShareID, err) {
 		return nil, nil
 	}
 	return release, err

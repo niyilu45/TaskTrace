@@ -25,58 +25,273 @@ type taskTraceParagraphEdit struct {
 	before, after string
 }
 
-// A description or a note uses explicit conflict choices. Only combine
-// updates to distinct paragraphs with known baselines. Do not guess how to
-// align repeated/moved blocks, insertions, deletions, or complex documents.
-func taskTraceMergeParagraphs(shared string, changes []taskTraceParagraphEdit) (string, bool) {
-	if len(changes) == 0 || strings.Count(shared, "</p>") < 2 {
-		return "", false
+// Compare canonical, complete paragraphs. A document has a slot for each
+// existing paragraph and a gap before, between and after them. An insertion
+// does not change the identity of the following paragraphs. Ambiguous moves,
+// repeated blocks and mixed replacement/resize spans require manual review.
+type taskTraceParagraphLayout struct {
+	original           []string
+	positions          map[string]int
+	aligned            map[string][]string
+	moveStart, moveEnd int
+}
+
+func (layout *taskTraceParagraphLayout) align(body string) []string {
+	if cached := layout.aligned[body]; cached != nil {
+		return cached
 	}
-	positions := map[string]int{}
-	parse := func(body string) []string {
-		if strings.Contains(body, "/attachments/") {
+	if body == "" || strings.Contains(body, "/attachments/") {
+		return nil
+	}
+	blocks, ok := taskTraceDiscussionBlocks(body)
+	if !ok || strings.Join(blocks, "") != body {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, block := range blocks {
+		if seen[block] || (!strings.HasPrefix(block, "<p>") && !strings.HasPrefix(block, "<p ")) {
 			return nil
 		}
-		blocks, ok := taskTraceDiscussionBlocks(body)
-		if !ok || strings.Join(blocks, "") != body {
+		seen[block] = true
+	}
+	if layout.original == nil {
+		layout.original = blocks
+	}
+	slots := make([]string, 2*len(layout.original)+1)
+	for i, block := range layout.original {
+		slots[2*i+1] = block
+	}
+	for _, edit := range taskTraceSplitBlockChanges(nil, layout.original, blocks, 0) {
+		removed := edit.end - edit.start
+		switch {
+		case removed == 0:
+			slots[2*edit.start] = strings.Join(edit.replacement, "")
+		case len(edit.replacement) == 0:
+			for i := edit.start; i < edit.end; i++ {
+				slots[2*i+1] = ""
+			}
+		case removed == len(edit.replacement):
+			for i, block := range edit.replacement {
+				slots[2*(edit.start+i)+1] = block
+			}
+		default:
 			return nil
 		}
-		for i, block := range blocks {
-			if !strings.HasPrefix(block, "<p>") && !strings.HasPrefix(block, "<p ") {
+	}
+	// A known block moving between two fixed positions makes that entire
+	// range indivisible. Moves into or out of a gap are ambiguous.
+	index := 0
+	for slot, content := range slots {
+		for content != "" {
+			if index >= len(blocks) || !strings.HasPrefix(content, blocks[index]) {
 				return nil
 			}
-			if index, known := positions[block]; known && index != i {
-				return nil
+			block := blocks[index]
+			if pos, known := layout.positions[block]; known && pos != slot {
+				if pos%2 == 0 || slot%2 == 0 {
+					return nil
+				}
+				if layout.moveStart == 0 {
+					layout.moveStart = pos
+				}
+				layout.moveStart = min(layout.moveStart, pos, slot)
+				layout.moveEnd = max(layout.moveEnd, pos, slot)
 			}
-			positions[block] = i
+			layout.positions[block] = slot
+			content = content[len(block):]
+			index++
 		}
-		return blocks
 	}
-	current := parse(shared)
-	if len(current) < 2 {
-		return "", false
+	if index != len(blocks) {
+		return nil
 	}
-	merged := slices.Clone(current)
-	proposed := make([]bool, len(current))
+	layout.aligned[body] = slots
+	return slots
+}
+
+// Treat a reordered range as one unit. Competing edits to that range must
+// travel together; changes outside it still belong in every alternative.
+func (layout *taskTraceParagraphLayout) groupMoves() {
+	if layout.moveStart == 0 {
+		return
+	}
+	for _, slots := range layout.aligned {
+		span := slots[layout.moveStart : layout.moveEnd+1]
+		span[0] = strings.Join(span, "")
+		clear(span[1:])
+	}
+}
+
+// Multiple writers can insert at the same boundary. Preserve the published
+// sequence, and recognize it inside a longer draft before adding new text.
+// Never join a deletion with an insertion or guess about a partial overlap.
+func (layout *taskTraceParagraphLayout) joinInsertions(slot int, published string, changes []taskTraceParagraphEdit) (string, bool) {
+	var prefixes, suffixes []string
+	current := published
 	for _, change := range changes {
-		before, after := parse(change.before), parse(change.after)
-		if len(before) != len(current) || len(after) != len(current) {
+		before, after := layout.aligned[change.before][slot], layout.aligned[change.after][slot]
+		if before == after {
+			continue
+		}
+		if after == "" {
 			return "", false
 		}
+		if before != "" {
+			// A peer that already saw the new paragraphs may have edited
+			// them while another writer was appending text to an older copy.
+			if before != published || (current != published && current != after) {
+				return "", false
+			}
+			current = after
+			continue
+		}
+		if strings.Contains(published, after) {
+			continue
+		}
+		if published != "" {
+			if prefix, suffix, ok := strings.Cut(after, published); ok {
+				prefixes = append(prefixes, prefix)
+				suffixes = append(suffixes, suffix)
+				continue
+			}
+		}
+		suffixes = append(suffixes, after)
+	}
+	slices.Sort(prefixes)
+	slices.Sort(suffixes)
+	result := strings.Join(slices.Compact(prefixes), "") + current + strings.Join(slices.Compact(suffixes), "")
+	blocks, ok := taskTraceDiscussionBlocks(result)
+	if !ok {
+		return "", false
+	}
+	seen := map[string]bool{}
+	for _, block := range blocks {
+		if seen[block] {
+			return "", false
+		}
+		seen[block] = true
+	}
+	return result, true
+}
+
+type taskTraceParagraphPlan struct {
+	base string
+	// For each writer, include the same independent edits in their choice.
+	choices                []string
+	disputed, sharedChoice bool
+}
+
+func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *taskTraceParagraphLayout {
+	if len(changes) == 0 || !strings.Contains(shared, "</p>") {
+		return nil
+	}
+	// Use a deterministic original, including when different writers missed
+	// different rounds of synchronization. Each edit still uses its own base.
+	original := changes[0].before
+	for _, change := range changes[1:] {
+		if len(change.before) < len(original) || (len(change.before) == len(original) && change.before < original) {
+			original = change.before
+		}
+	}
+	layout := taskTraceParagraphLayout{positions: map[string]int{}, aligned: map[string][]string{}}
+	if layout.align(original) == nil {
+		return nil
+	}
+	if layout.align(shared) == nil {
+		return nil
+	}
+	for _, change := range changes {
+		if layout.align(change.before) == nil || layout.align(change.after) == nil {
+			return nil
+		}
+	}
+	layout.groupMoves()
+	return &layout
+}
+
+// Compare every writer to their own original and to the same published
+// state, independently of the order of the snapshots.
+func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
+	var plan taskTraceParagraphPlan
+	layout := taskTraceAlignParagraphs(shared, changes)
+	if layout == nil {
+		return plan, false
+	}
+	current := layout.aligned[shared]
+	merged := slices.Clone(current)
+	proposed := make([]bool, len(merged))
+	disputed := make([]bool, len(merged))
+	changedShared := make([]bool, len(merged))
+	for _, change := range changes {
+		before, after := layout.aligned[change.before], layout.aligned[change.after]
 		for i, value := range after {
 			if value == before[i] {
 				continue
 			}
-			// Compare against the immutable shared snapshot and also
-			// against the other proposals, independently of their order.
-			if current[i] != before[i] && current[i] != value ||
-				proposed[i] && merged[i] != value {
-				return "", false
+			if current[i] != before[i] {
+				changedShared[i] = true
 			}
-			merged[i], proposed[i] = value, true
+			if (current[i] != before[i] && current[i] != value) || (proposed[i] && merged[i] != value) {
+				disputed[i] = true
+				merged[i] = current[i]
+			} else if !disputed[i] {
+				merged[i] = value
+			}
+			proposed[i] = true
 		}
 	}
-	return strings.Join(merged, ""), true
+	for i, conflict := range disputed {
+		if !conflict {
+			continue
+		}
+		if i%2 == 0 {
+			if added, ok := layout.joinInsertions(i, current[i], changes); ok {
+				merged[i], disputed[i] = added, false
+				continue
+			}
+		}
+		plan.disputed = true
+		plan.sharedChoice = plan.sharedChoice || changedShared[i]
+	}
+	plan.base = strings.Join(merged, "")
+	if plan.base == "" {
+		return taskTraceParagraphPlan{}, false
+	}
+	if plan.disputed {
+		plan.choices = layout.choices(merged, disputed, changes)
+		if plan.choices == nil {
+			return taskTraceParagraphPlan{}, false
+		}
+	}
+	return plan, true
+}
+
+// Apply every independent edit to all choices, including the shared copy.
+func (layout *taskTraceParagraphLayout) choices(merged []string, disputed []bool, changes []taskTraceParagraphEdit) []string {
+	choices := make([]string, len(changes))
+	for writer, change := range changes {
+		before, after := layout.aligned[change.before], layout.aligned[change.after]
+		choice := slices.Clone(merged)
+		for i, value := range after {
+			if disputed[i] && before[i] != value {
+				choice[i] = value
+			}
+		}
+		choices[writer] = strings.Join(choice, "")
+		if choices[writer] == "" {
+			return nil
+		}
+	}
+
+	return choices
+}
+
+func taskTraceMergeParagraphs(shared string, changes []taskTraceParagraphEdit) (string, bool) {
+	plan, ok := taskTracePlanParagraphs(shared, changes)
+	if !ok || plan.disputed {
+		return "", false
+	}
+	return plan.base, true
 }
 
 func taskTraceParagraphDeltaAccepted(before, after, accepted string) bool {
@@ -91,7 +306,7 @@ func taskTraceParagraphDeltaAccepted(before, after, accepted string) bool {
 // in the current decision. An old snapshot must not re-apply a paragraph
 // after a later edit, or acknowledge a different pending field.
 func taskTraceRememberParagraphDeltas(manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot, node, field, required, accepted string) bool {
-	if (field != "description" && !strings.HasPrefix(field, "outstanding:")) || strings.Count(accepted, "</p>") < 2 {
+	if (field != "description" && !strings.HasPrefix(field, "outstanding:")) || !strings.Contains(accepted, "</p>") {
 		return false
 	}
 	changed := false
