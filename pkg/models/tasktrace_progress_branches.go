@@ -69,6 +69,20 @@ func (index taskTraceRevisionIndex) ancestors(head taskTraceRevision) map[string
 	return seen
 }
 
+const taskTraceEmptyDayOrigin = "tasktrace-empty-day-v1"
+
+// A guarded first save after deletion and an offline successor of the
+// deleted version have no common parent left in the history. Keep both active
+// without guessing at a missing base. Known foreign parents cannot qualify.
+func (index taskTraceRevisionIndex) missingParent(parents map[string]bool) bool {
+	for id := range parents {
+		if _, known := index[id]; !known && id != taskTraceEmptyDayOrigin {
+			return true
+		}
+	}
+	return false
+}
+
 // Input is one author's unabsorbed revisions for one date. Keep the primary
 // version last for its original digest. The display body is never a baseline.
 func (index taskTraceRevisionIndex) branches(ids []string) []string {
@@ -86,8 +100,14 @@ func (index taskTraceRevisionIndex) branches(ids []string) []string {
 		return []string{last}
 	}
 	active := make([]string, 0, len(ids))
+	missing := index.missingParent(common)
 	for _, id := range ids[:len(ids)-1] {
-		for ancestor := range index.ancestors(index[id]) {
+		parents := index.ancestors(index[id])
+		if (common[taskTraceEmptyDayOrigin] && index.missingParent(parents)) || (missing && parents[taskTraceEmptyDayOrigin]) {
+			active = append(active, id)
+			continue
+		}
+		for ancestor := range parents {
 			if common[ancestor] {
 				active = append(active, id)
 				break

@@ -51,24 +51,49 @@ func taskTraceValidArchiveHash(value string, size int) bool {
 	return len(value) == size && strings.Trim(value, "0123456789abcdef") == ""
 }
 
-// Never infer a removal from a missing row, a permission projection, or the
-// undo of a newly created revision. Only an explicit authorized delete enters
-// here, in the same transaction as the comment deletion.
-func taskTraceArchiveProgressParents(s *xorm.Session, tc *TaskComment) error {
-	if !taskTraceTeamEnabled() || !strings.Contains(tc.Comment, "data-tasktrace-team-merged") {
+// Undoing a creation retires the save ID but must leave its parents visible.
+// A permission projection or a missing row is never an explicit removal.
+func taskTraceRecordProgressRemoval(s *xorm.Session, taskID int64, body string, archiveParents bool) error {
+	if !taskTraceTeamEnabled() {
 		return nil
 	}
-	marker, marked := taskTraceTeamReadMarker(tc.Comment)
-	heading, day := taskTraceProgressVersionHeading(tc.Comment)
-	if !marked || day == "" || marker.Author == "" {
+	marker, marked := taskTraceTeamReadMarker(body)
+	if !marked || marker.Author == "" {
 		return nil
 	}
-	shared, err := taskTraceCommentOnTeamTask(s, tc.TaskID)
+	heading, day := taskTraceProgressVersionHeading(body)
+	if day == "" {
+		return nil
+	}
+	shared, err := taskTraceCommentOnTeamTask(s, taskID)
 	if err != nil || !shared {
 		return err
 	}
+	removed := TaskTraceTeamComment{
+		ID:      marker.ID,
+		Deleted: true,
+	}
+	if err = taskTraceRememberCommentDeletes(s, taskID, []TaskTraceTeamComment{removed}); err != nil {
+		return err
+	}
+	if !archiveParents {
+		return nil
+	}
+	parents := taskTraceParentVersions(heading)
+	if len(parents) == 0 {
+		return nil
+	}
+	return taskTraceArchiveProgressParents(s, taskID, taskTraceRevision{
+		day:     day,
+		author:  marker.Author,
+		id:      marker.ID,
+		parents: parents,
+	})
+}
+
+func taskTraceArchiveProgressParents(s *xorm.Session, taskID int64, current taskTraceRevision) error {
 	var rows []*TaskComment
-	if err = s.Where("task_id = ?", tc.TaskID).Find(&rows); err != nil {
+	if err := s.Where("task_id = ?", taskID).Find(&rows); err != nil {
 		return err
 	}
 	index := taskTraceRevisionIndex{}
@@ -78,22 +103,21 @@ func taskTraceArchiveProgressParents(s *xorm.Session, tc *TaskComment) error {
 			continue
 		}
 		h, date := taskTraceProgressVersionHeading(row.Comment)
-		if date != day || !taskTraceTeamMembersEqual(m.Author, marker.Author) {
+		if date != current.day || !taskTraceTeamMembersEqual(m.Author, current.author) {
 			continue
 		}
 		index[m.ID] = taskTraceRevision{row, date, m.Author, m.ID, taskTraceParentVersions(h)}
 	}
-	current := taskTraceRevision{tc, day, marker.Author, marker.ID, taskTraceParentVersions(heading)}
 	parents := []string{}
 	for id := range index.ancestors(current) {
 		if _, ok := index[id]; ok {
-			parents = append(parents, taskTraceArchiveParent(day, marker.Author, id))
+			parents = append(parents, taskTraceArchiveParent(current.day, current.author, id))
 		}
 	}
 	if len(parents) == 0 {
 		return nil
 	}
-	return taskTraceMergeProgressArchive(s, tc.TaskID, taskTraceProgressArchive{taskTraceArchiveCause(marker.ID): parents}, nil)
+	return taskTraceMergeProgressArchive(s, taskID, taskTraceProgressArchive{taskTraceArchiveCause(current.id): parents}, nil)
 }
 
 // Batch-load for history pages and sync, never query once per comment.
@@ -190,6 +214,9 @@ func taskTraceUndoProgressArchive(s *xorm.Session, tc *TaskComment) error {
 // Ignore a stale archive received after the corresponding revision has
 // already been restored. Other deletions may still retire the same parent.
 func taskTraceMergeProgressArchive(s *xorm.Session, taskID int64, archive taskTraceProgressArchive, comments []TaskTraceTeamComment) error {
+	if err := taskTraceRememberCommentDeletes(s, taskID, comments); err != nil {
+		return err
+	}
 	if len(archive) == 0 {
 		return nil
 	}

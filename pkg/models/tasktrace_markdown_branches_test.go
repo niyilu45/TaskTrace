@@ -30,6 +30,65 @@ func taskTraceBranchExportNote(id int64, stable, author, parents, text string, c
 	return &TaskComment{ID: id, Created: created, Updated: created, Comment: taskTraceTeamAddMarker(body, stable, author)}
 }
 
+func TestTaskTraceDailyPartialOverlaps(t *testing.T) {
+	const base = "<p>A</p><p>B</p><p>C</p>"
+	const both = "<p>X</p><p>Y</p><p>C</p>"
+	const other = "<p>Z</p><p>B</p><p>W</p>"
+	for _, tc := range []struct {
+		name, first, second, want string
+	}{
+		{"neighbor", both, other, "<p>X</p><p>Z</p><p>Y</p><p>W</p>"},
+		{"reverse", other, both, "<p>Z</p><p>X</p><p>Y</p><p>W</p>"},
+		{"deletion", "<p>C</p>", other, "<p>Z</p><p>W</p>"},
+		{"insertion", both, "<p>A</p><p>D</p><p>B</p><p>C</p>", "<p>X</p><p>D</p><p>Y</p><p>C</p>"},
+		{"equal spans", both, "<p>Z</p><p>W</p><p>C</p>", "<p>X</p><p>Y</p><p>Z</p><p>W</p><p>C</p>"},
+		{"moved", "<p>B</p><p>A</p><p>C</p>", other, "<p>B</p><p>A</p>" + other},
+		{"repeated", "<p>X</p><p>X</p><p>C</p>", other, "<p>X</p><p>X</p>" + other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, taskTraceMarkdownBranchBody(base, []string{tc.first, tc.second}))
+			require.Equal(t, tc.want, taskTraceCombineDiscussion(base, []string{tc.first, tc.second}))
+		})
+	}
+	spaced := "<p>A</p>\n  <p> B  </p>\r\n<p>C</p><pre>  line\n  2</pre>"
+	require.Equal(t, "<p>X</p><p> B  </p><p>Y</p><pre>  line\n  2</pre>", taskTraceMarkdownBranchBody(spaced,
+		[]string{strings.Replace(spaced, "A", "X", 1), strings.Replace(spaced, "C", "Y", 1)}))
+}
+
+func TestTaskTraceDailyInlinePictures(t *testing.T) {
+	const first = `<img src="/api/v2/tasks/4/attachments/18"/>`
+	const second = `<img src="/api/v2/tasks/4/attachments/19"/>`
+	const base = "<p>Text</p>"
+	const left = "<p>" + first + "Text</p>"
+	const right = "<p>Text" + second + "</p>"
+	const newer = "<p>A &amp; B</p>"
+	for _, order := range [][]string{{left, right, newer}, {newer, right, left}} {
+		require.Equal(t, "<p>"+first+"A &amp; B"+second+"</p>", taskTraceMarkdownBranchBody(base, order))
+	}
+	for _, ambiguous := range []string{"<p>Other</p>", "<p>Ot" + second + "her</p>", "<p>" + second + "</p>", "<p><strong>Other</strong></p>", `<p dir="rtl">Other</p>`} {
+		require.Equal(t, left+ambiguous+newer, taskTraceMarkdownBranchBody(base, []string{left, ambiguous, newer}))
+	}
+}
+
+func TestTaskTraceDailyAcrossDeletedParent(t *testing.T) {
+	now := time.Now().UTC()
+	for _, first := range []bool{true, false} {
+		created := now
+		expected := "<p>detached</p><p>fresh</p>"
+		if first {
+			created = now.Add(-time.Minute)
+			expected = "<p>fresh</p><p>detached</p>"
+		}
+		a := taskTraceBranchExportNote(1, "fresh", "user2", taskTraceEmptyDayOrigin, "<p>fresh</p>", created)
+		b := taskTraceBranchExportNote(2, "detached", "user2", "removed", "<p>detached</p>", now)
+		for _, history := range [][]*TaskComment{{a, b}, {b, a}} {
+			days := taskTraceMarkdownDaily(history)
+			require.Len(t, days, 1)
+			require.Equal(t, expected, days[0].body)
+		}
+	}
+}
+
 func TestTaskTraceMarkdownSharedProgressBranches(t *testing.T) {
 	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
 	base := taskTraceBranchExportNote(1, "base", "user2", "", "<p>old draft</p>", now.Add(-time.Hour))

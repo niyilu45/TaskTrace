@@ -280,9 +280,15 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 			tc.creationReplayed = true
 			return nil
 		}
-		if tc.recordOutstandingActivity && tc.ExpectedCommentSHA256 != "" && marked && !outstanding {
-			if err := tc.checkDailyProgressBase(s, marker.Author, existing); err != nil {
+		if tc.recordOutstandingActivity && marked && !outstanding {
+			// A live row restored by Undo must still satisfy an idempotent retry above.
+			if err := taskTraceCheckProgressReplay(s, tc.TaskID, marker.ID); err != nil {
 				return err
+			}
+			if tc.ExpectedCommentSHA256 != "" {
+				if err := tc.checkDailyProgressBase(s, marker.Author, existing); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -342,7 +348,7 @@ func (tc *TaskComment) Delete(s *xorm.Session, a web.Auth) error {
 	}
 
 	if tc.recordOutstandingActivity {
-		if err := taskTraceArchiveProgressParents(s, tc); err != nil {
+		if err := taskTraceRecordProgressRemoval(s, tc.TaskID, tc.Comment, true); err != nil {
 			return err
 		}
 	}

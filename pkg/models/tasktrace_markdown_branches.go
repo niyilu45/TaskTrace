@@ -52,6 +52,12 @@ func taskTraceProgressBlocks(raw string, references *strings.Builder, seen map[s
 				continue
 			}
 		}
+		// Ignore layout whitespace between paragraphs, but preserve spaces
+		// between inline elements, preformatted text and explicit empty rows.
+		if node.Type == html.TextNode && strings.Trim(node.Data, " \t\r\n\f") == "" &&
+			node.PrevSibling != nil && node.PrevSibling.Data == "p" && node.NextSibling != nil && node.NextSibling.Data == "p" {
+			continue
+		}
 		onlyBlocks = onlyBlocks && node.Type == html.ElementNode
 		var block strings.Builder
 		_ = html.Render(&block, node)

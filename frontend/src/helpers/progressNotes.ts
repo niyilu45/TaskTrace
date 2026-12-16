@@ -102,13 +102,19 @@ function concurrentHeads(heads: ProgressNote[], index: ReturnType<typeof revisio
 	}
 	const shared = ancestors(latest)
 	if (!shared.size) return {heads: [latest]}
+	// A fresh first save after deletion and an offline edit of the removed
+	// version have no shared id. Keep both only with evidence on both sides.
+	const origin = 'tasktrace-empty-day-v1'
+	const missingParent = (ids: Set<string>) => [...ids].some(id => id !== origin && !index.has(id))
+	const latestMissing = missingParent(shared)
 	const common = new Set(shared)
 	const included = new Set([latest.teamId])
 	const result = [latest]
 	for (const candidate of heads.slice(1)) {
 		if (!candidate.teamId || included.has(candidate.teamId)) continue
 		const parents = ancestors(candidate)
-		if (![...parents].some(id => shared.has(id))) continue
+		const afterDeletion = (shared.has(origin) && missingParent(parents)) || (latestMissing && parents.has(origin))
+		if (!afterDeletion && ![...parents].some(id => shared.has(id))) continue
 		for (const id of common) if (!parents.has(id)) common.delete(id)
 		included.add(candidate.teamId)
 		result.push(candidate)
@@ -127,7 +133,13 @@ function concurrentHeads(heads: ProgressNote[], index: ReturnType<typeof revisio
 
 function progressBlocks(html: string) {
 	const {body} = new DOMParser().parseFromString(html, 'text/html')
-	if (body.childNodes.length !== body.children.length) return
+	for (const node of body.childNodes) {
+		if (node.nodeType === Node.ELEMENT_NODE) continue
+		// Formatting inserted by HTML editors between paragraphs is not a user edit.
+		if (node.nodeType === Node.TEXT_NODE && !/[^ \t\n\r\f]/.test(node.nodeValue || '') &&
+			node.previousSibling?.nodeName === 'P' && node.nextSibling?.nodeName === 'P') continue
+		return
+	}
 	return Array.from(body.children, element => element.outerHTML)
 }
 
@@ -196,6 +208,72 @@ function branchChanges(base: string[], branch: string[], order: number) {
 	return changes
 }
 
+// Cut a run only where another change starts or ends. Equal ranges stay
+// together so two competing multi-paragraph rewrites keep their own order.
+function splitParagraphRuns(base: string[], branches: string[][], changes: BlockChange[]) {
+	const boundaries = new Set(changes.flatMap(change => [change.start, change.end]))
+	const original = uniquePositions(base, 0, base.length)
+	const positions = branches.map(branch => uniquePositions(branch, 0, branch.length))
+	const paragraph = (block: string) => /^<p[ >]/.test(block) && block.endsWith('</p>')
+	return changes.flatMap(change => {
+		const {start, end, order, replacement} = change
+		if (end - start < 2 || (replacement.length && replacement.length !== end - start)) return [change]
+		const edited = positions[order]
+		for (let i = start; i < end; i++) {
+			const before = base[i], after = replacement[i - start]
+			if (!paragraph(before) || original.get(before) !== i || edited.has(before)) return [change]
+			if (after && (!paragraph(after) || edited.get(after) === -1 || original.has(after))) return [change]
+		}
+		const parts: BlockChange[] = []
+		let from = start
+		for (let i = start + 1; i <= end; i++) {
+			if (!boundaries.has(i)) continue
+			parts.push({order, start: from, end: i, replacement: replacement.slice(from - start, i - start)})
+			from = i
+		}
+		return parts
+	})
+}
+
+// The only unambiguous inline image anchors are the two ends of a single
+// plain text node. Leave formatting, internal images and changed tags intact.
+function paragraphParts(block: string) {
+	const p = new DOMParser().parseFromString(block, 'text/html').body.firstElementChild
+	if (p?.tagName !== 'P') return
+	const before: Node[] = [], after: Node[] = []
+	let text: string | undefined
+	for (const node of p.childNodes) {
+		if (node.nodeName === 'IMG') {
+			const images = text === undefined ? before : after
+			images.push(node)
+		} else if (node.nodeType === Node.TEXT_NODE && text === undefined) {
+			text = node.textContent || ''
+		} else return
+	}
+	if (!text?.trim()) return
+	return {shell: p.cloneNode(false) as Element, text, before, after}
+}
+
+function combineEdgeImages(base: string, options: string[][]) {
+	if (!options.some(blocks => blocks[0]?.includes('<img')) || options.some(blocks => blocks.length !== 1)) return
+	const source = paragraphParts(base)
+	if (!source || source.before.length || source.after.length) return
+	let text = source.text
+	const before: Node[] = [], after: Node[] = []
+	for (const [block] of options) {
+		const part = paragraphParts(block)
+		if (!part || part.shell.outerHTML !== source.shell.outerHTML) return
+		if (part.text !== source.text) {
+			if (text !== source.text && text !== part.text) return
+			text = part.text
+		}
+		before.push(...part.before)
+		after.push(...part.after)
+	}
+	source.shell.append(...before, text, ...after)
+	return source.shell.outerHTML
+}
+
 // One broad edit can overlap several smaller changes from another branch.
 // Rebuild each branch once across the whole overlap in its original order.
 function competingChanges(base: string[], start: number, end: number, group: BlockChange[]) {
@@ -214,11 +292,17 @@ function competingChanges(base: string[], start: number, end: number, group: Blo
 		while (cursor < end) blocks.push(base[cursor++])
 		options.set(blocks.join(''), blocks)
 	}
-	return mergeAlternatives([...options.values()])
+	const variants = [...options.values()]
+	if (end === start + 1) {
+		const merged = combineEdgeImages(base[start], variants)
+		if (merged) return merged
+	}
+	return mergeAlternatives(variants)
 }
 
 function mergeAgainstBase(base: string[], branches: string[][]) {
-	const changes = branches.flatMap((branch, order) => branchChanges(base, branch, order))
+	const runs = branches.flatMap((branch, order) => branchChanges(base, branch, order))
+	const changes = splitParagraphRuns(base, branches, runs)
 		.sort((a, b) => a.start - b.start || a.end - b.end || a.order - b.order)
 
 	const result: string[] = []

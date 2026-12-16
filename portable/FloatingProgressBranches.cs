@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -80,6 +80,13 @@ internal sealed partial class FloatingWindow {
         return CommentDigest(concurrent==null?(string)note["comment"]:concurrent.PrimaryHtml);
     }
 
+    // A first save after the previous entry was deleted and an offline edit
+    // of that now missing entry are both live. Without a known shared base,
+    // show both for review but don't infer any paragraph deletions.
+    static bool ProgressAcrossDeletion(HashSet<string> first,HashSet<string> second,Dictionary<string,ProgressRevision> index) {
+        const string empty="tasktrace-empty-day-v1";
+        return first.Contains(empty) && second.Any(id=>id!="" && id!=empty && !index.ContainsKey(id));
+    }
     static Dictionary<string,object> VisibleProgress(List<ProgressRevision> active,Dictionary<string,ProgressRevision> index) {
         var primary=active[0];
         if(active.Count==1 || primary.TeamId=="")return primary.Note;
@@ -92,7 +99,8 @@ internal sealed partial class FloatingWindow {
         foreach(var candidate in active.Skip(1)) {
             if(candidate.TeamId=="" || included.Contains(candidate.TeamId))continue;
             var parents=candidate.Ancestors(index);
-            if(!parents.Overlaps(shared))continue;
+            if(!parents.Overlaps(shared) && !ProgressAcrossDeletion(shared,parents,index) &&
+                !ProgressAcrossDeletion(parents,shared,index))continue;
             included.Add(candidate.TeamId);
             ancestors.UnionWith(parents);
             common.IntersectWith(parents);
@@ -140,12 +148,22 @@ internal sealed partial class FloatingWindow {
 
     // Only remove identical, complete top-level elements. If the fragment has
     // bare text, comments or unmatched tags, keep both full versions instead.
+    static bool ProgressLayoutSpace(string body,int start,int end) {
+        for(int i=start;i<end;i++)if(" \t\n\f\r".IndexOf(body[i])<0)return false;
+        return true;
+    }
     static List<string> ProgressBlocks(string body) {
         var blocks=new List<string>();
         var stack=new Stack<string>();
         int start=0;
         foreach(Match token in ProgressTags.Matches(body)) {
-            if(stack.Count==0 && token.Index!=start)return null;
+            if(stack.Count==0 && token.Index!=start) {
+                if(!ProgressLayoutSpace(body,start,token.Index))return null;
+                // A space between inline elements is content, not indentation.
+                if(blocks.Count>0 && (!CompleteProgressParagraph(blocks[blocks.Count-1]) ||
+                    !Regex.IsMatch(token.Value,@"^<p(?=[ \t\n\f\r>])",RegexOptions.IgnoreCase)))return null;
+                start=token.Index;
+            }
             var tag=Regex.Match(token.Value,@"^<\s*(/?)\s*([a-z][a-z0-9-]*)\b",RegexOptions.IgnoreCase);
             if(!tag.Success)return null;
             string name=tag.Groups[2].Value.ToLowerInvariant();
@@ -234,6 +252,86 @@ internal sealed partial class FloatingWindow {
             b=next+1;
         }
     }
+    static bool CompleteProgressParagraph(string block) {
+        return Regex.IsMatch(block,@"^<p(?=[ \t\n\f\r>])",RegexOptions.IgnoreCase) &&
+            block.EndsWith("</p>",StringComparison.OrdinalIgnoreCase);
+    }
+
+    // A two-paragraph edit overlapping just one changed paragraph must not
+    // bring back its unchanged neighbor. Align at real edit boundaries only:
+    // keep equally wide alternatives together, and never guess about moves.
+    static List<ProgressEdit> AlignProgressEdits(List<string> original,List<List<string>> groups,List<ProgressEdit> edits) {
+        if(edits.Count<2 || !edits.Any(edit=>edit.End-edit.Start>1))return edits;
+        var cuts=new bool[original.Count+1];
+        foreach(var edit in edits)cuts[edit.Start]=cuts[edit.End]=true;
+        var source=UniqueProgressBlocks(original,0,original.Count);
+        var positions=new Dictionary<string,int>[groups.Count];
+        var aligned=new List<ProgressEdit>();
+        foreach(var edit in edits) {
+            int span=edit.End-edit.Start;
+            if(span<2 || (edit.Length!=0 && edit.Length!=span)) {aligned.Add(edit);continue;}
+            var group=groups[edit.Order];
+            var target=positions[edit.Order]??(positions[edit.Order]=UniqueProgressBlocks(group,0,group.Count));
+            bool simple=true;
+            for(int i=edit.Start;i<edit.End && simple;i++) {
+                string old=original[i];
+                simple=source[old]==i && !target.ContainsKey(old) && CompleteProgressParagraph(old);
+                if(simple && edit.Length!=0) {
+                    int at=edit.Offset+i-edit.Start;
+                    string next=group[at];
+                    simple=target[next]==at && !source.ContainsKey(next) && CompleteProgressParagraph(next);
+                }
+            }
+            if(!simple){aligned.Add(edit);continue;}
+            int start=edit.Start;
+            for(int i=start+1;i<=edit.End;i++) {
+                if(!cuts[i])continue;
+                aligned.Add(new ProgressEdit{Start=start,End=i,Order=edit.Order,
+                    Offset=edit.Offset+(edit.Length==0?0:start-edit.Start),Length=edit.Length==0?0:i-start});
+                start=i;
+            }
+        }
+        return aligned;
+    }
+
+    // Images added only before or after the same plain text can be composed
+    // with one text correction. Embedded images, styling and competing text
+    // require the original alternatives to remain visible for review.
+    static string MergeProgressEdgeImages(string original,List<List<string>> choices) {
+        if(!CompleteProgressParagraph(original))return null;
+        var opening=ProgressTags.Match(original);
+        if(!opening.Success || opening.Length+4>=original.Length)return null;
+        string prior=original.Substring(opening.Length,original.Length-opening.Length-4);
+        if(prior.Contains("<") || String.IsNullOrWhiteSpace(WebUtility.HtmlDecode(prior)))return null;
+        string updated=prior;
+        var before=new System.Text.StringBuilder();
+        var after=new System.Text.StringBuilder();
+        foreach(var option in choices) {
+            if(option.Count!=1)return null;
+            string block=option[0];
+            if(!block.StartsWith(opening.Value,StringComparison.Ordinal) || !CompleteProgressParagraph(block))return null;
+            string inner=block.Substring(opening.Length,block.Length-opening.Length-4);
+            int start=0,end=inner.Length,offset=0;
+            foreach(Match image in ProgressTags.Matches(inner)) {
+                if(!Regex.IsMatch(image.Value,@"^<img(?=[ \t\n\f\r/>])",RegexOptions.IgnoreCase))return null;
+                if(image.Index==start)start+=image.Length;
+                else if(end==inner.Length)end=image.Index;
+                else if(image.Index!=offset)return null;
+                offset=image.Index+image.Length;
+            }
+            if(end<inner.Length && offset!=inner.Length)return null;
+            string text=inner.Substring(start,end-start);
+            if(text.Contains("<") || String.IsNullOrWhiteSpace(WebUtility.HtmlDecode(text)))return null;
+            if(text!=prior) {
+                if(updated!=prior && text!=updated)return null;
+                updated=text;
+            }
+            before.Append(inner,0,start);
+            after.Append(inner,end,inner.Length-end);
+        }
+        if(before.Length+after.Length==0)return null;
+        return opening.Value+before+updated+after+original.Substring(original.Length-4);
+    }
     static string CompetingProgressEdits(List<string> original,List<List<string>> groups,List<ProgressEdit> edits,int start,int end) {
         var choices=new List<List<string>>();
         var seen=new HashSet<string>(StringComparer.Ordinal);
@@ -248,13 +346,17 @@ internal sealed partial class FloatingWindow {
             blocks.AddRange(original.GetRange(cursor,end-cursor));
             if(seen.Add(String.Join("",blocks)))choices.Add(blocks);
         }
+        if(end==start+1) {
+            string combined=MergeProgressEdgeImages(original[start],choices);
+            if(combined!=null)return combined;
+        }
         return JoinProgressAlternatives(choices);
     }
     static string MergeProgressEdits(List<string> original,List<List<string>> groups) {
         if(original==null || original.Count==0)return JoinProgressAlternatives(groups);
         var changes=new List<ProgressEdit>();
         for(int i=0;i<groups.Count;i++)SplitProgressEdits(original,groups[i],i,changes);
-        changes=changes.OrderBy(edit=>edit.Start).ThenBy(edit=>edit.End).ToList();
+        changes=AlignProgressEdits(original,groups,changes).OrderBy(edit=>edit.Start).ThenBy(edit=>edit.End).ToList();
         var result=new List<string>();
         int cursor=0;
         for(int i=0;i<changes.Count;) {

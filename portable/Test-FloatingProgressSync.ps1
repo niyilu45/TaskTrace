@@ -58,7 +58,80 @@ internal sealed partial class FloatingWindow {
             throw new Exception("An independent insertion disappeared");
         Console.WriteLine("PASS disjoint daily paragraphs, competing revisions, insertions, removals, primary and previous versions.");
     }
+    static void TestAdjacentProgressEdits() {
+        string a="<p>A0</p>",b="<p>B0</p>",c="<p>C0</p>",d="<p>D0</p>";
+        string a1="<p>A1</p>",b1="<p>B1</p>",a2="<p>A2</p>",b2="<p>B2</p>",c2="<p>C2</p>";
+        string original=a+b+c,left=a1+b1+c,right=a2+b+c2;
+        if(MergeBranchBodies(new[]{left,right},original)!=a1+a2+b1+c2 ||
+            MergeBranchBodies(new[]{right,left},original)!=a2+a1+b1+c2)
+            throw new Exception("Adjacent edits restored the old middle paragraph");
+        if(MergeBranchBodies(new[]{left,a2+b2+c},original)!=a1+b1+a2+b2+c)
+            throw new Exception("Equally wide alternatives were interleaved");
+        if(MergeBranchBodies(new[]{c+d,right+d},original+d)!=a2+c2+d)
+            throw new Exception("Partially overlapping deletion brought back B0");
+        if(MergeBranchBodies(new[]{left,a+d+b+c},original)!=a1+d+b1+c)
+            throw new Exception("An insertion inside an independently updated range was misplaced");
+        if(MergeBranchBodies(new[]{b+a+c,right},original)!=b+a+a2+b+c2 ||
+            MergeBranchBodies(new[]{a1+a1+c,right},original)!=a1+a1+a2+b+c2)
+            throw new Exception("Ambiguous moves or repeated replacements were split");
+        string pre="<pre>  keep \n\t spaces </pre>",tail="<p></p>"+pre+"<p>  spaced  </p>";
+        if(MergeBranchBodies(new[]{" \r\n"+a1+" \r\t\n\f"+b+c+tail,a+"\n"+b+c2+tail},a+"\n"+b+c+tail)!=a1+b+c2+tail)
+            throw new Exception("Block formatting was treated as user text or whitespace was lost");
+        foreach(string bare in new[]{"text ", "\u00a0"," &nbsp; "}) {
+            string one=a+bare+b,two=a+bare+c;
+            if(MergeBranchBodies(new[]{one,two},a+b)!=one+two)
+                throw new Exception("Significant top-level text was dropped");
+        }
+        Console.WriteLine("PASS adjacent edits, overlapping deletion, stable alternatives, moves and paragraph whitespace.");
+    }
+    static void TestProgressEdgeImages() {
+        string a="<img src=\"/api/v1/tasks/9/attachments/1\">",b="<img src=\"/api/v1/tasks/9/attachments/2\">",
+            c="<img src=\"/api/v1/tasks/9/attachments/3\">",d="<img src=\"/api/v1/tasks/9/attachments/4\">";
+        string basis="<p>Old</p>",left="<p>"+a+"Old</p>",right="<p>Old"+b+"</p>",fresh="<p>New</p>";
+        if(MergeBranchBodies(new[]{left,right,fresh},basis)!="<p>"+a+"New"+b+"</p>" ||
+            MergeBranchBodies(new[]{fresh,right,left},basis)!="<p>"+a+"New"+b+"</p>")
+            throw new Exception("Inline images replayed an obsolete paragraph during text correction");
+        if(MergeBranchBodies(new[]{left,"<p>"+b+"Old</p>"},basis)!="<p>"+a+b+"Old</p>" ||
+            MergeBranchBodies(new[]{right,"<p>Old"+a+"</p>"},basis)!="<p>Old"+b+a+"</p>")
+            throw new Exception("Multiple images at one edge duplicated text or lost writer order");
+        string styled="<p style=\"margin-left: 20px\">";
+        if(MergeBranchBodies(new[]{styled+a+b+"Old"+c+"</p>",styled+a.Replace("/v1/","/v2/")+"New"+d+"</p>"},styled+"Old</p>")!=
+            styled+a+b+"New"+c+d+"</p>")
+            throw new Exception("Edge images lost their paragraph, order, or existing image de-duplication");
+        foreach(string ambiguous in new[]{"<p>Ot"+b+"her</p>",styled+"Other</p>","<p><strong>Other</strong></p>","<p>"+b+"</p>","<p>Other</p>"}) {
+            string merged=MergeBranchBodies(new[]{left,ambiguous,fresh},basis);
+            if(merged!=left+ambiguous+fresh)throw new Exception("Ambiguous paragraph was silently rewritten: "+merged);
+        }
+        if(MergeBranchBodies(new[]{left,right},"<p><em>Old</em></p>")!=left+right)
+            throw new Exception("Styled ancestor should keep separate alternatives");
+        Console.WriteLine("PASS inline progress images, text corrections, author order and ambiguous fallback.");
+    }
+    static void TestOfflineAfterDeletion(string day) {
+        const string early="2026-10-13T10:00:00Z",late="2026-10-13T11:00:00Z";
+        foreach(bool reverse in new[]{false,true}) {
+            var first=ProgressTestRecord(2,day,"member","FIRST","","tasktrace-empty-day-v1",reverse?early:late);
+            var offline=ProgressTestRecord(3,day,"member","NEXT","","OLD01",reverse?late:early);
+            var notes=new List<Dictionary<string,object>>{first,offline};
+            var active=DailyHistory(notes).Single();
+            string expected=reverse?"<p>FIRST</p><p>NEXT</p>":"<p>NEXT</p><p>FIRST</p>";
+            if(!(active is ConcurrentProgress) || ProgressBody((string)active["comment"])!=expected ||
+                ProgressBaseVersion(active)!=CommentDigest((string)(reverse?offline:first)["comment"]))
+                throw new Exception("First save after deletion hid an offline revision");
+            foreach(var invalid in new[]{ProgressTestRecord(4,day,"other","OLD01","","",early),
+                ProgressTestRecord(4,"2026-10-12","member","OLD01","","",early)}) {
+                if(DailyHistory(new List<Dictionary<string,object>>{first,offline,invalid}).Any(row=>row is ConcurrentProgress))
+                    throw new Exception("Another user's or another day's revision was mistaken for a missing ancestor");
+            }
+            var legacy=ProgressTestRecord(3,day,"member","NEXT","","",reverse?late:early);
+            if(DailyHistory(new List<Dictionary<string,object>>{first,legacy}).Single() is ConcurrentProgress)
+                throw new Exception("Unrelated legacy revision linked to a first save");
+        }
+        Console.WriteLine("PASS first save after deletion and missing-parent offline edits in either order.");
+    }
     static void TestConcurrentProgress(string day) {
+        TestAdjacentProgressEdits();
+        TestProgressEdgeImages();
+        TestOfflineAfterDeletion(day);
         TestParallelParagraphs(day);
         const string time="2026-10-13T10:00:00.123Z";
         foreach(bool reverse in new[]{false,true}) {

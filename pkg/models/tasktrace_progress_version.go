@@ -170,7 +170,6 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 // tag so image markup, whitespace, references and the retry ID stay intact.
 func taskTraceFirstProgressOrigin(body string) string {
 	const attr = "data-tasktrace-team-merged"
-	const origin = "tasktrace-empty-day-v1"
 	z := html.NewTokenizer(strings.NewReader(body))
 	offset := 0
 	for {
@@ -189,11 +188,11 @@ func taskTraceFirstProgressOrigin(body string) string {
 		}
 		for i, a := range token.Attr {
 			if a.Key == attr {
-				token.Attr[i].Val = origin
+				token.Attr[i].Val = taskTraceEmptyDayOrigin
 				return body[:start] + token.String() + body[offset:]
 			}
 		}
-		token.Attr = append(token.Attr, html.Attribute{Key: attr, Val: origin})
+		token.Attr = append(token.Attr, html.Attribute{Key: attr, Val: taskTraceEmptyDayOrigin})
 		return body[:start] + token.String() + body[offset:]
 	}
 }

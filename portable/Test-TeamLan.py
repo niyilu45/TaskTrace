@@ -1773,6 +1773,180 @@ def test_separated_daily_paragraphs(server):
             check(len(peer.rows()) == 3, "history overwritten while combining paragraphs")
 
 
+def test_deleted_progress_replay(server):
+    """A retry must not recreate a shared day after explicit removal or Undo."""
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        initial = progress(writer.name, "Same text after deletion")
+        different = initial.replace("Same text after deletion", "Changed retry")
+
+        def post(body, status=201, previous="", undo=False, path=None):
+            return writer.request("POST", path or writer.comments, {"comment": body},
+                                  previous=previous, status=status, undo=undo)
+
+        def remove(peer, undo=False):
+            row, = peer.rows()
+            peer.request("DELETE", f'{peer.comments}/{row["id"]}', previous=row["comment"], undo=undo)
+
+        def undo_id(peer):
+            return peer.request("GET", "/tasktrace/undo")["id"]
+
+        post(initial)
+        exchange(*peers)
+        remove(owner, undo=True)
+        step = undo_id(owner)
+        exchange(*peers)
+        writer.stop()
+        writer.start()
+        post(initial, 409)
+        post(different, 409)
+        post(initial, 409, previous=None)
+        check(not writer.rows(), "an old operation recreated the removed day")
+
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        restored, = writer.rows()
+        check(post(initial)["id"] == restored["id"], "a live restored operation lost idempotency")
+        remove(owner)
+        exchange(*peers)
+        child = writer.state["bindings"][0]["node_tasks"]["child"]
+        post(initial, path=f"/tasks/{child}/comments")
+        post(initial, 409)
+
+        # Neither of these removals reached the shared folder.
+        legacy = progress(writer.name, "Unpublished older client")
+        post(legacy, previous=None)
+        remove(writer)
+        post(legacy, 409, previous=None)
+        undone = progress(writer.name, "Unpublished save")
+        post(undone, undo=True)
+        writer.request("POST", "/tasktrace/undo", {"id": undo_id(writer)})
+        post(undone, 409)
+
+        # A new user action can legitimately recreate the same text.
+        fresh = progress(writer.name, "Same text after deletion")
+        post(fresh)
+        exchange(*peers)
+        for peer in peers:
+            row, = peer.rows()
+            check("Same text after deletion" in row["comment"], "legitimate replacement was blocked")
+            child = peer.state["bindings"][0]["node_tasks"]["child"]
+            result = peer.request("GET", f"/tasks/{child}/comments")
+            check(len(result["items"]) == 1, "deletion identity crossed tasks")
+
+
+def test_offline_progress_after_deletion(server):
+    """An old row edit must respect deletion. A new contribution keeps its own identity."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+
+        def post(peer, day, key, parent="", previous="", status=201):
+            meta = {"id": key, "author": writer.name, "editor": peer.name}
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parent}">每日进展 · 2026-12-{day}</h3>'
+            body = f"{heading}<p>{key}</p><!--tasktrace-team:{tag}-->"
+            return peer.request("POST", peer.comments, {"comment": body}, previous=previous, status=status)
+
+        def find(peer, key):
+            row, = [r for r in peer.rows() if f"<p>{key}</p>" in r["comment"]]
+            return row
+
+        def delete(key, undo=False):
+            row = find(owner, key)
+            owner.request("DELETE", f'{owner.comments}/{row["id"]}', previous=row["comment"], undo=undo)
+
+        post(writer, 10, "first-day")
+        post(writer, 11, "earlier")
+        exchange(*peers)
+        post(writer, 11, "removed", "earlier", find(writer, "earlier")["comment"])
+        exchange(*peers)
+
+        delete("first-day")
+        post(owner, 10, "fresh-day")
+        delete("removed", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        owner.sync()
+        # The offline device can have a later timestamp without seeing either deletion.
+        time.sleep(1.2)
+        post(writer, 10, "offline-day", "first-day", find(writer, "first-day")["comment"])
+        row = find(writer, "removed")
+        writer.request("PUT", f'{writer.comments}/{row["id"]}',
+                       {"comment": row["comment"].replace("<p>removed</p>", "<p>late-edit</p>")}, previous=row["comment"])
+        writer.sync()
+        for cycle in range(2):
+            exchange(*peers)
+            exchange(*reversed(peers))
+            for peer in peers:
+                text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+                check(text.count("offline-day") == text.count("fresh-day") == 1,
+                      f"{peer.name}: one side of a post-deletion edit vanished: {text}")
+                check(not any(key in text for key in ("earlier", "late-edit", "removed", "first-day")),
+                      f"{peer.name}: an old row was resurrected: {text}")
+                check(len(peer.rows()) == 3 and find(peer, "earlier").get("progress_archived"),
+                      f"{peer.name}: wrong archived progress after offline edit")
+            if not cycle:
+                writer.stop()
+                writer.start()
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        for peer in peers:
+            find(peer, "removed")
+            check(not find(peer, "earlier").get("progress_archived"), "undo did not restore history")
+        primary = find(writer, "offline-day")["comment"]
+        post(writer, 10, "stale", "offline-day", primary, 409)
+        post(writer, 10, "accepted", "fresh-day,offline-day", primary)
+        exchange(*peers)
+        for peer in peers:
+            text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            check(text.count("accepted") == 1 and "offline-day" not in text and "fresh-day" not in text,
+                  f"{peer.name}: resolved versions returned: {text}")
+
+
+def test_overlapping_daily_edits(server):
+    """Concurrent edits must not restore a neighboring paragraph or duplicate the text around an image."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+
+        def revise(peer, day, key, body, parent=""):
+            meta = {"id": key, "author": writer.name, "editor": peer.name}
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parent}">每日进展 · 2026-12-{day}</h3>'
+            html = f"{heading}{body}<!--tasktrace-team:{tag}-->"
+            previous = next((row["comment"] for row in peer.rows() if f"2026-12-{day}" in row["comment"]), "")
+            return peer.request("POST", peer.comments, {"comment": html}, previous=previous, status=201)
+
+        base = "<p>OLD-FIRST</p><p>OLD-MIDDLE</p><p>OLD-LAST</p>"
+        spaced = "<p>OLD-START</p>\n  <p>ANCHOR</p>\r\n<p>OLD-END</p>"
+        revise(writer, 12, "block", base)
+        revise(writer, 13, "spaced", spaced)
+        revise(writer, 14, "picture", "<p>OLD-TEXT</p>")
+        exchange(*peers)
+        revise(owner, 12, "block-A", base.replace("OLD-FIRST", "FIRST-A").replace("OLD-MIDDLE", "MIDDLE-B"), "block")
+        revise(writer, 12, "block-B", base.replace("OLD-FIRST", "FIRST-B").replace("OLD-LAST", "LAST-C"), "block")
+        revise(owner, 13, "space-A", spaced.replace("OLD-START", "NEW-START"), "spaced")
+        revise(writer, 13, "space-B", spaced.replace("OLD-END", "NEW-END"), "spaced")
+        left, right = pixel((33, 53, 110)), pixel((220, 51, 101))
+        revise(owner, 14, "photo-A", "<p>" + owner.upload(left) + "OLD-TEXT</p>", "picture")
+        revise(writer, 14, "photo-B", "<p>OLD-TEXT" + writer.upload(right) + "</p>", "picture")
+        revise(reviewer, 14, "text-C", "<p>NEW-TEXT</p>", "picture")
+        exchange(*peers)
+        for cycle in range(2):
+            exchange(*reversed(peers))
+            for peer in peers:
+                export = peer.request("GET", f"/tasks/{peer.task_id}/markdown")
+                text = export["markdown"]
+                check(len(peer.rows()) == 10, "source comments were removed")
+                check("OLD-" not in text, f"{peer.name}: obsolete paragraph restored {re.sub('data:image[^)]+', 'PIC', text)}")
+                for key in ("FIRST-A", "FIRST-B", "MIDDLE-B", "LAST-C", "NEW-START", "ANCHOR", "NEW-END", "NEW-TEXT"):
+                    check(text.count(key) == 1, f"{peer.name}: expected one {key}")
+                a, b = (base64.b64encode(image).decode() for image in (left, right))
+                check(text.count(a) == text.count(b) == 1 and text.index(a) < text.index("NEW-TEXT") < text.index(b),
+                      f"{peer.name}: missing or misplaced inline picture")
+            if not cycle:
+                reviewer.stop()
+                reviewer.start()
+
+
 def test_parallel_daily_paragraphs(server):
     """Do not replay old text when contributors update different paragraphs of one entry."""
     with clients(server, "bob", "carol") as peers:
@@ -4471,6 +4645,9 @@ def main():
         test_referenced_again,
         test_concurrent_daily_revisions,
         test_parallel_daily_paragraphs,
+        test_overlapping_daily_edits,
+        test_offline_progress_after_deletion,
+        test_deleted_progress_replay,
         test_separated_daily_paragraphs,
         test_archived_daily_progress,
         test_legacy_uncommitted_upload,

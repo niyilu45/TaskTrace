@@ -27,7 +27,8 @@ import (
 	"golang.org/x/net/html"
 )
 
-// An ordinary discussion is edited in place by its author or the owner.
+// Discussions and in-place corrections to a daily revision share the same
+// edit clock. New daily versions have distinct IDs and retain their ancestry.
 // Track only actual changes since publication, never the receiving device's
 // local row ID, attachment URLs, clock or the number of polls.
 type taskTraceDiscussionEdits map[string]uint64
@@ -52,11 +53,7 @@ func (edits taskTraceDiscussionEdits) includes(other taskTraceDiscussionEdits) b
 }
 
 func taskTraceDiscussionBody(body string) bool {
-	if taskTraceActivityItem(body) != "" || taskTraceTeamIsOutstanding(body) {
-		return false
-	}
-	_, date := taskTraceProgressVersionHeading(body)
-	return date == ""
+	return taskTraceActivityItem(body) == "" && !taskTraceTeamIsOutstanding(body)
 }
 
 // Report an edit reverted before publication. The later SQLite timestamp
@@ -276,6 +273,146 @@ func taskTraceSplitBlockChanges(changes []taskTraceDiscussionChange, base, block
 	return changes
 }
 
+// Adjacent paragraphs can be one writer's single replacement but overlap
+// another writer's edit in just one paragraph. Split at actual edit boundaries
+// so untouched neighbors cannot be restored. Keep equal ranges together.
+func taskTraceAlignParagraphRuns(base []string, branches [][]string, changes []taskTraceDiscussionChange) []taskTraceDiscussionChange {
+	if len(changes) < 2 || !slices.ContainsFunc(changes, func(c taskTraceDiscussionChange) bool { return c.end-c.start > 1 }) {
+		return changes
+	}
+	cuts := make([]bool, len(base)+1)
+	for _, edit := range changes {
+		cuts[edit.start], cuts[edit.end] = true, true
+	}
+	original := taskTraceUniquePositions(base)
+	positions := make([]map[string]int, len(branches))
+	var aligned []taskTraceDiscussionChange
+	for _, edit := range changes {
+		if positions[edit.writer] == nil {
+			positions[edit.writer] = taskTraceUniquePositions(branches[edit.writer])
+		}
+		if !edit.alignable(base, original, positions[edit.writer]) {
+			aligned = append(aligned, edit)
+			continue
+		}
+		start := edit.start
+		for i := start + 1; i <= edit.end; i++ {
+			if cuts[i] {
+				part := taskTraceDiscussionChange{start: start, end: i, writer: edit.writer}
+				if len(edit.replacement) > 0 {
+					part.replacement = edit.replacement[start-edit.start : i-edit.start]
+				}
+				aligned = append(aligned, part)
+				start = i
+			}
+		}
+	}
+	return aligned
+}
+
+// Never assign positions to moved or repeated blocks, tables, or replacements
+// of an unknown width. An unambiguous deletion can be split like a replacement.
+func (change taskTraceDiscussionChange) alignable(base []string, original, edited map[string]int) bool {
+	width := change.end - change.start
+	if width < 2 || (len(change.replacement) != 0 && len(change.replacement) != width) {
+		return false
+	}
+	paragraph := func(s string) bool {
+		return (strings.HasPrefix(s, "<p>") || strings.HasPrefix(s, "<p ")) && strings.HasSuffix(s, "</p>")
+	}
+	for i, block := range base[change.start:change.end] {
+		if _, moved := edited[block]; moved || original[block] < 0 || !paragraph(block) {
+			return false
+		}
+		if len(change.replacement) != 0 {
+			next := change.replacement[i]
+			if _, moved := original[next]; moved || edited[next] < 0 || !paragraph(next) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type taskTraceImageParagraph struct {
+	open, before, text, after string
+}
+
+// Only a single nonblank text node surrounded by images has unambiguous
+// anchors. Preserve the complete original tokens, including escaped text.
+func taskTraceReadImageParagraph(block string) (taskTraceImageParagraph, bool) {
+	var p taskTraceImageParagraph
+	z := html.NewTokenizer(strings.NewReader(block))
+	if z.Next() != html.StartTagToken {
+		return p, false
+	}
+	p.open = string(z.Raw())
+	if z.Token().Data != "p" {
+		return p, false
+	}
+	var before, after strings.Builder
+	for {
+		switch z.Next() {
+		case html.TextToken:
+			if p.text != "" {
+				return p, false
+			}
+			p.text = string(z.Raw())
+			if strings.TrimSpace(string(z.Text())) == "" {
+				return p, false
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			raw := string(z.Raw())
+			if z.Token().Data != "img" {
+				return p, false
+			}
+			if p.text == "" {
+				before.WriteString(raw)
+			} else {
+				after.WriteString(raw)
+			}
+		case html.EndTagToken:
+			p.before, p.after = before.String(), after.String()
+			return p, p.text != "" && z.Token().Data == "p" && z.Next() == html.ErrorToken
+		case html.ErrorToken, html.CommentToken, html.DoctypeToken:
+			return p, false
+		}
+	}
+}
+
+// Two contributors may paste different images at the edges of a paragraph
+// while a third corrects its text. Retain all three changes without copying
+// obsolete words around each image. Conflicting text remains alternatives.
+func taskTraceMergeEdgeImages(original string, choices [][]string) string {
+	if !slices.ContainsFunc(choices, func(c []string) bool { return len(c) == 1 && strings.Contains(c[0], "<img") }) {
+		return ""
+	}
+	base, ok := taskTraceReadImageParagraph(original)
+	if !ok || base.before != "" || base.after != "" {
+		return ""
+	}
+	var before, after strings.Builder
+	text := base.text
+	for _, option := range choices {
+		if len(option) != 1 {
+			return ""
+		}
+		part, ok := taskTraceReadImageParagraph(option[0])
+		if !ok || part.open != base.open {
+			return ""
+		}
+		if part.text != base.text {
+			if text != base.text && text != part.text {
+				return ""
+			}
+			text = part.text
+		}
+		before.WriteString(part.before)
+		after.WriteString(part.after)
+	}
+	return base.open + before.String() + text + after.String() + "</p>"
+}
+
 // A wide replacement may overlap multiple distinct edits by the same
 // person. Reconstruct one alternative per writer, in stable revision order.
 func taskTraceCompetingBlocks(base []string, group []taskTraceDiscussionChange, start, end int) string {
@@ -296,6 +433,11 @@ func taskTraceCompetingBlocks(base []string, group []taskTraceDiscussionChange, 
 		if !seen[key] {
 			choices = append(choices, choice)
 			seen[key] = true
+		}
+	}
+	if end == start+1 {
+		if merged := taskTraceMergeEdgeImages(base[start], choices); merged != "" {
+			return merged
 		}
 	}
 	return taskTraceMarkdownMergeBlocks(choices, true)
@@ -328,6 +470,7 @@ func taskTraceMergeEditedBlocks(base []string, alternatives [][]string) string {
 	for i, blocks := range alternatives {
 		changes = taskTraceSplitBlockChanges(changes, base, blocks, i)
 	}
+	changes = taskTraceAlignParagraphRuns(base, alternatives, changes)
 	sort.SliceStable(changes, func(i, j int) bool {
 		if changes[i].start == changes[j].start {
 			return changes[i].end < changes[j].end

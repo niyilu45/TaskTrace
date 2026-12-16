@@ -529,6 +529,11 @@ func taskTraceUndoReplaceRows(s *xorm.Session, kind string, current, before []ta
 				return err
 			}
 		} else {
+			if kind == "comments" {
+				if err := taskTraceRecordProgressRemoval(s, taskTraceUndoInt(row, "TaskID"), taskTraceUndoString(row, "Comment"), false); err != nil {
+					return err
+				}
+			}
 			if _, err := s.Where(taskTraceUndoRowCondition(kind, row)).Delete(bean); err != nil {
 				return err
 			}

@@ -372,6 +372,90 @@ describe('offline revisions of the same shared progress', () => {
 
 	const paragraphs = (...lines: string[]) => lines.map(line => `<p>${line}</p>`).join('')
 
+	it.each([true, false])('retains an offline edit of a deleted parent alongside a fresh save, fresh latest = %s', freshLatest => {
+		const notes = [
+			revision(1, 'fresh', '<p>FIRST</p>', 'tasktrace-empty-day-v1', freshLatest ? '02.000' : '01.000'),
+			revision(2, 'offline', '<p>NEXT</p>', 'OLD01', freshLatest ? '01.000' : '02.000'),
+		]
+		const expected = freshLatest ? '<p>NEXT</p><p>FIRST</p>' : '<p>FIRST</p><p>NEXT</p>'
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(expected)
+		expect(edit.siblings).toEqual([freshLatest ? 'offline' : 'fresh'])
+		expect(edit.mergedTeamIds).toEqual(expect.arrayContaining(['OLD01', 'tasktrace-empty-day-v1', ...edit.siblings]))
+		expect(finalProgressNotes(notes).map(note => note.ownProgress)).toEqual([expected])
+	})
+
+	it('does not treat legacy saves or known foreign parents as deleted versions of this author and day', () => {
+		const fresh = revision(4, 'fresh', '<p>FIRST</p>', 'tasktrace-empty-day-v1', '03.000')
+		const old = revision(1, 'OLD01', '<p>unrelated</p>', '', '00.000')
+		for (const history of [
+			[revision(2, 'legacy', '<p>legacy</p>', '')],
+			[revision(1, 'OLD01', '<p>bob</p>', '', '00.000', 'bob'), revision(2, 'offline', '<p>other</p>', 'OLD01')],
+			[{...old, comment: old.comment.replace(day, '2026-12-15')}, revision(2, 'offline', '<p>other</p>', 'OLD01')],
+		]) {
+			const edit = mergedDay([...history, fresh], day, 'alice')
+			expect(edit.html).toBe('<p>FIRST</p>')
+			expect(edit.siblings).toEqual([])
+		}
+	})
+
+	it('ignores ASCII whitespace between paragraphs while keeping authored spaces and empty blocks', () => {
+		const body = (left: string, right: string) =>
+			`<p>${left}</p>\n\t<p>  Keep   this </p>\r\n  <p></p><pre>line 1\n  line 2</pre><p>${right}</p>`
+		const notes = [
+			revision(1, 'base', body('A', 'B'), ''),
+			revision(2, 'a', body('left', 'B')),
+			revision(3, 'b', body('A', 'right')),
+		]
+		const expected = '<p>left</p><p>  Keep   this </p><p></p><pre>line 1\n  line 2</pre><p>right</p>'
+		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes)[0].ownProgress).toBe(expected)
+	})
+
+	it('preserves non-formatting text between complete paragraphs', () => {
+		for (const gap of ['bare text', '&nbsp;']) {
+			const body = (label: string) => '<p>Start</p>' + gap + '<p>' + label + '</p>'
+			const notes = [
+				revision(1, 'base', body('old'), ''),
+				revision(2, 'a', body('left')),
+				revision(3, 'b', body('right')),
+			]
+			expect(mergedDay(notes, day, 'alice').html).toBe(body('left') + body('right'))
+		}
+	})
+
+	const picture = (id: number) => `<img src="/api/v2/tasks/7/attachments/${id}">`
+
+	it('combines ordered image runs and one text edit at the ends of a shared paragraph', () => {
+		const block = (content: string) => '<p class="summary">' + content + '</p>'
+		const original = 'old &amp; text'
+		const updated = 'new &lt;text&gt;'
+		const notes = [
+			revision(1, 'base', block(original), ''),
+			revision(2, 'a', block(picture(1) + picture(2) + original + picture(3))),
+			revision(3, 'b', block(updated)),
+			revision(4, 'c', block(picture(2) + picture(4) + updated + picture(5) + picture(6))),
+		].reverse()
+		const expected = block(picture(1) + picture(2) + picture(4) + updated + picture(3) + picture(5) + picture(6))
+		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes)[0].ownProgress).toBe(expected)
+	})
+
+	it('keeps separate versions when image placement or the intended text is ambiguous', () => {
+		const image = picture(7)
+		for (const [base, left, right] of [
+			['<p>old</p>', '<p>one' + image + '</p>', '<p>two</p>'],
+			['<p>old</p>', '<p>o' + image + 'ld</p>', '<p>new</p>'],
+			['<p>old</p>', '<p>' + image + '</p>', '<p>new</p>'],
+			['<p>old</p>', '<p class="new">' + image + 'old</p>', '<p>new</p>'],
+			['<p>old</p>', '<p>' + image + '<strong>old</strong></p>', '<p>new</p>'],
+			['<p><em>old</em></p>', '<p>' + image + 'old</p>', '<p>new</p>'],
+		]) {
+			const notes = [revision(1, 'base', base, ''), revision(2, 'a', left), revision(3, 'b', right)]
+			expect(mergedDay(notes, day, 'alice').html).toBe(left + right)
+		}
+	})
+
 	it('merges three independent edits without restoring stale paragraphs or duplicating the common middle', () => {
 		const original = paragraphs('Old-A', 'Same', 'Old-B', 'Old-C')
 		const notes = [
@@ -392,6 +476,10 @@ describe('offline revisions of the same shared progress', () => {
 	})
 
 	it.each([
+		{scenario: 'one shared change and adjacent independent edits', branches: [['X', 'Y', 'C'], ['W', 'B', 'Z']], expected: ['X', 'W', 'Y', 'Z']},
+		{scenario: 'two equal spans remain in branch order', branches: [['X', 'Y', 'C'], ['W', 'V', 'C']], expected: ['X', 'Y', 'W', 'V', 'C']},
+		{scenario: 'an edit inside a deleted range', branches: [['C'], ['A', 'X', 'C']], expected: ['X', 'C']},
+		{scenario: 'an insertion inside a replaced range', branches: [['X', 'Y', 'C'], ['A', 'W', 'B', 'C']], expected: ['X', 'W', 'Y', 'C']},
 		{scenario: 'competing edits and an independent edit', branches: [['X', 'B', 'C'], ['Y', 'B', 'C'], ['A', 'B', 'Z']], expected: ['X', 'Y', 'B', 'Z']},
 		{scenario: 'deletion and an independent edit', branches: [['B', 'C'], ['A', 'B', 'Z']], expected: ['B', 'Z']},
 		{scenario: 'insertions on either side of a replacement', branches: [['A', 'before', 'B', 'C'], ['A', 'X', 'C'], ['A', 'B', 'after', 'C']], expected: ['A', 'before', 'X', 'after', 'C']},
