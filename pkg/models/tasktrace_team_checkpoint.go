@@ -40,44 +40,128 @@ type TaskTraceTeamSyncCheckpoint struct {
 
 func (TaskTraceTeamSyncCheckpoint) TableName() string { return "tasktrace_team_sync_checkpoints" }
 
-type taskTraceTeamSyncJournal struct {
-	ID         string                 `json:"id"`
-	Generation string                 `json:"generation"`
-	Before     TaskTraceTeamBinding   `json:"before"`
-	Previous   *TaskTraceTeamSnapshot `json:"previous,omitempty"`
+type taskTraceNewChild struct {
+	LocalID int64             `json:"local_id"`
+	Task    TaskTraceTeamTask `json:"task"`
 }
 
-func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, actor, device string, pruned map[string]bool, previousOverride ...*TaskTraceTeamSnapshot) (*TaskTraceTeamSyncCheckpoint, *TaskTraceTeamSnapshot, bool, error) {
+type taskTraceTeamSyncJournal struct {
+	Introduced       []taskTraceNewChild               `json:"introduced,omitempty"`
+	PublishedHash    string                            `json:"published_hash,omitempty"`
+	ReconnectDeleted map[string][]TaskTraceTeamComment `json:"reconnect_deleted,omitempty"`
+	ID               string                            `json:"id"`
+	Generation       string                            `json:"generation"`
+	Before           TaskTraceTeamBinding              `json:"before"`
+	Previous         *TaskTraceTeamSnapshot            `json:"previous,omitempty"`
+}
+
+func taskTraceTeamCheckpointID(shareID, actor, device string) string {
+	digest := sha256.Sum256([]byte(shareID + "\x00" + device + "\x00" + strings.ToLower(actor)))
+	return hex.EncodeToString(digest[:])
+}
+
+func taskTraceTeamJournalPath(id string) string {
+	return filepath.Join(filepath.Dir(taskTraceTeamStatePath()), "team-sync-recovery", id+".json")
+}
+
+// Record only the first local version of newly published children. If the
+// shared write succeeds but our transaction rolls back, another member can
+// edit those children before we retry. Their edits must be compared with
+// what we sent, never with an empty or already edited shared baseline.
+func taskTraceJournalNewChildren(checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, local TaskTraceTeamSnapshot) error {
+	var added []taskTraceNewChild
+	for _, task := range local.Tasks {
+		if _, exists := local.Base[task.NodeID]; !exists && binding.NodeTasks[task.NodeID] != 0 {
+			added = append(added, taskTraceNewChild{LocalID: binding.NodeTasks[task.NodeID], Task: task})
+		}
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	path := taskTraceTeamJournalPath(checkpoint.ID)
+	var journal taskTraceTeamSyncJournal
+	if err := taskTraceTeamReadJSON(path, &journal); err != nil {
+		return err
+	}
+	for _, child := range added {
+		if journal.Before.NodeTasks[child.Task.NodeID] == 0 {
+			journal.Introduced = append(journal.Introduced, child)
+		}
+	}
+	if len(journal.Introduced) == 0 {
+		return nil
+	}
+	return taskTraceTeamWriteJSON(path, &journal)
+}
+
+func (j *taskTraceTeamSyncJournal) recoverChildren(s *xorm.Session, manifest *TaskTraceTeamManifest, actor, device string, pruned map[string]bool) error {
+	for _, child := range j.Introduced {
+		node := child.Task.NodeID
+		if _, shared := manifest.Base[node]; !shared || pruned[node] {
+			continue
+		}
+		var local Task
+		found, err := s.Unscoped().ID(child.LocalID).Get(&local)
+		if err != nil {
+			return err
+		}
+		// A new row may have reused a rolled-back ID. Never associate it
+		// with a shared node unless its original immutable identity matches.
+		if !found || taskTraceNewSharedNode(j.Before.ShareID, actor, device, local) != node {
+			continue
+		}
+		if j.Before.NodeTasks == nil {
+			j.Before.NodeTasks = map[string]int64{}
+		}
+		if j.Before.Base == nil {
+			j.Before.Base = map[string]TaskTraceTeamBase{}
+		}
+		j.Before.NodeTasks[node] = local.ID
+		j.Before.Base[node] = taskTraceTeamBaseFromSnapshot(TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{child.Task}})[node]
+		if j.Previous != nil {
+			j.Previous.Tasks = append(j.Previous.Tasks, child.Task)
+		}
+	}
+	return nil
+}
+
+func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor, device string, pruned map[string]bool, previousOverride ...*TaskTraceTeamSnapshot) (*TaskTraceTeamSyncCheckpoint, *TaskTraceTeamSnapshot, bool, error) {
 	if !s.IsInTx() {
 		return nil, nil, false, errors.New("team synchronization requires a database transaction")
 	}
-	digest := sha256.Sum256([]byte(binding.ShareID + "\x00" + device + "\x00" + strings.ToLower(actor)))
-	id := hex.EncodeToString(digest[:])
-	path := filepath.Join(filepath.Dir(taskTraceTeamStatePath()), "team-sync-recovery", id+".json")
+	id := taskTraceTeamCheckpointID(binding.ShareID, actor, device)
+	path := taskTraceTeamJournalPath(id)
 	var previous *TaskTraceTeamSnapshot
 	recovered := false
 	var journal taskTraceTeamSyncJournal
-	if err := taskTraceTeamReadJSON(path, &journal); err == nil {
-		if journal.ID != id || journal.Generation == "" || journal.Before.ShareID != binding.ShareID || journal.Before.RootTaskID != binding.RootTaskID {
-			return nil, nil, false, errors.New("team synchronization recovery journal does not match the local task")
-		}
-		var committed TaskTraceTeamSyncCheckpoint
-		found, err := s.ID(id).Get(&committed)
-		if err != nil {
+	// A fresh import allocated the entire tree in this transaction. Any
+	// earlier attempt's numeric IDs were rolled back and must not be replayed.
+	if binding.PendingRootUID == "" {
+		if err := taskTraceTeamReadJSON(path, &journal); err == nil {
+			if journal.ID != id || journal.Generation == "" || journal.Before.ShareID != binding.ShareID || journal.Before.RootTaskID != binding.RootTaskID {
+				return nil, nil, false, errors.New("team synchronization recovery journal does not match the local task")
+			}
+			var committed TaskTraceTeamSyncCheckpoint
+			found, err := s.ID(id).Get(&committed)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if !found || committed.Generation != journal.Generation {
+				// Keep personal preferences and a relocated repository path. Only the
+				// synchronization metadata must return to the pre-transaction state.
+				if err := journal.recoverChildren(s, manifest, actor, device, pruned); err != nil {
+					return nil, nil, false, err
+				}
+				before := journal.Before
+				before.Repository, before.Secret, before.Notify = binding.Repository, binding.Secret, binding.Notify
+				before.OutstandingPriorities = binding.OutstandingPriorities
+				*binding = before
+				previous = journal.Previous
+				recovered = true
+			}
+		} else if !os.IsNotExist(err) {
 			return nil, nil, false, err
 		}
-		if !found || committed.Generation != journal.Generation {
-			// Keep personal preferences and a relocated repository path. Only the
-			// synchronization metadata must return to the pre-transaction state.
-			before := journal.Before
-			before.Repository, before.Secret, before.Notify = binding.Repository, binding.Secret, binding.Notify
-			before.OutstandingPriorities = binding.OutstandingPriorities
-			*binding = before
-			previous = journal.Previous
-			recovered = true
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, nil, false, err
 	}
 	if !recovered && len(previousOverride) > 0 {
 		// Reconnecting to a copied repository must compare against the local
@@ -94,6 +178,7 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, acto
 	}
 	checkpoint := &TaskTraceTeamSyncCheckpoint{ID: id, Generation: uuid.NewString()}
 	journal = taskTraceTeamSyncJournal{ID: id, Generation: checkpoint.Generation, Before: *binding, Previous: previous}
+	journal.Before.PendingRootUID = ""
 	taskTraceDropPrunedCheckpointRows(pruned, &journal)
 	if err := taskTraceTeamWriteJSON(path, &journal); err != nil {
 		return nil, nil, false, err
@@ -101,8 +186,9 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, acto
 	return checkpoint, previous, recovered, nil
 }
 
-func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding) error {
+func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, final TaskTraceTeamSnapshot, excluded map[string]bool) error {
 	stable := *binding
+	stable.PendingRootUID = ""
 	stable.LastSync = time.Time{}
 	content, err := json.Marshal(stable)
 	if err != nil {
@@ -110,12 +196,19 @@ func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheck
 	}
 	digest := sha256.Sum256(content)
 	checkpoint.Generation = hex.EncodeToString(digest[:16])
-	path := filepath.Join(filepath.Dir(taskTraceTeamStatePath()), "team-sync-recovery", checkpoint.ID+".json")
+	path := taskTraceTeamJournalPath(checkpoint.ID)
 	var journal taskTraceTeamSyncJournal
 	if err := taskTraceTeamReadJSON(path, &journal); err != nil {
 		return err
 	}
 	journal.Generation = checkpoint.Generation
+	journal.PublishedHash = binding.LastSnapshotHash
+	journal.ReconnectDeleted = taskTraceReconnectDeleted(final, excluded)
+	for node := range journal.ReconnectDeleted {
+		if _, ok := binding.Base[node]; !ok {
+			delete(journal.ReconnectDeleted, node)
+		}
+	}
 	if err := taskTraceTeamWriteJSON(path, &journal); err != nil {
 		return err
 	}

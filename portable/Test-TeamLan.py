@@ -452,6 +452,416 @@ def test_images_and_restart(server):
         verify_images(peers, pictures)
 
 
+def test_retry_published_child(server):
+    """The owner's edits between an interrupted publish and its retry must survive."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, _ = peers
+        first = member.task("First child", member.task_id)
+        second = member.task("Second child", first)
+        member.request("POST", f"/tasks/{second}/comments", {"comment": progress("bob", "New report")})
+        # Windows permits reading but prevents the final atomic state-file replacement.
+        with (member.data / "team-sync.json").open("rb"):
+            member.request("POST", SYNC, status=500)
+        member.stop()
+        owner.sync()
+        shared = owner.state["bindings"][0]["node_tasks"]
+        published = {
+            owner.request("GET", f"/tasks/{tid}")["title"]: node for node, tid in shared.items()
+        }
+        check(len(shared) == 4, "interrupted transaction never reached the other computer")
+        a, b = published["First child"], published["Second child"]
+        owner.request("PATCH", f"/tasks/{shared[a]}", {"title": "Owner revision"})
+        owner.sync()
+        member.start()
+        member.request("PATCH", f"/tasks/{first}", {"description": "Independent edit"})
+        exchange(*peers)
+        for peer in peers:
+            ids = peer.state["bindings"][0]["node_tasks"]
+            check(set(ids) == set(shared), f"{peer.name}: duplicated children after retry")
+            row = peer.request("GET", f"/tasks/{ids[a]}")
+            check(row["title"] == "Owner revision" and "Independent edit" in row["description"],
+                  f"{peer.name}: retry replaced another member's edit")
+            rows = peer.request("GET", f"/tasks/{ids[b]}/comments")["items"]
+            check(sum("New report" in r["comment"] for r in rows) == 1, "report lost or repeated")
+        ids = member.state["bindings"][0]["node_tasks"]
+        check((first, second) == (ids[a], ids[b]), "retry detached the original children")
+
+
+def test_retry_independent_identical_titles(server):
+    """A retry is one task, but two independent creations with the same title stay distinct."""
+    with clients(server, "bob", "carol") as peers:
+        children = []
+        for peer in peers:
+            tid = peer.task("Same title", peer.task_id)
+            report = progress(peer.name, "entry-" + peer.name)
+            peer.request("POST", f"/tasks/{tid}/comments", {"comment": report})
+            children.append(tid)
+        for peer in peers[1:]:
+            with (peer.data / "team-sync.json").open("rb"):
+                peer.request("POST", SYNC, status=500)
+        peers[0].sync()
+        exchange(*peers)
+        exchange(*peers)
+        shared = peers[0].state["bindings"][0]["node_tasks"]
+        check(len(shared) == 5, "wrong task count after two interrupted publishes")
+        for peer, child in zip(peers, children):
+            ids = peer.state["bindings"][0]["node_tasks"]
+            check(set(ids) == set(shared) and child in ids.values(), "lost or duplicated a child")
+            history = set()
+            for node in set(ids) - {"root", "child"}:
+                row, = peer.request("GET", f"/tasks/{ids[node]}/comments")["items"]
+                name, = [p.name for p in peers if "entry-" + p.name in row["comment"]]
+                if ids[node] == child:
+                    check(name == peer.name, "local child reassigned to another member")
+                history.add(name)
+            check(len(history) == 3, "reports on different tasks were combined")
+
+
+def test_retry_child_conflict(server):
+    """Only two real edits to the very same field need a choice on recovery."""
+    with clients(server, "bob") as (owner, member):
+        child = member.task("Original", member.task_id)
+        with (member.data / "team-sync.json").open("rb"):
+            member.request("POST", SYNC, status=500)
+        owner.sync()
+        shared = owner.state["bindings"][0]["node_tasks"]
+        node, = set(shared) - {"root", "child"}
+        owner.request("PATCH", f"/tasks/{shared[node]}", {"title": "Owner edit"})
+        owner.sync()
+        member.request("PATCH", f"/tasks/{child}", {"title": "Member edit"})
+        conflict = expect_title_conflict(member, "Owner edit", "Member edit")
+        resolve_choice(member, conflict, "Member edit")
+        exchange(owner, member)
+        for peer in (owner, member):
+            ids = peer.state["bindings"][0]["node_tasks"]
+            check(set(ids) == set(shared), "duplicate child after resolution")
+            check(peer.request("GET", f"/tasks/{ids[node]}")["title"] == "Member edit",
+                  "resolution lost on retry")
+
+
+def test_retry_failed_import(server):
+    """After a failed import SQLite can reuse a task ID for a private task."""
+    with clients(server, "bob") as (owner, _):
+        png = pixel((127, 18, 0))
+        owner.post(progress("alice", "Attached " + owner.upload(png)))
+        owner.sync()
+        missing = owner.folder / "attachments" / hashlib.sha256(png).hexdigest()
+        displaced = missing.with_name("temporarily-unavailable")
+        missing.rename(displaced)
+        peer = Peer(server, owner.root / "new-device", "bob")
+        try:
+            peer.start()
+            peer.request("POST", SYNC)
+            device = peer.state["device_id"]
+            peer.project = peer.request("POST", "/projects", {"title": "Target"})["id"]
+            body = {"link": owner.link, "project_id": peer.project}
+            failure = peer.request("POST", "/tasktrace/team/import", body, status=422)
+            check("read shared attachment" in str(failure), "expected an unavailable shared attachment")
+            displaced.rename(missing)
+            private = peer.task("Unrelated personal task")
+            peer.stop()
+            peer.start()
+            peer.import_from(owner)
+            exchange(owner, peer)
+            check(peer.state["device_id"] == device, "device identity changed")
+            check(private not in peer.state["bindings"][0]["node_tasks"].values(), "private task imported")
+            check(peer.request("GET", f"/tasks/{private}")["title"] == "Unrelated personal task",
+                  "private task overwritten")
+            check(set(owner.state["bindings"][0]["node_tasks"]) == {"root", "child"}, "private task shared")
+            report, = [r for r in peer.history() if "Attached" in r]
+            peer.check_image(report, png)
+        finally:
+            peer.stop()
+
+
+def test_published_before_revocation(server):
+    """A report already published must be readable even if its author loses access first."""
+    with clients(server, "bob", "carol") as (owner, writer, reader):
+        image = pixel((120, 60, 10))
+        writer.post(progress(writer.name, "Before revocation " + writer.upload(image)))
+        writer.sync()
+        owner.request("PUT", "/tasktrace/team/permissions", {
+            "task_id": owner.task_id, "share_id": owner.share,
+            "permissions": [{"username": writer.name, "read": False, "write": False}],
+        })
+        writer.request("POST", SYNC)
+        writer.request("GET", f"/tasks/{writer.task_id}", status=404)
+        reader.sync()
+        owner.sync()
+        for peer in (reader, owner):
+            row, = [r for r in peer.history() if "Before revocation" in r]
+            peer.check_image(row, image)
+        exchange(owner, reader)
+        for peer in (reader, owner):
+            row, = [r for r in peer.history() if "Before revocation" in r]
+            peer.check_image(row, image)
+
+
+def test_published_comment_access(server):
+    """Downgrade under the share lock before the owner pulls the member's changes."""
+    with clients(server, "bob") as (owner, member):
+        member.post("<p>Discussion before</p>")
+        member.post(progress(member.name, "Deleted daily progress"))
+        member.post("<p>Deleted discussion</p>")
+        exchange(member, owner)
+
+        def change(peer, before, after=None):
+            row, = [r for r in peer.rows() if before in r["comment"]]
+            body = {"comment": row["comment"].replace(before, after)} if after else None
+            peer.request("PUT" if body else "DELETE", f'{peer.comments}/{row["id"]}', body,
+                         previous=row["comment"])
+
+        change(member, "Discussion before", "Member edit")
+        change(member, "Deleted daily progress")
+        change(member, "Deleted discussion")
+        member.post(progress(member.name, "Authorized progress"))
+        member.post("<p>Authorized discussion</p>")
+        member.sync()
+        change(owner, "Discussion before", "Owner edit")
+
+        # Revoking both flags exercises the real, locked permission writer
+        # without asking Windows for any share or elevation. The test fixture
+        # then restores read access alone without granting new write access.
+        owner.request("PUT", "/tasktrace/team/permissions", {
+            "task_id": owner.task_id, "share_id": owner.share,
+            "permissions": [{"username": member.name, "read": False, "write": False}],
+        })
+        change_access(owner, member, "root", False)
+        member.sync()
+        owner.sync()
+        member.sync()
+
+        def verify(peer):
+            history = peer.history()
+            for text in ("Deleted daily progress", "Deleted discussion", "Discussion before"):
+                check(not any(text in row for row in history), f"{peer.name}: old comment returned: {text}")
+            for text in ("Authorized progress", "Authorized discussion", "Member edit", "Owner edit"):
+                check(sum(row.count(text) for row in history) == 1, f"{peer.name}: lost or repeated {text}")
+
+        verify(owner)
+        verify(member)
+        member.post("<p>Blocked</p>", status=403)
+        member.request("DELETE", f"/tasks/{member.task_id}")
+        member.request("POST", SYNC)
+        member.import_from(owner)
+        verify(member)
+        change_access(owner, member, "root", True)
+        exchange(member, owner)
+        verify(member)
+        verify(owner)
+
+
+def test_reconnect_without_peer_snapshot(server):
+    """A restored destination can lack a device's actor file but retain its field receipts."""
+    import shutil
+
+    with clients(server, "bob", "carol") as peers:
+        owner, unchanged, writer = peers
+        owner.post(checklist(item("keep", "Preserve"), item("one", "Original", "Old note")))
+        exchange(*peers)
+        restored = owner.root / "other-teamData"
+        excluded = [peer.state["device_id"] + ".json" for peer in (unchanged, writer)]
+        shutil.copytree(owner.team, restored, ignore=shutil.ignore_patterns(*excluded))
+        link = reconnected_link(owner, restored)
+        reconnect_peer(owner, link, restored)
+        remove_item(owner, "one")
+        change_task(owner, title="Owner revision")
+        owner.sync()
+
+        # The old endpoint accepted a real local edit. It must be compared
+        # with the deletion even after several successful old-endpoint polls.
+        writer.replace_list("Old note", "Separate edit")
+        writer.sync()
+        writer.sync()
+        reconnect_peer(unchanged, link, restored)
+        exchange(owner, unchanged)
+        for peer in (owner, unchanged):
+            check_task(peer, title="Owner revision")
+            html = peer.current_list()["comment"]
+            check("Preserve" in html and 'data-id="one"' not in html,
+                  f"{peer.name}: a stale item returned after a path change")
+
+        conflict, = reconnect_peer(writer, link, restored, conflicts=1)
+        check(conflict["field"] == "outstanding:one", "wrong reconnect conflict")
+        for peer in (writer, owner, unchanged):
+            conflict, = peer.sync(conflicts=1)["conflicts"]
+            choices = [opt["value"] for opt in conflict["options"]]
+            check(len(choices) == 2 and "" in choices and any("Separate edit" in v for v in choices),
+                  f"{peer.name}: an acknowledged edit or removal was lost during reconnect")
+            check(all("data-tasktrace-removed-base" not in v for v in choices),
+                  "a comparison marker became an editable item")
+        resolve_choice(unchanged, conflict, "")
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check("Preserve" in html and 'data-id="one"' not in html,
+                      f"{peer.name}: a removed item returned after choosing deletion")
+
+
+def test_reconnect_after_source_disappears(server):
+    """Recover a published deletion or an unsent one, never infer deletion of an unseen row."""
+    import shutil
+
+    for publish_delete in (False, True):
+        with clients(server, "bob") as peers:
+            owner, writer = peers
+            writer.post("<p>Published before copying</p>")
+            writer.sync()
+            restored = owner.root / "other-teamData"
+            shutil.copytree(owner.team, restored)
+            link = reconnected_link(owner, restored)
+            reconnect_peer(owner, link, restored)
+            owner.post("<p>Only visible at destination</p>")
+            owner.sync()
+            row, = [r for r in writer.rows() if "Published before copying" in r["comment"]]
+            writer.request("DELETE", f'{writer.comments}/{row["id"]}', previous=row["comment"])
+            if publish_delete:
+                writer.sync()
+                journal = read_json(next((writer.data / "team-sync-recovery").glob("*.json")))
+                deleted, = journal["reconnect_deleted"]["root"]
+                check(deleted["deleted"] and not deleted["body"], "deletion checkpoint kept a body")
+            owner.folder.rename(owner.folder.with_name("disconnected"))
+            writer.stop()
+            writer.start()
+            reconnect_peer(writer, link, restored)
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    history = peer.history()
+                    check(not any("Published before copying" in c for c in history),
+                          f"{peer.name}: a deleted comment was revived")
+                    check(sum("Only visible at destination" in c for c in history) == 1,
+                          f"{peer.name}: destination-only comment was lost or duplicated")
+
+
+def reconnected_link(owner, directory):
+    address = json.loads(base64.urlsafe_b64decode(owner.link.split("/")[-1] + "==="))
+    address["repository"] = str(directory)
+    address["repositories"] = []
+    data = base64.urlsafe_b64encode(json.dumps(address).encode()).rstrip(b"=").decode()
+    return "tasktrace-team://import/" + data
+
+
+def reconnect_peer(peer, link, directory, *, conflicts=0):
+    body = dict(link=link, project_id=peer.project)
+    result = peer.request("POST", "/tasktrace/team/import", body)
+    binding, = result["bindings"]
+    check(not binding.get("last_error") and len(result["conflicts"]) == conflicts,
+          f"{peer.name}: unexpected reconnect error or conflict")
+    check(Path(peer.state["bindings"][0]["repository"]) == directory, "wrong reconnect directory")
+    check(peer.task_id == binding["root_task_id"], "reconnect created a duplicate task")
+    return result["conflicts"]
+
+
+def test_reconnect_twice_same_route(server):
+    """A committed visit must advance the common base before the next reconnect."""
+    import shutil
+
+    with clients(server, "bob") as peers:
+        owner, member = peers
+        owner.post(checklist(item("keep", "Preserve"), item("one", "Original")))
+        exchange(*peers)
+        restored = owner.root / "other-teamData"
+        shutil.copytree(owner.team, restored)
+        link = reconnected_link(owner, restored)
+        for peer in peers:
+            reconnect_peer(peer, link, restored)
+        change_task(member, title="Already accepted")
+        member.replace_list("Original", "Already accepted item")
+        exchange(*peers)
+        exchange(*peers)
+        reconnect_peer(member, owner.link, owner.team)
+        member.sync()
+        change_task(owner, title="Current title")
+        remove_item(owner, "one")
+        owner.sync()
+        owner.sync()
+        reconnect_peer(member, link, restored)
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, title="Current title")
+            html = peer.current_list()["comment"]
+            check("Preserve" in html and 'data-id="one"' not in html,
+                  f"{peer.name}: the first visit's baseline caused a regression")
+
+
+def test_overlapping_share_notifications(server):
+    """A report on one task shared via both its own and its parent's link is one event."""
+    def sync(peer):
+        status = peer.request("POST", SYNC)
+        check(len(status["bindings"]) == 2 and not status["conflicts"], "overlap sync failed")
+        for binding in status["bindings"]:
+            check(not binding.get("last_error"), f"{peer.name}: {binding.get('last_error')}")
+        return status
+
+    with clients(server, "bob") as (owner, member):
+        # Simulate sharing the previously private parent without an SMB permission prompt.
+        owner.stop()
+        with closing(sqlite3.connect(owner.database.as_uri() + "?mode=ro", uri=True)) as db:
+            ids = dict(db.execute("SELECT title, id FROM tasks WHERE project_id=?", (owner.project,)))
+        nodes = dict(parent="Private parent", shared="Shared", inner="Child", sibling="Private sibling")
+        mapping = {node: ids[title] for node, title in nodes.items()}
+        share = str(uuid.uuid4())
+        secret = secrets.token_urlsafe(32)
+        folder = owner.team / "tasks" / share
+        folder.mkdir(parents=True)
+        manifest = read_json(owner.folder / "manifest.json")
+        base = {key: dict(manifest["base"]["root"], title=title) for key, title in nodes.items()}
+        manifest.update(
+            share_id=share, root_node="parent", base=base,
+            token_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            permissions={node: manifest["permissions"]["root"] for node in nodes},
+        )
+        write_json(folder / "manifest.json", manifest)
+        state = owner.state
+        state["bindings"].append(dict(
+            share_id=share, owner=owner.name, members=manifest["members"], secret=secret,
+            repository=str(owner.team), root_task_id=mapping["parent"], project_id=owner.project,
+            node_tasks=mapping, base=base, notify=True,
+        ))
+        write_json(owner.data / "team-sync.json", state)
+        owner.start()
+        parent, = [b for b in sync(owner)["bindings"] if b["share_id"] == share]
+
+        # Mark a report read before importing the other link.
+        path = f'/tasks/{mapping["inner"]}/comments'
+        owner.request("POST", path, {"comment": progress(owner.name, "same report")})
+        sync(owner)
+        first, = member.sync()["notifications"]
+        event = first["id"]
+        actions = "/tasktrace/team/notifications/"
+        history = "/tasktrace/notifications/history"
+        member.request("POST", actions + "read", {"ids": [event]})
+        member.request("POST", "/tasktrace/team/import", dict(link=parent["link"], project_id=member.project))
+        one, = sync(member)["notifications"]
+        check(one["id"] == event and one["read"] and one["comment_id"], "read receipt lost")
+        duplicate_path = folder / "notifications" / member.name / (event + ".json")
+        duplicate = read_json(duplicate_path)
+        check(duplicate["node_id"] == "inner", "missing parent-link notification fixture")
+        # The first link loses access. The second must stay readable on its own.
+        change_access(owner, member, "child", False, readable=False)
+        visible, = sync(member)["notifications"]
+        check(visible["share_id"] == share and visible["read"], "revoked link won")
+        cleared = member.request("POST", actions + "delete", {"ids": [event]})
+        check(not cleared["notifications"], "delete left a duplicate")
+        archived, = member.request("GET", history)
+        check(archived["team"]["share_id"] == share, "archive did not use the readable route")
+        change_access(owner, member, "child", True)
+        write_json(duplicate_path, duplicate)
+        check(not sync(member)["notifications"], "old share replay revived a cleared event")
+        # Matching text is never sufficient to combine two different reports.
+        owner.request("POST", path, {"comment": progress(owner.name, "same report")})
+        sync(owner)
+        second, = sync(member)["notifications"]
+        check(second["id"] != event and not second["read"], "independent report was collapsed")
+        cleared = member.request("POST", actions + "delete", {"ids": []})
+        check(not cleared["notifications"], "clear all left an event")
+        rows = member.request("GET", history)
+        check(len(rows) == 2 and {r["team"]["id"] for r in rows} == {event, second["id"]},
+              "missing or duplicate history after clear all")
+
+
 def test_disconnect(server):
     with clients(server, "bob", "readonly") as peers:
         owner, member, reader = peers
@@ -1654,6 +2064,16 @@ def main():
     tests = (
         test_sqlite_writer,
         test_images_and_restart,
+        test_retry_published_child,
+        test_retry_independent_identical_titles,
+        test_retry_child_conflict,
+        test_retry_failed_import,
+        test_published_before_revocation,
+        test_published_comment_access,
+        test_reconnect_without_peer_snapshot,
+        test_reconnect_after_source_disappears,
+        test_reconnect_twice_same_route,
+        test_overlapping_share_notifications,
         test_disconnect,
         test_comment_access,
         test_offline_comment_revert,

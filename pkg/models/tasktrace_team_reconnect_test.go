@@ -275,3 +275,69 @@ func TestTaskTraceTeamReconnectRejectsDifferentIdentity(t *testing.T) {
 		})
 	}
 }
+
+// The old path can disappear after a single sync. Only deleted events are
+// needed in the reconnect checkpoint, and only for visible, unpruned rows.
+func TestTaskTraceReconnectDeletedComments(t *testing.T) {
+	comments := []TaskTraceTeamComment{
+		{ID: "live", Body: "ordinary text"},
+		{ID: "removed", Body: "discard me", Deleted: true, Author: "writer", Updated: time.Unix(123, 0)},
+	}
+	snapshot := TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{
+		{NodeID: "root", Comments: comments},
+		{NodeID: "private", Comments: comments},
+		{NodeID: "hidden", Comments: comments},
+	}}
+	removed := taskTraceReconnectDeleted(snapshot, map[string]bool{"private": true, "hidden": true})
+	require.Len(t, removed, 1)
+	require.Len(t, removed["root"], 1)
+	event := removed["root"][0]
+	require.Equal(t, "removed", event.ID)
+	require.Equal(t, "writer", event.Author)
+	require.Equal(t, time.Unix(123, 0), event.Updated)
+	require.Empty(t, event.Body)
+	require.Equal(t, "discard me", comments[1].Body)
+}
+
+func TestTaskTraceReconnectMissingDevice(t *testing.T) {
+	const node, field = "root", "outstanding:one"
+	list := func(title string) string {
+		return taskTraceTeamOutstandingHTML(map[string]string{"one": title}, nil)
+	}
+	old := TaskTraceTeamBase{Title: "Original", Outstanding: list("Old")}
+	binding := TaskTraceTeamBinding{ShareID: "share", Base: map[string]TaskTraceTeamBase{node: old}}
+	target := TaskTraceTeamBase{Title: "Changed"}
+	manifest := TaskTraceTeamManifest{ShareID: binding.ShareID, Base: map[string]TaskTraceTeamBase{node: target},
+		AcceptedFields: map[string]string{taskTraceRemovalCheckpoint(binding.ShareID, node, "one"): "removed"}}
+	task := TaskTraceTeamTask{NodeID: node, Title: old.Title, Outstanding: old.Outstanding}
+	peer := TaskTraceTeamSnapshot{Actor: "writer", DeviceID: "desktop", Base: binding.Base, Tasks: []TaskTraceTeamTask{task}}
+	for _, key := range []string{"title", field} {
+		id, digest := taskTraceTeamFieldReceipt(peer, task, key)
+		manifest.AcceptedFields[id] = digest
+	}
+	base := taskTraceReconnectMissingBase(&binding, &manifest, peer.Actor, peer.DeviceID, node)
+	require.Equal(t, old.Title, base.Title)
+	require.Equal(t, old.Outstanding, base.Outstanding)
+	peer.Base = map[string]TaskTraceTeamBase{node: base}
+	value, _, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{peer}, &manifest, node, field, "", "", task)
+	require.False(t, conflict)
+	require.Empty(t, value)
+
+	// The source independently acknowledged another version after the fork.
+	// This is not the version proven to be stale at the destination.
+	old.Outstanding = list("New note")
+	binding.Base[node] = old
+	task.Outstanding = old.Outstanding
+	peer.Tasks[0] = task
+	peer.Base[node] = taskTraceReconnectMissingBase(&binding, &manifest, peer.Actor, peer.DeviceID, node)
+	_, options, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{peer}, &manifest, node, field, "", "", task)
+	require.True(t, conflict)
+	require.Len(t, options, 2)
+	var found, deleted bool
+	for _, option := range options {
+		require.NotContains(t, option.Value, "data-tasktrace-removed-base")
+		found = found || strings.Contains(option.Value, "New note")
+		deleted = deleted || option.Value == ""
+	}
+	require.True(t, found && deleted)
+}

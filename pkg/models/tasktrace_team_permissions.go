@@ -509,12 +509,26 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 		snapshot.Base = taskTraceTeamCopyBase(snapshot.Base)
 		tasks := make([]TaskTraceTeamTask, 0, len(snapshot.Tasks))
 		for _, task := range snapshot.Tasks {
-			if !taskTraceTeamCan(manifest, task.NodeID, "", snapshot.Actor, false) {
+			readable := taskTraceTeamCan(manifest, task.NodeID, "", snapshot.Actor, false)
+			if !readable && (len(manifest.AcceptedComments) == 0 || binding.NodeTasks[task.NodeID] == 0) {
 				continue
 			}
 			base, hasBase := manifest.Base[task.NodeID]
 			if !hasBase {
 				base, hasBase = binding.Base[task.NodeID]
+			}
+			if !readable {
+				// A former member can contribute only the exact previously
+				// committed events on a known task. Never import their current
+				// task fields, hierarchy, removals or unrelated attachments.
+				approved := taskTraceAcceptedComments(manifest, snapshot, task)
+				if !hasBase || len(approved) == 0 {
+					continue
+				}
+				task = taskTracePublishedCommentProjection(task, base, approved)
+				snapshot.Base[task.NodeID] = base
+				tasks = append(tasks, task)
+				continue
 			}
 			acknowledged, hasAcknowledged := snapshot.Base[task.NodeID]
 			if !hasAcknowledged {
@@ -532,7 +546,8 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 				if base.CompletionKnown {
 					task.PercentDone = taskTraceCompletionPointer(base.PercentDone)
 				}
-				task.Comments = taskTraceWritableItemActivities(nil, task, manifest, snapshot.Actor)
+				accepted := taskTraceAcceptedComments(manifest, snapshot, task)
+				task.Comments = taskTraceWritableItemActivities(accepted, task, manifest, snapshot.Actor)
 				acknowledged.Title = base.Title
 				acknowledged.Description = base.Description
 				acknowledged.Done = base.Done

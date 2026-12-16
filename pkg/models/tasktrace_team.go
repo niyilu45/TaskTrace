@@ -66,17 +66,18 @@ type TaskTraceTeamRepositoryMember struct {
 }
 
 type TaskTraceTeamManifest struct {
-	Schema         int                                        `json:"schema"`
-	ShareID        string                                     `json:"share_id"`
-	RootNode       string                                     `json:"root_node"`
-	Owner          string                                     `json:"owner"`
-	Members        []string                                   `json:"members"`
-	Permissions    map[string][]TaskTraceTeamMemberPermission `json:"permissions,omitempty"`
-	Base           map[string]TaskTraceTeamBase               `json:"base,omitempty"`
-	AcceptedFields map[string]string                          `json:"accepted_fields,omitempty"`
-	TokenHash      string                                     `json:"token_hash"`
-	Created        time.Time                                  `json:"created"`
-	Updated        time.Time                                  `json:"updated"`
+	AcceptedComments map[string]string                          `json:"accepted_comments,omitempty"`
+	Schema           int                                        `json:"schema"`
+	ShareID          string                                     `json:"share_id"`
+	RootNode         string                                     `json:"root_node"`
+	Owner            string                                     `json:"owner"`
+	Members          []string                                   `json:"members"`
+	Permissions      map[string][]TaskTraceTeamMemberPermission `json:"permissions,omitempty"`
+	Base             map[string]TaskTraceTeamBase               `json:"base,omitempty"`
+	AcceptedFields   map[string]string                          `json:"accepted_fields,omitempty"`
+	TokenHash        string                                     `json:"token_hash"`
+	Created          time.Time                                  `json:"created"`
+	Updated          time.Time                                  `json:"updated"`
 }
 
 type TaskTraceTeamComment struct {
@@ -159,6 +160,7 @@ type TaskTraceTeamConflict struct {
 }
 
 type TaskTraceTeamBinding struct {
+	PendingRootUID        string                            `json:"pending_root_uid,omitempty"`
 	DeniedRead            map[string]bool                   `json:"denied_read,omitempty"`
 	TaskStates            map[string]TaskTraceTeamTaskState `json:"task_states,omitempty"`
 	ShareID               string                            `json:"share_id"`
@@ -436,6 +438,26 @@ func taskTraceTeamLoadState() (taskTraceTeamState, error) {
 	}
 	if state.Schema == 0 {
 		state.Schema = taskTraceTeamSchema
+	}
+	// The JSON file may reach disk just before the SQL transaction commits.
+	// A rolled-back root ID can be reused by an unrelated private task.
+	for i := len(state.Bindings) - 1; i >= 0; i-- {
+		b := &state.Bindings[i]
+		if b.PendingRootUID == "" {
+			continue
+		}
+		reader := db.NewReadSession()
+		var root Task
+		found, err := reader.Unscoped().ID(b.RootTaskID).Cols("uid").Get(&root)
+		reader.Close()
+		if err != nil {
+			return state, fmt.Errorf("verify pending team import: %w", err)
+		}
+		if !found || root.UID != b.PendingRootUID {
+			state.Bindings = append(state.Bindings[:i], state.Bindings[i+1:]...)
+			continue
+		}
+		b.PendingRootUID = ""
 	}
 	return state, nil
 }
@@ -982,6 +1004,14 @@ func taskTraceTeamExportAttachments(s *xorm.Session, binding *TaskTraceTeamBindi
 	return result, nil
 }
 
+// A publish can reach another computer before the local database and
+// binding commit. Retrying must publish the same node, even after a rename.
+// Existing bindings (including the original random IDs) are never remapped.
+func taskTraceNewSharedNode(shareID, actor, device string, task Task) string {
+	key := strings.Join([]string{"tasktrace-node-v1", shareID, strings.ToLower(taskTraceTeamMembershipName(actor)), device, strconv.FormatInt(task.ID, 10), task.UID}, "\x00")
+	return uuid.NewHash(sha256.New(), uuid.NameSpaceOID, []byte(key), 8).String()
+}
+
 func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, actor, device string) (TaskTraceTeamSnapshot, error) {
 	if binding.NodeTasks == nil {
 		binding.NodeTasks = map[string]int64{}
@@ -1021,7 +1051,15 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 	}
 	for _, taskID := range ids {
 		if taskTraceTeamNodeForTask(binding, taskID) == "" {
-			binding.NodeTasks[uuid.NewString()] = taskID
+			task, err := GetTaskByIDSimple(s, taskID)
+			if err != nil {
+				return TaskTraceTeamSnapshot{}, err
+			}
+			node := taskTraceNewSharedNode(binding.ShareID, actor, device, task)
+			if existing, ok := binding.NodeTasks[node]; ok && existing != taskID {
+				return TaskTraceTeamSnapshot{}, errors.New("shared task identity is already mapped to a different task")
+			}
+			binding.NodeTasks[node] = taskID
 		}
 	}
 	suspended, err := taskTraceTeamSuspendedBranches(s, binding)
@@ -2630,7 +2668,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return err
 	}
 	pruned := removed.prunedNodes()
-	checkpoint, previousLocal, recovered, err := taskTraceTeamBeginSync(s, binding, actor, state.DeviceID, pruned, previousOverride...)
+	checkpoint, previousLocal, recovered, err := taskTraceTeamBeginSync(s, binding, &manifest, actor, state.DeviceID, pruned, previousOverride...)
 	if err != nil {
 		return err
 	}
@@ -2719,6 +2757,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	revertedTimes := taskTraceTeamReconcileLocalCommentEvents(&local, previousLocal, time.Now().UTC())
 	localHash := taskTraceTeamSnapshotHash(local)
 	localChanged := binding.LastSnapshotHash != "" && binding.LastSnapshotHash != localHash
+	if err := taskTraceJournalNewChildren(checkpoint, binding, local); err != nil {
+		return err
+	}
 	if err := taskTraceTeamWriteSnapshot(binding, local); err != nil {
 		return err
 	}
@@ -3071,7 +3112,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			created = time.Now().UTC()
 		}
 		notice := TaskTraceTeamNotification{
-			ID:              taskTraceTeamProgressNotificationID(binding.ShareID, actor, progressChange),
+			ID:              taskTraceTeamLocalNoticeID(s, binding, state.DeviceID, actor, progressChange),
 			ShareID:         binding.ShareID,
 			Actor:           actor,
 			Avatar:          local.Avatar,
@@ -3117,7 +3158,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := removed.prunePublished(s, state, binding, final, retainPending); err != nil {
 		return err
 	}
-	return taskTraceTeamFinishSync(s, checkpoint, binding)
+	return taskTraceTeamFinishSync(s, checkpoint, binding, final, excluded)
 }
 
 func taskTraceTeamUpdateMembersLocked(s *xorm.Session, a web.Auth, state taskTraceTeamState, binding *TaskTraceTeamBinding, requested []string, actor string) (*TaskTraceTeamStatus, error) {
@@ -3258,9 +3299,26 @@ func TaskTraceTeamShare(s *xorm.Session, a web.Auth, request TaskTraceTeamShareR
 	return &status, err
 }
 
+var ErrTaskTraceTeamImportCommit = errors.New("save imported team task")
+
 func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImportRequest) (*TaskTraceTeamStatus, error) {
 	taskTraceTeamMu.Lock()
 	defer taskTraceTeamMu.Unlock()
+
+	// Finish an HTTP import before another sync can inspect the new mapping.
+	// Internal callers that supplied a transaction retain ownership of it.
+	own := !s.IsInTx()
+	status, err := taskTraceTeamImportLocked(s, a, request)
+	if err != nil || !own {
+		return status, err
+	}
+	if err := s.Commit(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTaskTraceTeamImportCommit, err)
+	}
+	return status, nil
+}
+
+func taskTraceTeamImportLocked(s *xorm.Session, a web.Auth, request TaskTraceTeamImportRequest) (*TaskTraceTeamStatus, error) {
 	if !taskTraceTeamEnabled() {
 		return nil, errors.New("TaskTrace team sync is unavailable")
 	}
@@ -3352,39 +3410,9 @@ func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImpor
 		LocalAttachments: map[string]int64{},
 		Notify:           true,
 	}
-	snapshots, err := taskTraceTeamReadSnapshots(&binding)
-	if err != nil {
-		return nil, fmt.Errorf("read team task: %w", err)
-	}
-	snapshots = taskTraceTeamLatestActorSnapshots(snapshots)
-	if len(snapshots) == 0 {
-		return nil, errors.New("the shared task has no data")
-	}
-	snapshots, err = taskTraceTeamApplyTaskStates(s, a, &binding, &manifest, snapshots)
-	if err != nil {
+	if err := taskTracePrepareImportedTree(s, a, &binding, &manifest, u.Username, state.DeviceID); err != nil {
 		return nil, err
 	}
-	if taskTraceTeamTaskDeleted(&binding, manifest.RootNode) {
-		return nil, errors.New("the shared task was deleted; ask its owner to restore it before importing")
-	}
-	if !taskTraceTeamCan(&manifest, manifest.RootNode, "", u.Username, false) {
-		return nil, ErrGenericForbidden{}
-	}
-	if _, err := taskTraceTeamCreateMissingTasks(s, a, &binding, snapshots, taskTraceTeamUnreadable(&manifest, u.Username, snapshots)); err != nil {
-		return nil, err
-	}
-	binding.RootTaskID = binding.NodeTasks[manifest.RootNode]
-	if binding.RootTaskID == 0 {
-		return nil, errors.New("the shared task root is missing")
-	}
-	// These newly created local tasks have not imported comments/outstanding
-	// items yet. Acknowledging the remote baseline here would turn their empty
-	// lists into deliberate deletions when the importing member has write access.
-	initial, err := taskTraceTeamBuildSnapshot(s, &binding, u.Username, state.DeviceID)
-	if err != nil {
-		return nil, err
-	}
-	binding.Base = taskTraceTeamBaseFromSnapshot(initial)
 	state.Bindings = append(state.Bindings, binding)
 	importedBinding := &state.Bindings[len(state.Bindings)-1]
 	if err := taskTraceTeamMergeBinding(s, a, &state, importedBinding, u.Username); err != nil {
@@ -3395,6 +3423,51 @@ func TaskTraceTeamImport(s *xorm.Session, a web.Auth, request TaskTraceTeamImpor
 	}
 	status, err := taskTraceTeamStatusLockedFast(s, a, state)
 	return &status, err
+}
+
+func taskTracePrepareImportedTree(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor, device string) error {
+	snapshots, err := taskTraceTeamReadSnapshots(binding)
+	if err != nil {
+		return fmt.Errorf("read team task: %w", err)
+	}
+	snapshots = taskTraceTeamLatestActorSnapshots(snapshots)
+	if len(snapshots) == 0 {
+		return errors.New("the shared task has no data")
+	}
+	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, manifest, snapshots)
+	if err != nil {
+		return err
+	}
+	if taskTraceTeamTaskDeleted(binding, manifest.RootNode) {
+		return errors.New("the shared task was deleted; ask its owner to restore it before importing")
+	}
+	if !taskTraceTeamCan(manifest, manifest.RootNode, "", actor, false) {
+		return ErrGenericForbidden{}
+	}
+	if _, err := taskTraceTeamCreateMissingTasks(s, a, binding, snapshots, taskTraceTeamUnreadable(manifest, actor, snapshots)); err != nil {
+		return err
+	}
+	binding.RootTaskID = binding.NodeTasks[manifest.RootNode]
+	if binding.RootTaskID == 0 {
+		return errors.New("the shared task root is missing")
+	}
+	root, err := GetTaskByIDSimple(s, binding.RootTaskID)
+	if err != nil {
+		return err
+	}
+	if root.UID == "" {
+		return errors.New("new shared task has no local identifier")
+	}
+	binding.PendingRootUID = root.UID
+	// These newly created local tasks have not imported comments/outstanding
+	// items yet. Acknowledging the remote baseline here would turn their empty
+	// lists into deliberate deletions when the importing member has write access.
+	initial, err := taskTraceTeamBuildSnapshot(s, binding, actor, device)
+	if err != nil {
+		return err
+	}
+	binding.Base = taskTraceTeamBaseFromSnapshot(initial)
+	return nil
 }
 
 func TaskTraceTeamSync(s *xorm.Session, a web.Auth, compact ...bool) (*TaskTraceTeamStatus, error) {
@@ -3709,7 +3782,7 @@ func TaskTraceTeamNotificationsDelete(s *xorm.Session, a web.Auth, request TaskT
 	}
 	// Persist history before removing any shared notification. Personal receipts
 	// also let read-only members clear their own inbox and suppress old replays.
-	if err := taskTraceArchiveNotifications(u.Username, archived); err != nil {
+	if err := taskTraceArchiveNotifications(u.Username, taskTraceTeamGroupArchived(archived)); err != nil {
 		return nil, err
 	}
 	for _, path := range paths {
@@ -3761,7 +3834,7 @@ func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, 
 			if history.Dismissed[taskTraceTeamNotificationHistoryKey(binding.ShareID, notice.ID)] {
 				continue
 			}
-			notice.Read = read[notice.ID]
+			notice.Read = read[notice.ID] || history.ReadEvents[notice.ID]
 			notice.Avatar = taskTraceTeamSafeAvatar(notice.Avatar)
 			taskTraceTeamResolveNotificationTarget(s, binding, &notice)
 			if taskTraceTeamNoticeVisible(binding, &notice) {
@@ -3960,6 +4033,7 @@ func taskTraceTeamStatusLockedWithAccessScan(s *xorm.Session, a web.Auth, state 
 	for _, profile := range status.Profiles {
 		avatarByActor[strings.ToLower(profile.Username)] = profile.Avatar
 	}
+	status.Notifications = taskTraceTeamDistinctNotices(status.Notifications)
 	for i := range status.Notifications {
 		if status.Notifications[i].Avatar == "" {
 			status.Notifications[i].Avatar = avatarByActor[strings.ToLower(status.Notifications[i].Actor)]

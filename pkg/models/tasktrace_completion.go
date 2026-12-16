@@ -212,8 +212,18 @@ func taskTraceTeamWriteManifest(path string, manifest *TaskTraceTeamManifest) er
 		}
 	}
 	var previous TaskTraceTeamManifest
-	if err := taskTraceTeamReadJSON(path, &previous); err == nil && reflect.DeepEqual(previous, *manifest) {
-		return nil
+	err = taskTraceTeamReadJSON(path, &previous)
+	if err == nil {
+		if reflect.DeepEqual(previous, *manifest) {
+			return nil
+		}
+		if !reflect.DeepEqual(previous.Permissions, manifest.Permissions) {
+			if err := taskTraceRecordPublishedComments(path, &previous, manifest); err != nil {
+				return err
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	return taskTraceTeamWriteJSON(path, manifest)
 }

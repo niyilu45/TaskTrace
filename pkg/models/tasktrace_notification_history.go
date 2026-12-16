@@ -45,7 +45,8 @@ type TaskTraceNotificationHistoryEntry struct {
 
 type taskTraceNotificationHistoryRecord struct {
 	TaskTraceNotificationHistoryEntry
-	ProjectID int64 `json:"project_id,omitempty"`
+	ProjectID  int64                       `json:"project_id,omitempty"`
+	Alternates []taskTraceTeamNoticeTarget `json:"team_targets,omitempty"`
 }
 
 type taskTraceNotificationHistoryState struct {
@@ -53,7 +54,8 @@ type taskTraceNotificationHistoryState struct {
 	Entries  []taskTraceNotificationHistoryRecord `json:"entries"`
 	// Keep lightweight receipts after history expires so an older peer replaying
 	// the same shared file cannot put an already-cleared notice back in the inbox.
-	Dismissed map[string]bool `json:"dismissed"`
+	Dismissed  map[string]bool `json:"dismissed"`
+	ReadEvents map[string]bool `json:"read_events,omitempty"`
 }
 
 var taskTraceNotificationHistoryMu sync.Mutex
@@ -166,6 +168,7 @@ func taskTraceArchiveNotifications(username string, entries []taskTraceNotificat
 		if entry.Team != nil {
 			entry.Team.Read = true
 			state.Dismissed[entry.ID] = true
+			delete(state.ReadEvents, entry.Team.ID)
 		}
 		if entry.Notification != nil && entry.Notification.ReadAt.IsZero() {
 			entry.Notification.ReadAt = now
@@ -178,6 +181,9 @@ func taskTraceArchiveNotifications(username string, entries []taskTraceNotificat
 }
 
 func taskTraceTeamNotificationHistoryKey(shareID, id string) string {
+	if taskTraceTeamEventNotice(id) {
+		return "team:event:" + id
+	}
 	return "team:" + shareID + ":" + id
 }
 
@@ -214,7 +220,12 @@ func TaskTraceNotificationHistory(s *xorm.Session, a web.Auth) ([]TaskTraceNotif
 			}
 		}
 		if entry.Team != nil {
-			if binding := taskTraceTeamFindBinding(&team, entry.Team.ShareID); binding != nil {
+			if taskTraceTeamEventNotice(entry.Team.ID) {
+				entry.Team = taskTraceTeamResolveArchivedNotice(s, &team, &record)
+				if entry.Team == nil {
+					continue
+				}
+			} else if binding := taskTraceTeamFindBinding(&team, entry.Team.ShareID); binding != nil {
 				taskTraceTeamResolveNotificationTarget(s, binding, entry.Team)
 				if !taskTraceTeamNoticeVisible(binding, entry.Team) {
 					continue

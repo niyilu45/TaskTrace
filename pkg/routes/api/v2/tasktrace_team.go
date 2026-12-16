@@ -174,11 +174,11 @@ func taskTraceTeamImport(ctx context.Context, in *struct {
 	defer s.Close()
 	defer events.CleanupPending(s)
 	status, err := models.TaskTraceTeamImport(s, a, in.Body)
+	if errors.Is(err, models.ErrTaskTraceTeamImportCommit) {
+		return nil, huma.Error500InternalServerError("save imported team task", err)
+	}
 	if err != nil {
 		return nil, huma.Error422UnprocessableEntity("cannot import team task", err)
-	}
-	if err := s.Commit(); err != nil {
-		return nil, huma.Error500InternalServerError("save imported team task", err)
 	}
 	return &singleBody[models.TaskTraceTeamStatus]{Body: status}, nil
 }

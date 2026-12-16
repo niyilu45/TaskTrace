@@ -32,21 +32,29 @@ func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTrace
 	if binding.Secret != link.Secret || !taskTraceTeamMembersEqual(binding.Owner, manifest.Owner) || binding.NodeTasks[manifest.RootNode] != binding.RootTaskID {
 		return nil, errors.New("the new link does not match the existing collaboration identity or shared root")
 	}
-	var previous *TaskTraceTeamSnapshot
-	var snapshot TaskTraceTeamSnapshot
-	if err := taskTraceTeamReadJSON(taskTraceTeamSnapshotPath(binding, actor, state.DeviceID), &snapshot); err == nil {
-		if snapshot.Schema != taskTraceTeamSchema || snapshot.ShareID != binding.ShareID || snapshot.DeviceID != state.DeviceID || !taskTraceTeamMembersEqual(snapshot.Actor, actor) {
-			return nil, errors.New("the original collaboration snapshot does not match this installation")
-		}
-		previous = &snapshot
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read original collaboration history before reconnecting: %w", err)
-	}
 	originalRepository := binding.Repository
+	moving := !strings.EqualFold(filepath.Clean(originalRepository), filepath.Clean(repository))
+	journal, err := taskTraceReconnectJournal(s, binding, actor, state.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	var published *TaskTraceTeamSnapshot
+	if moving {
+		target := *binding
+		target.Repository = repository
+		published, err = taskTraceTeamReadPublishedView(&target, actor, state.DeviceID)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	previous, err := taskTraceReconnectPrevious(journal, binding, &manifest, actor, state.DeviceID, published, moving)
+	if err != nil {
+		return nil, err
+	}
 	binding.Repository = repository
 	binding.Members = manifest.Members
-	if !strings.EqualFold(filepath.Clean(originalRepository), filepath.Clean(repository)) {
-		binding.Base, err = taskTraceTeamReconnectionBase(binding, originalRepository, actor, state.DeviceID)
+	if moving {
+		binding.Base, err = taskTraceTeamReconnectionBase(binding, &manifest, originalRepository, actor, state.DeviceID, published, journal != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -84,42 +92,42 @@ func taskTraceTeamReconnectBinding(s *xorm.Session, a web.Auth, state *taskTrace
 	return &status, err
 }
 
-func taskTraceTeamReconnectionBase(binding *TaskTraceTeamBinding, originalRepository, actor, device string) (map[string]TaskTraceTeamBase, error) {
+func taskTraceTeamReconnectionBase(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, originalRepository, actor, device string, published *TaskTraceTeamSnapshot, committed bool) (map[string]TaskTraceTeamBase, error) {
 	// Preserve the destination's pre-reconnection snapshot before the normal
 	// writer replaces its file. The deterministic archive also preserves
 	// the common baseline if a reconnect is interrupted and retried.
 	archiveID := fmt.Sprintf("reconnect-%x", sha256.Sum256([]byte(originalRepository+"\x00"+actor+"\x00"+device)))
 	archivePath := taskTraceTeamSnapshotPath(binding, actor, archiveID)
 	var destinationSnapshot TaskTraceTeamSnapshot
-	if err := taskTraceTeamReadJSON(archivePath, &destinationSnapshot); os.IsNotExist(err) {
-		if err := taskTraceTeamReadJSON(taskTraceTeamSnapshotPath(binding, actor, device), &destinationSnapshot); err == nil {
-			if destinationSnapshot.Schema != taskTraceTeamSchema || destinationSnapshot.ShareID != binding.ShareID || destinationSnapshot.DeviceID != device || !taskTraceTeamMembersEqual(destinationSnapshot.Actor, actor) {
-				return nil, errors.New("the destination collaboration snapshot does not match this installation")
-			}
-		} else if os.IsNotExist(err) {
-			destinationSnapshot = TaskTraceTeamSnapshot{Schema: taskTraceTeamSchema, ShareID: binding.ShareID, Actor: actor}
+	err := taskTraceTeamReadJSON(archivePath, &destinationSnapshot)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err == nil && !taskTraceReconnectIdentity(&destinationSnapshot, binding, actor, archiveID) {
+		return nil, errors.New("the saved reconnection baseline does not match this installation")
+	}
+	// Reuse the archive on an interrupted attempt. After a committed visit
+	// the real device file has advanced; keeping the very first archive would
+	// turn edits already accepted there into fresh conflicts on every return.
+	if os.IsNotExist(err) || (committed && published != nil) {
+		if published != nil {
+			destinationSnapshot = *published
 		} else {
-			return nil, fmt.Errorf("read destination collaboration history: %w", err)
+			destinationSnapshot = TaskTraceTeamSnapshot{Schema: taskTraceTeamSchema, ShareID: binding.ShareID, Actor: actor}
 		}
 		destinationSnapshot.DeviceID = archiveID
 		if err := taskTraceTeamWriteSnapshot(binding, destinationSnapshot); err != nil {
 			return nil, err
 		}
-	} else if err != nil {
-		return nil, err
-	}
-	if destinationSnapshot.Schema != taskTraceTeamSchema || destinationSnapshot.ShareID != binding.ShareID || destinationSnapshot.DeviceID != archiveID || !taskTraceTeamMembersEqual(destinationSnapshot.Actor, actor) {
-		return nil, errors.New("the saved reconnection baseline does not match this installation")
 	}
 	// An edit acknowledged by the old endpoint was not acknowledged by the
 	// destination. Use their last common values, not the old endpoint's
 	// latest values, or previously saved local edits would look unchanged.
-	destinationBase := map[string]TaskTraceTeamBase{}
+	destinationBase := taskTraceTeamBaseFromSnapshot(destinationSnapshot)
 	for node := range binding.NodeTasks {
-		destinationBase[node] = TaskTraceTeamBase{}
-	}
-	for node, base := range taskTraceTeamBaseFromSnapshot(destinationSnapshot) {
-		destinationBase[node] = base
+		if _, found := destinationBase[node]; !found {
+			destinationBase[node] = taskTraceReconnectMissingBase(binding, manifest, actor, device, node)
+		}
 	}
 	return destinationBase, nil
 }

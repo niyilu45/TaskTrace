@@ -59,6 +59,7 @@ func TaskTraceTeamNotificationsRead(s *xorm.Session, a web.Auth, request TaskTra
 		}
 		selected[parsed.String()] = true
 	}
+	events := map[string]bool{}
 	for i := range state.Bindings {
 		binding := &state.Bindings[i]
 		dir := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "notifications", strings.ToLower(u.Username))
@@ -79,6 +80,10 @@ func TaskTraceTeamNotificationsRead(s *xorm.Session, a web.Auth, request TaskTra
 			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") || (len(selected) > 0 && !selected[id]) || read[id] {
 				continue
 			}
+			if taskTraceTeamEventNotice(id) {
+				events[id] = true
+				continue
+			}
 			read[id] = true
 			changed = true
 		}
@@ -87,6 +92,9 @@ func TaskTraceTeamNotificationsRead(s *xorm.Session, a web.Auth, request TaskTra
 				return nil, err
 			}
 		}
+	}
+	if err := taskTraceTeamMarkEventsRead(u.Username, events); err != nil {
+		return nil, err
 	}
 	status, err := taskTraceTeamStatusLockedFast(s, a, state)
 	return &status, err
