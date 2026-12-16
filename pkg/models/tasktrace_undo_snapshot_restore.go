@@ -114,7 +114,7 @@ func restoreTaskTraceUndo(s *xorm.Session, a web.Auth, payload string, group ...
 			return nil, err
 		}
 	}
-	if reverse != nil && reverse.TaskID != reverse.TargetTaskID {
+	if reverse != nil {
 		if err := snap.finishTransfer(s, reverse, group); err != nil {
 			return nil, err
 		}

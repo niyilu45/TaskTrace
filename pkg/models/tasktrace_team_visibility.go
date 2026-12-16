@@ -289,6 +289,9 @@ func (files taskTraceRestrictedFiles) apply(s *xorm.Session, binding *TaskTraceT
 // Older notices have no item ID. Hide unresolved links on restricted lists
 // until a later sync can associate the comment with a readable item.
 func taskTraceTeamNoticeVisible(binding *TaskTraceTeamBinding, notice *TaskTraceTeamNotification) bool {
+	if notice.NodeID != "" && (notice.TaskID == 0 || taskTraceTeamTaskDeleted(binding, notice.NodeID)) {
+		return false
+	}
 	if binding.DeniedRead[notice.NodeID] || binding.DeniedRead[taskTraceTeamPermissionKey(notice.NodeID, notice.OutstandingID)] {
 		return false
 	}

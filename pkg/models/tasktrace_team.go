@@ -3085,6 +3085,10 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		}
 	}
 	mergedBase := taskTraceTeamCopyBase(manifest.Base)
+	orders, err := taskTraceLoadOrderChanges(s, binding.ShareID)
+	if err != nil {
+		return err
+	}
 	ownLists := taskTraceTeamTaskMap(beforeProtection)
 	conflicts := []TaskTraceTeamConflict{}
 	compared := map[string][]string{}
@@ -3200,9 +3204,12 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 				}
 			}
 		}
-		if taskTraceTeamCan(&manifest, node, "", actor, true) {
-			outstandingOrder = taskTraceMergeItemOrder(outstandingOrder, ownLists[node].Outstanding, beforeProtection.Base[node].Outstanding)
+		outstandingOrder, heldOrder, err := orders.merge(s, &manifest, node, actor, outstandingOrder, outstandingItems,
+			ownLists[node].Outstanding, beforeProtection.Base[node].Outstanding)
+		if err != nil {
+			return err
 		}
+		pendingEdit = pendingEdit || heldOrder
 		outstanding := taskTraceTeamOutstandingHTML(outstandingItems, outstandingOrder)
 		localPriorities := taskTraceTeamRememberedOutstandingPriorities(binding, node)
 		if hasLocalTask {
@@ -4099,10 +4106,26 @@ func (index taskTraceTeamNoticeIndex) resolve(s *xorm.Session, binding *TaskTrac
 	}
 	notice.TaskID = binding.NodeTasks[notice.NodeID]
 	notice.CommentID = 0
-	if notice.TaskID == 0 || notice.SharedCommentID == "" {
+	if notice.TaskID == 0 || s == nil {
 		return
 	}
 	references, loaded := index[notice.TaskID]
+	// A locally removed view keeps its node mapping for undo and pending
+	// edits. Cache an unavailable target as nil only for this request.
+	if !loaded {
+		task, err := GetTaskByIDSimple(s, notice.TaskID)
+		if err != nil || task.TaskTraceHiddenBy != 0 {
+			index[notice.TaskID] = nil
+			loaded = true
+		}
+	}
+	if loaded && references == nil {
+		notice.TaskID = 0
+		return
+	}
+	if notice.SharedCommentID == "" {
+		return
+	}
 	if !loaded {
 		var comments []*TaskComment
 		if err := s.Cols("id", "comment").Where("task_id = ?", notice.TaskID).Find(&comments); err != nil {

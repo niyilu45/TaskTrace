@@ -142,7 +142,7 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		if !disputed[part] || !knownBases[part] {
 			continue
 		}
-		planner := taskTracePlanParagraphs
+		planner := taskTracePlanItemNote
 		if part == itemBody {
 			planner = taskTracePlanTitle
 		}
@@ -156,6 +156,9 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 			}
 		}
 		if plan, ok := planner(shared.fields[part], changes); ok {
+			if part == itemNote {
+				taskTraceKeepPublishedPictures(&plan, snapshots, node, field, changes)
+			}
 			shared.fields[part], merged.fields[part] = plan.base, plan.base
 			disputed[part], concurrent[part] = plan.disputed, plan.sharedChoice
 			if plan.disputed {
@@ -235,16 +238,16 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
 	for i, value := range after.fields {
 		if value != before.fields[i] && value != result.fields[i] {
-			if i == itemBody && paragraphs {
-				plan, ok := taskTracePlanTitle(result.fields[i], []taskTraceParagraphEdit{{before.fields[i], value}})
+			if (i == itemBody || i == itemNote) && paragraphs {
+				planner := taskTracePlanItemNote
+				if i == itemBody {
+					planner = taskTracePlanTitle
+				}
+				plan, ok := planner(result.fields[i], []taskTraceParagraphEdit{{before.fields[i], value}})
 				if ok && !plan.disputed && plan.base == result.fields[i] {
 					partial = true
 					continue
 				}
-			}
-			if i == itemNote && paragraphs && taskTraceParagraphDeltaAccepted(before.fields[i], value, result.fields[i]) {
-				partial = true
-				continue
 			}
 			return false
 		}

@@ -425,7 +425,14 @@ func (m *TaskTraceOutstandingMove) Create(s *xorm.Session, a web.Auth) error {
 	}
 	if m.TaskID == m.TargetTaskID {
 		m.TargetCommentID = m.SourceCommentID
-		return nil
+		if from == insert || !taskTraceTeamEnabled() {
+			return nil
+		}
+		order := make([]string, len(source.items))
+		for i := range source.items {
+			order[i] = source.items[i].id
+		}
+		return taskTraceQueueOrderChange(s, m.TaskID, m.ItemID, order)
 	}
 	m.TargetCommentID, err = taskTraceWriteOutstanding(s, a, doer, m.target, target)
 	if err != nil {

@@ -209,6 +209,9 @@ func (snap *taskTraceUndoCapture) checkLegacyTransfer(current taskTraceUndoState
 }
 
 func (snap *taskTraceUndoCapture) finishTransfer(s *xorm.Session, reverse *TaskTraceOutstandingMove, group []*TaskTraceUndo) error {
+	if reverse.TaskID == reverse.TargetTaskID {
+		return snap.queueOrderUndo(s)
+	}
 	if err := taskTraceQueueItemRemovals(s, reverse.TaskID, []string{reverse.ItemID}); err != nil {
 		return err
 	}

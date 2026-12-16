@@ -18,6 +18,7 @@ package models
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +41,47 @@ func TestTaskTraceApplyOrderChanges(t *testing.T) {
 	} {
 		got := taskTraceApplyOrderChanges(ids(tc.shared), ids(tc.before), ids(tc.after))
 		require.Equal(t, ids(tc.want), got, "%+v", tc)
+	}
+}
+
+func TestTaskTraceAdjacentOrderChanges(t *testing.T) {
+	// Enumerate drags in two adjacent, disjoint ranges. Each range can
+	// move up or down independently, in either publication order.
+	original := strings.Split("abcdefg", "")
+	move := func(ids []string, from, to int) []string {
+		row := ids[from]
+		return slices.Insert(slices.Delete(slices.Clone(ids), from, from+1), to, row)
+	}
+	for split := 2; split <= len(original)-2; split++ {
+		for a := range split {
+			for b := range split {
+				for c := split; c < len(original); c++ {
+					for d := split; d < len(original); d++ {
+						left := move(original, a, b)
+						right := move(original, c, d)
+						want := move(left, c, d)
+						require.Equal(t, want, taskTraceApplyOrderChanges(left, original, right))
+						require.Equal(t, want, taskTraceApplyOrderChanges(right, original, left))
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestTaskTraceOrderAnchor(t *testing.T) {
+	before := strings.Split("abcdef", "")
+	for _, tc := range []struct{ id, next, side, neighbor string }{
+		{"a", "bcadef", "A", "c"},
+		{"d", "adbcfe", "B", "b"},
+		{"b", "abdcfe", "", ""},
+		{"a", "abcdef", "", ""},
+		{"x", "abxcdef", "", ""},
+		{"a", "bcdef", "", ""},
+	} {
+		side, neighbor := taskTraceOrderAnchor(before, strings.Split(tc.next, ""), tc.id)
+		require.Equal(t, tc.side, side)
+		require.Equal(t, tc.neighbor, neighbor)
 	}
 }
 

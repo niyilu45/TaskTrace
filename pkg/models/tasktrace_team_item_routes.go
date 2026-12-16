@@ -362,7 +362,7 @@ func taskTraceApplyOrderChanges(shared, before, after []string) []string {
 }
 
 // Stable rows form a longest increasing subsequence of original positions.
-// Reinsert each moved block before its next stable anchor while keeping all
+// Reinsert moved blocks next to the rows they crossed while keeping all
 // stable rows in the order already published by the other writers.
 func taskTraceReorderVisible(shared, requested []string, index map[string]int, visible map[string]bool) []string {
 	tails := make([]int, 0, len(requested))
@@ -388,22 +388,35 @@ func taskTraceReorderVisible(shared, requested []string, index map[string]int, v
 	if len(ends) == 0 {
 		return shared
 	}
-	blocks := map[string][]string{}
+	// A downwards drag belongs after the last row it crossed. Tying it to
+	// the next untouched row lets a concurrent move of that row carry it
+	// along (ABCDEF -> BCADEF, ABCFDE must merge as BCAFDE, not BCFADE).
+	type anchor struct{ before, after []string }
+	anchors := make(map[string]*anchor, len(ends))
 	end := len(requested)
-	anchor := ""
+	var right *anchor
 	for i := ends[len(ends)-1]; i >= 0; i = previous[i] {
-		blocks[anchor] = requested[i+1 : end]
-		anchor, end = requested[i], i
+		left := &anchor{}
+		anchors[requested[i]] = left
+		block := requested[i+1 : end]
+		if right == nil || slices.ContainsFunc(block, func(id string) bool {
+			return index[id] > 0 && index[id] < index[requested[i]]
+		}) {
+			left.after = block
+		} else {
+			right.before = block
+		}
+		right, end = left, i
 	}
-	blocks[anchor] = requested[:end]
+	right.before = requested[:end]
 	merged := make([]string, 0, len(requested))
 	for _, id := range shared {
-		if block, stable := blocks[id]; stable {
-			merged = append(merged, block...)
+		if at := anchors[id]; at != nil {
+			merged = append(merged, at.before...)
 			merged = append(merged, id)
+			merged = append(merged, at.after...)
 		}
 	}
-	merged = append(merged, blocks[""]...)
 	ordered := slices.Clone(shared)
 	for i, id := range shared {
 		if visible[id] && len(merged) > 0 {

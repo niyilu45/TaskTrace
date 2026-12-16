@@ -1,0 +1,157 @@
+// Vikunja is a to-do list application to facilitate your life.
+// Copyright 2018-present Vikunja and contributors. All rights reserved.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package models
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestTaskTraceTeamItemPairedNoteImages(t *testing.T) {
+	image := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c := image("a"), image("b"), image("c")
+	p := func(text string) string { return "<p>" + text + "</p>" }
+	before := p("Memo")
+	for _, pair := range [][2]string{{p("Left" + a), p("Right" + b)}, {p(a + "Left"), p(b + "Right")}} {
+		for _, order := range [][2]string{pair, {pair[1], pair[0]}} {
+			left, right := order[0], order[1]
+			both := []taskTraceParagraphEdit{{before, left}, {before, right}}
+			plan, ok := taskTracePlanItemNote(before, both)
+			require.True(t, ok && plan.disputed)
+			require.Equal(t, before, plan.base)
+			require.Equal(t, []string{left, right}, plan.choices)
+
+			plan, ok = taskTracePlanItemNote(left, both[1:])
+			require.True(t, ok && plan.disputed && plan.sharedChoice)
+			require.Equal(t, left, plan.base)
+			require.Equal(t, []string{right}, plan.choices)
+		}
+	}
+
+	// A third member independently adding a picture must not lose it
+	// when either text revision is selected.
+	for _, photos := range [][2]string{{"", ""}, {a, b}} {
+		changes := []taskTraceParagraphEdit{
+			{before, p("Left" + photos[0])},
+			{before, p("Right" + photos[1])},
+			{before, p("Memo" + c)},
+		}
+		plan, ok := taskTracePlanItemNote(before, changes)
+		require.True(t, ok && plan.disputed)
+		require.Equal(t, p("Memo"+c), plan.base)
+		require.Equal(t, []string{p("Left" + photos[0] + c), p("Right" + photos[1] + c), plan.base}, plan.choices)
+	}
+}
+
+func TestTaskTraceNoteHistoryNeverRestoresDeletedPhotos(t *testing.T) {
+	img := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c := img("a"), img("b"), img("c")
+	event := func(id, item, after string) TaskTraceTeamComment {
+		return TaskTraceTeamComment{ID: id, Body: `<p data-tasktrace-comment-type="item-activity" data-item-id="` + item +
+			`"></p><section data-tasktrace-review-change="1"><div data-review-field="before"><p>Memo</p></div>` +
+			`<div data-review-field="after"><p>` + after + `</p></div></section>`}
+	}
+	pair := event("1", "entry", "Left"+a)
+	add := event("2", "entry", "Memo"+c)
+	for _, tc := range []struct {
+		name, published, want string
+		events                []TaskTraceTeamComment
+	}{
+		{"shared addition", a + c, b + c, []TaskTraceTeamComment{pair, add}},
+		{"removed photo", a, b, []TaskTraceTeamComment{pair, add}},
+		{"unrelated item", a + c, b, []TaskTraceTeamComment{pair, event("2", "other", "Memo"+c)}},
+		{"deleted evidence", a + c, b, []TaskTraceTeamComment{pair, add, {ID: "2", Deleted: true}}},
+		{"also part of a paired edit", a + c, b, []TaskTraceTeamComment{event("1", "entry", "Left"+a+c), add}},
+		{"unknown source", a + c, b, []TaskTraceTeamComment{add}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := taskTraceParagraphPlan{disputed: true, base: "<p>Left" + tc.published + "</p>", choices: []string{"<p>Right" + b + "</p>"}}
+			task := TaskTraceTeamTask{NodeID: "root", Comments: tc.events}
+			snapshots := []TaskTraceTeamSnapshot{{Tasks: []TaskTraceTeamTask{task}}}
+			taskTraceKeepPublishedPictures(&plan, snapshots, "root", "outstanding:entry", []taskTraceParagraphEdit{{before: "<p>Memo</p>", after: plan.choices[0]}})
+			require.Equal(t, []string{"<p>Right" + tc.want + "</p>"}, plan.choices)
+		})
+	}
+}
+
+func TestTaskTraceTeamItemNoteImages(t *testing.T) {
+	image := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c, d := image("a"), image("b"), image("c"), image("d")
+	p := func(text string) string { return "<p>" + text + "</p>" }
+	for _, tc := range []struct {
+		name, before, left, right, want string
+	}{
+		{"append to renamed text", p("First"), p("First" + a), p("Other"), p("Other" + a)},
+		{"prepend to renamed text", p("First"), p(a + "First"), p("Other"), p(a + "Other")},
+		{"caption and replacement", p("Old" + a + "End"), p("New" + a + "End"), p("Old" + c + "End"), p("New" + c + "End")},
+		{"caption and removal", p("Old" + a), p("New" + a), p("Old"), p("New")},
+		{"append and removal", p("Old" + a), p("Old" + a + b), p("Old"), p("Old" + b)},
+		{"different groups", p("First" + a + "Other" + b), p("First" + c + "Other" + b), p("First" + a + "Other" + d), p("First" + c + "Other" + d)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, attempts := range [][2]string{{tc.left, tc.right}, {tc.right, tc.left}} {
+				left, right := attempts[0], attempts[1]
+				both := []taskTraceParagraphEdit{{tc.before, left}, {tc.before, right}}
+				plan, ok := taskTracePlanItemNote(tc.before, both)
+				require.True(t, ok && !plan.disputed)
+				require.Equal(t, tc.want, plan.base)
+				plan, ok = taskTracePlanItemNote(left, both[1:])
+				require.True(t, ok && !plan.disputed)
+				require.Equal(t, tc.want, plan.base)
+			}
+		})
+	}
+	for _, tc := range []struct{ before, left, right, want string }{
+		{"", p(a), p(b), p(a) + p(b)},
+		{p("Caption"), p("Caption" + a), p("Caption" + b), p("Caption" + a + b)},
+	} {
+		one := []taskTraceParagraphEdit{{tc.before, tc.right}}
+		for _, current := range []string{tc.left, tc.want} {
+			plan, ok := taskTracePlanItemNote(current, one)
+			require.True(t, ok && !plan.disputed)
+			require.Equal(t, tc.want, plan.base)
+		}
+	}
+	for _, pair := range [][2]string{{c, d}, {d, c}} {
+		before := p("Original" + a + "Tail")
+		shared := p("Renamed" + pair[0] + "Tail")
+		plan, ok := taskTracePlanItemNote(shared, []taskTraceParagraphEdit{{before, p("Original" + pair[1] + "Tail")}})
+		require.True(t, ok && plan.disputed && plan.sharedChoice)
+		require.Equal(t, shared, plan.base)
+		require.Equal(t, []string{p("Renamed" + pair[1] + "Tail")}, plan.choices)
+	}
+	for _, tc := range []struct{ before, left, right string }{
+		{p("Heading" + a), p("Heading" + c), p("Heading" + d)},
+		{p("Heading" + a), p("Heading"), p("Heading" + d)},
+		{p("Heading" + a), p("First" + a), p("Second" + a)},
+		{p("HeadEnd"), p("Head" + c + "End"), p("HeadEnd" + d)},
+		{p("HeadEnd"), p("Head" + c + "End"), p("Rewritten")},
+		{p("Heading" + a), p("First" + a), p(`Heading<img src="/api/v1/tasks/1/attachments/1"/>`)},
+		{"", p("First"), p("Other")},
+	} {
+		plan, ok := taskTracePlanItemNote(tc.left, []taskTraceParagraphEdit{{tc.before, tc.right}})
+		require.False(t, ok && !plan.disputed, "ambiguous change from %s", tc.before)
+	}
+}
