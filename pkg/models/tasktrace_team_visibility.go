@@ -174,6 +174,7 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 	if len(restricted) == 0 {
 		return hidden
 	}
+	reused, independent := taskTraceReusedMoveFiles(snapshots, manifest, actor)
 	for index := range snapshots {
 		snapshot := &snapshots[index]
 		snapshot.Tasks = slices.Clone(snapshot.Tasks)
@@ -183,22 +184,22 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 			if !restricted[node] {
 				continue
 			}
-			record := func(body string, blocked bool) {
-				files := visible
-				if blocked {
-					files = hidden
+			record := func(body, id string) bool {
+				body = taskTraceTeamCanonicalAttachmentPaths(body, task.Attachments)
+				if id != "" && !taskTraceTeamCan(manifest, node, id, actor, false) {
+					hidden.recordExcept(node, body, reused[taskTraceTeamPermissionKey(node, id)])
+					return true
 				}
-				files.record(node, taskTraceTeamCanonicalAttachmentPaths(body, task.Attachments))
+				visible.record(node, body)
+				return false
 			}
-			record(task.Description, false)
+			record(task.Description, "")
 			items, _ := taskTraceTeamOutstandingItems(task.Outstanding)
 			for id, body := range items {
-				record(body, !taskTraceTeamCan(manifest, node, id, actor, false))
+				record(body, id)
 			}
 			task.Comments = slices.DeleteFunc(slices.Clone(task.Comments), func(comment TaskTraceTeamComment) bool {
-				blocked := taskTraceRestrictedActivity(comment.Body, node, actor, manifest)
-				record(comment.Body, blocked)
-				return blocked
+				return record(comment.Body, taskTraceActivityItem(comment.Body))
 			})
 		}
 	}
@@ -207,7 +208,7 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 		items, _ := taskTraceTeamOutstandingItems(manifest.Base[node].Outstanding)
 		for id, body := range items {
 			if !taskTraceTeamCan(manifest, node, id, actor, false) {
-				hidden.record(node, body)
+				hidden.recordExcept(node, body, reused[taskTraceTeamPermissionKey(node, id)])
 			}
 		}
 		for id := range visible[node] {
@@ -217,9 +218,11 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 	for _, snapshot := range snapshots {
 		for i := range snapshot.Tasks {
 			task := &snapshot.Tasks[i]
-			if len(hidden[task.NodeID]) > 0 {
+			if len(hidden[task.NodeID]) > 0 || len(independent[task.NodeID]) > 0 {
 				task.Attachments = slices.DeleteFunc(slices.Clone(task.Attachments), func(file TaskTraceTeamAttachment) bool {
-					return hidden[task.NodeID][file.ID]
+					original, ok := independent[task.NodeID][file.ID]
+					return hidden[task.NodeID][file.ID] || (ok && !visible[task.NodeID][file.ID] &&
+						(original.Name != file.Name || original.Size != file.Size || original.Mime != file.Mime))
 				})
 			}
 		}
@@ -228,8 +231,12 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 }
 
 func (files taskTraceRestrictedFiles) record(node, body string) {
+	files.recordExcept(node, body, nil)
+}
+
+func (files taskTraceRestrictedFiles) recordExcept(node, body string, omit map[string]bool) {
 	for _, match := range taskTraceTeamAttachmentReference.FindAllString(body, -1) {
-		if id, ok := strings.CutPrefix(match, "tasktrace-team-attachment:"); ok {
+		if id, ok := strings.CutPrefix(match, "tasktrace-team-attachment:"); ok && !omit[id] {
 			if files[node] == nil {
 				files[node] = map[string]bool{}
 			}

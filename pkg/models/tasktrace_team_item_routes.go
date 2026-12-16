@@ -50,7 +50,7 @@ func (r taskTraceItemRoute) shiftBase(bases map[string]TaskTraceTeamBase) {
 // Serialize location changes under the share lock. Moving from a stale
 // source redirects earlier writers too, without forking their content.
 // Flatten chains so moving back never builds a cycle.
-func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, local *TaskTraceTeamSnapshot, moves []taskTraceItemTransfer, pending map[string]bool) bool {
+func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, local *TaskTraceTeamSnapshot, moves []taskTraceItemTransfer, pending map[string]bool, decisions map[string]taskTraceTeamResolutionRecord, observed []TaskTraceTeamSnapshot) bool {
 	changed := false
 	for _, m := range moves {
 		if pending[m.from] || pending[m.to] || m.from == m.to || m.deleted {
@@ -67,6 +67,9 @@ func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, local *TaskTraceT
 			key = taskTraceTeamPermissionKey(m.from, m.id)
 		}
 		r := taskTraceItemRoute{From: m.from, To: m.to, Item: m.id}
+		if r.acceptDecision(manifest, local, decisions, observed) {
+			changed = true
+		}
 		source := manifest.Base[r.From]
 		original := taskTraceTeamBaseValue(source, r.field())
 		if original == "" {

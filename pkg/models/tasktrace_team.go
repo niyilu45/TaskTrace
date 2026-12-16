@@ -2155,7 +2155,13 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 					return err
 				}
 			}
-			if record.pendingItemEdit(binding, previous, before) || record.unseenEdit(before) {
+			pendingItem := record.pendingItemEdit(binding, previous, before)
+			if pendingItem {
+				if err := record.rebasePendingMove(s, binding, previous, before); err != nil {
+					return err
+				}
+			}
+			if pendingItem || record.unseenEdit(before) {
 				// Submit the remaining local changes to the normal merge.
 				// Acknowledging the decision must not discard them.
 				binding.ResolutionAcks[key] = record.ID
@@ -2759,7 +2765,11 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return err
 	}
+	taskTracePlanIndependentMoveFiles(moves, binding, &manifest, beforeProtection, previousLocal)
 	pendingEdit = pendingEdit || len(retainPending) > pendingCount
+	heldItems := taskTraceIsolateHeldItems(beforeProtection, previousLocal, binding, &manifest, retainPending, moves, removed)
+	pendingEdit = pendingEdit || len(heldItems) != 0
+	heldItems.protect(&local, &manifest)
 	if taskTraceApplyMoveRules(&manifest, moves, retainPending) || permissionsChanged {
 		if err := taskTraceTeamWriteManifest(manifestPath, &manifest); err != nil {
 			return err
@@ -2827,7 +2837,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		manifestBaseChanged = true
 	}
 	snapshots = taskTraceTeamFilterSnapshotsPermissions(snapshots, binding, &manifest)
-	if taskTraceCommitLocations(&manifest, &beforeProtection, moves, retainPending) {
+	if taskTraceCommitLocations(&manifest, &beforeProtection, moves, retainPending, resolutions, observedSnapshots) {
 		manifestBaseChanged = true
 	}
 	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, &manifest, snapshots)
@@ -2863,6 +2873,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	}
 	if len(manifest.ItemRoutes) > 0 {
 		taskTraceRouteLocalPriorities(binding, &manifest, beforeProtection)
+		taskTraceRebaseReviewedMoves(&manifest, resolutions, snapshots)
 		for i := range snapshots {
 			taskTraceProjectItemRoutes(&snapshots[i], &manifest)
 		}
@@ -3049,6 +3060,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		}
 		description = taskTraceTeamRewriteAttachments(canonicalDescription, taskID, attachments, binding)
 		outstanding = taskTraceTeamRewriteAttachments(visibleList, taskID, attachments, binding)
+		if held := heldItems[node]; held != nil {
+			outstanding = taskTraceOverlayItems(outstanding, held.local)
+		}
 		outstanding = taskTraceTeamApplyOutstandingPriorities(outstanding, localPriorities)
 		if status == "" {
 			if base.Done {
@@ -3107,6 +3121,11 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	}
 	previousBase := binding.Base
 	binding.Base = taskTraceTeamCopyBase(mergedBase)
+	for node, list := range heldItems {
+		base := binding.Base[node]
+		base.Outstanding = taskTraceOverlayItems(base.Outstanding, list.baseline)
+		binding.Base[node] = base
+	}
 	for node := range suspended {
 		retainPending[node] = true
 	}
@@ -3200,6 +3219,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if len(pruned) != 0 {
 		final = *taskTraceKeepRemoteViewRows(pruned, &final, &local)
 	}
+	heldItems.protect(&final, &manifest)
 	// A skipped node never imported the new comments. Reconciling against
 	// them would announce a deletion on behalf of a reader who never saw them.
 	latestCommentEvents.Tasks = slices.DeleteFunc(latestCommentEvents.Tasks, func(task TaskTraceTeamTask) bool {
@@ -3808,6 +3828,8 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	for _, move := range moves {
 		move.hold(pending)
 	}
+	heldItems := taskTraceIsolateHeldItems(raw, previous, binding, &manifest, pending, moves, nil)
+	heldItems.protect(&snapshot, &manifest)
 	if len(pending) > 0 {
 		snapshot = *taskTraceKeepRemoteViewRows(pending, &snapshot, previous)
 	}

@@ -2085,6 +2085,299 @@ def test_undo_last_move_and_unsaved_image(server):
                     peer.check_image(entry, image)
 
 
+def test_move_after_item_decision(server):
+    """The first sync after a review must not restore an already-moved source."""
+    for mover in ("reviewer", "offline", "fresh-edit"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            owner.post(checklist(item("entry", "Heading", "Initial"), item("keep", "Neighbor")))
+            exchange(*peers)
+            owner.replace_list("Initial", "Selected note")
+            writer.replace_list("Initial", "Rejected note")
+            owner.sync()
+            writer.sync(conflicts=1)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            value, = [o["value"] for o in conflict["options"] if "Selected note" in o["value"]]
+            resolve_choice(reviewer, conflict, value)
+            if mover == "reviewer":
+                # The reviewer drags before another pull applies the decision to the base.
+                transfer(reviewer, reviewer.task_id, node_id(reviewer, "child"))
+                writer.replace_list("Heading", "Independent edit")
+                reviewer.sync()
+                writer.sync()
+            elif mover == "fresh-edit":
+                reviewer.sync()
+                transfer(reviewer, reviewer.task_id, node_id(reviewer, "child"))
+                reviewer.sync()
+                writer.replace_list("Rejected note", "Fresh note")
+                writer.sync(conflicts=1)
+                latest, = reviewer.sync(conflicts=1)["conflicts"]
+                options = [o["value"] for o in latest["options"]]
+                check(latest["node_id"] == "child" and len(options) == 2 and
+                      any("Fresh note" in v for v in options) and
+                      all("Rejected note" not in v for v in options), "latest competing note not isolated")
+                selected, = [v for v in options if "Selected note" in v]
+                resolve_choice(reviewer, latest, selected)
+            else:
+                # The other writer moved the row before seeing their option had lost.
+                reviewer.sync()
+                transfer(writer, writer.task_id, node_id(writer, "child"))
+                writer.sync()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    check(not task_entries(peer, peer.task_id), "the decision resurrected the old location")
+                    check("Neighbor" in peer.current_list()["comment"], "unrelated entry lost")
+                    row, = task_entries(peer, node_id(peer, "child"))
+                    check("Selected note" in row and "Rejected note" not in row, "a reviewed edit returned")
+                    if mover == "reviewer":
+                        check("Independent edit" in row, "follow-up edit lost when carrying decision")
+
+
+def test_move_reused_private_picture(server):
+    """Matching bytes preserve a standalone destination upload, not another private item's photo."""
+    for existing in ("standalone", "private", "description"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, limited = peers
+            image = pixel((104, 50, 50))
+            owner.post(checklist(item("entry", "Private title", "Private note" + owner.upload(image))))
+            owner.sync()
+            change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+            owner.task_id = node_id(owner, "child")
+            photo = owner.upload(image)
+            if existing == "private":
+                owner.post(checklist(item("other", "Private target", photo)))
+                owner.sync()
+                change_access(owner, limited, "child/outstanding/other", False, readable=False)
+            elif existing == "description":
+                owner.request("PATCH", f"/tasks/{owner.task_id}", {"description": photo})
+            exchange(*peers)
+            target = node_id(limited, "child")
+
+            def check_view(stage):
+                files = limited.request("GET", f"/tasks/{target}").get("attachments") or []
+                check(len(files) == (0 if existing == "private" else 1),
+                      f"{stage}: wrong visibility for {existing} destination upload")
+                for row in files:
+                    check(limited.request("GET", f'/tasks/{target}/attachments/{row["id"]}') == image,
+                          "wrong bytes after reusing an existing attachment")
+                check(not limited.request("GET", f"/tasks/{limited.task_id}").get("attachments"),
+                      "reuse receipt exposed the private source")
+                rows = limited.request("GET", f"/tasks/{target}/comments?per_page=100")["items"]
+                check(not any("Private" in row["comment"] for row in rows), "private activity exposed")
+                return [row["id"] for row in files]
+
+            prior = check_view("before move")
+            transfer(writer, writer.task_id, node_id(writer, "child"), undo=True)
+            writer.sync()
+            limited.sync()
+            check(check_view("first sync") == prior, "destination file was replaced")
+            exchange(*peers)
+            check(check_view("after exchange") == prior, "replayed transfer changed file visibility")
+            step = writer.request("GET", "/tasktrace/undo")["id"]
+            writer.request("POST", "/tasktrace/undo", {"id": step})
+            exchange(*peers)
+            check(check_view("undo") == prior, "undo changed file visibility")
+
+
+def test_pending_item_access(server):
+    """Withholding one read-only edit must not freeze either direction of the task."""
+    for photo, competing in ((False, False), (True, True)):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, observer = peers
+            owner.post(checklist(item("x", "Original-X", "Memo"), item("y", "Old-Y"), item("z", "Old-Z")))
+            exchange(*peers)
+            image = pixel((66, 78, 93))
+            digest = hashlib.sha256(image).hexdigest()
+            writer.replace_list("Original-X", "Held-X")
+            if photo:
+                writer.replace_list("Memo", "Private-note " + writer.upload(image))
+            change_access(owner, writer, "root/outstanding/x", False)
+
+            def activity(peer, label):
+                return sum('data-item-id="x"' in row and label in row for row in peer.history())
+
+            held_count = activity(writer, "Held-X")
+            check(held_count > 0, "no original pending activity to check")
+
+            def check_private():
+                for path in (owner.folder / "actors").glob("*/*.json"):
+                    body = path.read_text(encoding="utf-8")
+                    check(all(value not in body for value in ("Held-X", "Private-note", digest)),
+                          "pending item, activity or image metadata leaked to teamData")
+                check(not (owner.folder / "attachments" / digest).exists(), "pending image was uploaded")
+                html = writer.current_list()["comment"]
+                check("Held-X" in html and activity(writer, "Held-X") == held_count,
+                      "lost or duplicated pending item or activity")
+                if photo:
+                    writer.check_image(html, image)
+                for peer in (owner, observer):
+                    check(not activity(peer, "Held-X"), "other peer received pending activity")
+
+            writer.sync(pending=True)
+            check_private()
+            writer.replace_list("Old-Y", "Bob-Y")
+            writer.post(progress(writer.name, "Bob-progress"))
+            change_task(writer, title="Bob-title")
+            owner.replace_list("Old-Z", "Alice-Z")
+            owner.post(progress(owner.name, "Alice-progress"))
+            if competing:
+                owner.replace_list("Original-X", "Alice-X")
+            owner.sync()
+            for attempt in range(2):
+                if attempt:
+                    writer.stop()
+                    writer.start()
+                writer.sync(pending=True)
+                owner.sync()
+                observer.sync()
+                writer.sync(pending=True)
+                check_private()
+                for peer in peers:
+                    html = peer.current_list()["comment"]
+                    check("Alice-Z" in html and "Bob-Y" in html, f"{peer.name}: sibling sync stalled")
+                    check_task(peer, title="Bob-title")
+                    for value in ("Alice-progress", "Bob-progress"):
+                        check(sum(value in row for row in peer.history()) == 1,
+                              f"{peer.name}: missing or duplicated {value}")
+                    if peer is not writer:
+                        check(("Alice-X" if competing else "Original-X") in html, "wrong public item")
+                base = writer.state["bindings"][0]["base"]["root"]["outstanding"]
+                check("Original-X" in base and "Bob-Y" in base and "Alice-Z" in base,
+                      "wrong three-way merge base for pending item or its siblings")
+
+            change_access(owner, writer, "root/outstanding/x", True)
+            if competing:
+                conflict, = writer.sync(conflicts=1)["conflicts"]
+                check(conflict["field"] == "outstanding:x", "wrong post-grant conflict")
+                choices = [row["value"] for row in conflict["options"]]
+                check(len(choices) == 2 and any("Alice-X" in v for v in choices), "missing competing edit")
+                held, = [v for v in choices if "Held-X" in v]
+                resolve_choice(writer, conflict, held)
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    html = peer.current_list()["comment"]
+                    check(all(html.count(v) == 1 for v in ("Held-X", "Bob-Y", "Alice-Z")),
+                          f"{peer.name}: missing or duplicated restored item")
+                    check(activity(peer, "Held-X") == held_count, f"{peer.name}: incorrect restored history")
+                    if photo:
+                        peer.check_image(html, image)
+
+
+def test_held_removal_during_review(server):
+    """A permission downgrade keeps a local delete through review of a sibling."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        owner.post(checklist(item("x", "Waiting"), item("y", "Other")))
+        exchange(*peers)
+        remove_item(writer, "x")
+        change_access(owner, writer, "root/outstanding/x", False)
+        writer.sync(pending=True)
+        writer.replace_list("Other", "Member edit")
+        owner.replace_list("Other", "Owner edit")
+        owner.sync()
+        conflict, = writer.sync(pending=True, conflicts=1)["conflicts"]
+        check(conflict["field"] == "outstanding:y", "held removal became a conflict")
+        value, = [o["value"] for o in conflict["options"] if "Member edit" in o["value"]]
+        resolve_choice(writer, conflict, value)
+        writer.stop()
+        writer.start()
+        writer.sync(pending=True)
+        check("Waiting" not in writer.current_list()["comment"], "local deletion reverted")
+        for peer in (owner, observer):
+            peer.sync()
+            html = peer.current_list()["comment"]
+            check("Waiting" in html and "Member edit" in html, "sibling choice lost or deletion published early")
+        change_access(owner, writer, "root/outstanding/x", True)
+        exchange(*peers)
+        for peer in peers:
+            html = peer.current_list()["comment"]
+            check("Waiting" not in html and "Member edit" in html, "authorized deletion lost")
+
+
+def test_held_item_visibility(server):
+    """Keep an earlier hidden sibling separate from an active revocation."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        owner.post(checklist(item("x", "Before"), item("y", "Visible"), item("w", "Hidden")))
+        exchange(*peers)
+        change_access(owner, writer, "root/outstanding/w", False, readable=False)
+        exchange(*peers)
+        image = pixel((62, 4, 7))
+        writer.replace_list("Before", "Held edit" + writer.upload(image))
+        change_access(owner, writer, "root/outstanding/x", False)
+        writer.sync(pending=True)
+        writer.replace_list("Visible", "Allowed edit")
+        writer.sync(pending=True)
+        observer.sync()
+        check("Allowed edit" in observer.current_list()["comment"], "pre-existing hidden item blocked sync")
+        check("Hidden" not in writer.current_list()["comment"], "unreadable sibling reappeared")
+        change_access(owner, writer, "root/outstanding/x", False, readable=False)
+        for _ in range(2):
+            check(not writer.request("POST", SYNC)["bindings"], "revoked pending edit made visible")
+            writer.request("GET", f"/tasks/{writer.task_id}", status=404)
+            check(not (owner.folder / "attachments" / hashlib.sha256(image).hexdigest()).exists(),
+                  "pending photo leaked during revocation")
+        change_access(owner, writer, "root/outstanding/x", False)
+        writer.sync(pending=True)
+        check("Held edit" in writer.current_list()["comment"], "read grant did not restore the local edit")
+        change_access(owner, writer, "root/outstanding/x", True)
+        exchange(*peers)
+        for peer in peers:
+            html = peer.current_list()["comment"]
+            check("Held edit" in html and "Allowed edit" in html, "pending or public edit lost")
+            check(("Hidden" in html) == (peer is not writer), "wrong sibling visibility")
+            peer.check_image(html, image)
+
+
+def test_parallel_writers_during_downgrade(server):
+    """Repeated concurrent publications must not lose an unrelated pending photo."""
+    with clients(server, "bob", "carol", "dave", "eve") as peers:
+        owner, writer = peers[:2]
+        owner.post(checklist(item("private", "Pending"), *[item(p.name, f"{p.name}-row-000") for p in peers]))
+        exchange(*peers)
+        image = pixel((54, 55, 56))
+        photo = owner.folder / "attachments" / hashlib.sha256(image).hexdigest()
+        writer.replace_list("Pending", "Deferred" + writer.upload(image))
+        change_access(owner, writer, "root/outstanding/private", False)
+        restarts = {3: writer, 6: peers[3], 9: owner}
+
+        def edit(peer):
+            peer.replace_list(f"{peer.name}-row-{iteration - 1:03}", f"{peer.name}-row-{iteration:03}")
+
+        gate = threading.Barrier(len(peers))
+
+        def publish(peer):
+            gate.wait(timeout=15)
+            peer.sync(pending=(blocked and peer is writer))
+
+        with ThreadPoolExecutor(max_workers=len(peers)) as pool:
+            for iteration in range(1, 13):
+                blocked = iteration < 10
+                if iteration == 10:
+                    change_access(owner, writer, "root/outstanding/private", True)
+                list(pool.map(edit, peers))
+                list(pool.map(publish, peers))
+                list(pool.map(publish, peers))
+                for peer in peers:
+                    body = peer.current_list()["comment"]
+                    history = peer.history()
+                    for author in peers:
+                        value = f"{author.name}-row-{iteration:03}"
+                        check(body.count(value) == 1, f"{peer.name}: missing or duplicate {value}")
+                        check(sum(value in row and 'data-item-id="' in row for row in history) == 1,
+                              f"{peer.name}: incorrect activity count for {value}")
+                    visible = peer is writer or not blocked
+                    check(("Deferred" in body) == visible, f"{peer.name}: wrong pending view")
+                    if visible:
+                        peer.check_image(body, image)
+                check(photo.exists() != blocked, "wrong publication time for held image")
+                if iteration in restarts:
+                    restarts[iteration].stop()
+                    restarts[iteration].start()
+
+
 def test_move_scope_change(server):
     with clients(server, "bob") as (owner, writer):
         shared = writer.task_id
@@ -3280,6 +3573,12 @@ def main():
         test_undo_move_images,
         test_legacy_comment_after_downgrade,
         test_undo_last_move_and_unsaved_image,
+        test_move_after_item_decision,
+        test_move_reused_private_picture,
+        test_pending_item_access,
+        test_held_removal_during_review,
+        test_held_item_visibility,
+        test_parallel_writers_during_downgrade,
         test_move_scope_change,
         test_move_permissions,
         test_move_and_edit,

@@ -49,6 +49,7 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 	}
 	current := taskTraceTeamAcknowledgeSnapshots(snapshots, manifest)
 	current = taskTraceTeamFilterSnapshotsPermissions(current, binding, manifest)
+	taskTraceRebaseReviewedMoves(manifest, previous, current)
 	for i := range current {
 		taskTraceProjectItemRoutes(&current[i], manifest)
 	}
