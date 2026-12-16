@@ -1025,6 +1025,10 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 			binding.NodeTasks[uuid.NewString()] = taskID
 		}
 	}
+	suspended, err := taskTraceTeamSuspendedBranches(s, binding)
+	if err != nil {
+		return TaskTraceTeamSnapshot{}, err
+	}
 	var manifest TaskTraceTeamManifest
 	manifestAvailable := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json"), &manifest) == nil
 	acks := map[string]string{}
@@ -1046,6 +1050,9 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 			continue
 		}
 		node := taskTraceTeamNodeForTask(binding, taskID)
+		if suspended[node] {
+			continue
+		}
 		parentID := parents[taskID]
 		if task.TaskTraceSharedParentID != nil {
 			parentID = *task.TaskTraceSharedParentID
@@ -1995,19 +2002,36 @@ func taskTraceTeamApplyResolution(s *xorm.Session, a web.Auth, binding *TaskTrac
 	return taskTraceTeamApplyTaskFields(s, a, taskID, stored.Title, stored.Description, stored.Done, stored.Status, stored.PercentDone)
 }
 
-func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, records map[string]taskTraceTeamResolutionRecord, actor, device string) error {
+func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, records map[string]taskTraceTeamResolutionRecord, actor, device string, pruned map[string]bool) error {
 	var before TaskTraceTeamSnapshot
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
 	}
 	keys := make([]string, 0, len(records))
-	for key := range records {
-		keys = append(keys, key)
+	for key, record := range records {
+		item := ""
+		if id, ok := strings.CutPrefix(record.Field, "outstanding:"); ok {
+			item = id
+		}
+		if binding.ResolutionAcks[key] != record.ID && !pruned[record.NodeID] &&
+			taskTraceTeamCan(manifest, record.NodeID, "", actor, false) &&
+			(item == "" || taskTraceTeamCan(manifest, record.NodeID, item, actor, false)) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	suspended, err := taskTraceTeamSuspendedBranches(s, binding)
+	if err != nil {
+		return err
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
 		record := records[key]
-		if binding.ResolutionAcks[key] == record.ID {
+		// A decision can arrive after a local delete. Defer it without an
+		// acknowledgement so an undo can apply it to the restored row.
+		if suspended[record.NodeID] {
 			continue
 		}
 		if len(record.Compared) > 0 {
@@ -2552,6 +2576,10 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := taskTraceTeamPruneMissingTaskMappings(s, binding); err != nil {
 		return err
 	}
+	snapshots, err := taskTraceTeamPrepareRestores(s, a, binding, &manifest, actor, state.DeviceID)
+	if err != nil {
+		return fmt.Errorf("prepare restored collaboration data: %w", err)
+	}
 	if root, err := GetTaskByIDSimple(s, binding.RootTaskID); err == nil {
 		binding.ProjectID = root.ProjectID
 	}
@@ -2559,7 +2587,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return err
 	}
-	if err := taskTraceTeamApplyPendingResolutions(s, a, binding, resolutions, actor, state.DeviceID); err != nil {
+	if err := taskTraceTeamApplyPendingResolutions(s, a, binding, &manifest, resolutions, actor, state.DeviceID, pruned); err != nil {
 		return err
 	}
 	local, err := taskTraceTeamBuildSnapshot(s, binding, actor, state.DeviceID)
@@ -2612,12 +2640,11 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			hidden[node] = true
 		}
 	}
-	if err := taskTraceTeamApplyVisibility(s, a, state, binding, &manifest, actor, hidden); err != nil {
-		return err
-	}
-	for node := range hidden {
+	for node := range binding.NodeTasks {
 		// Preserve the previous local base until the node is readable again.
-		retainPending[node] = true
+		if hidden[node] || !taskTraceTeamCan(&manifest, node, "", actor, false) {
+			retainPending[node] = true
+		}
 	}
 	if len(retainPending) != 0 {
 		local = *taskTraceKeepRemoteViewRows(retainPending, &local, previousLocal)
@@ -2626,15 +2653,20 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		local = *taskTraceKeepRemoteViewRows(pruned, &local, previousLocal)
 	}
 	taskTraceTeamReconcileLocalCommentEvents(&local, previousLocal, time.Now().UTC())
-	progressChange := taskTraceTeamLatestProgressChange(previousLocal, local, actor)
 	localHash := taskTraceTeamSnapshotHash(local)
 	localChanged := binding.LastSnapshotHash != "" && binding.LastSnapshotHash != localHash
 	if err := taskTraceTeamWriteSnapshot(binding, local); err != nil {
 		return err
 	}
-	snapshots, err := taskTraceTeamReadSnapshots(binding)
-	if err != nil {
-		return fmt.Errorf("read member updates: %w", err)
+	if snapshots == nil {
+		snapshots, err = taskTraceTeamReadSnapshots(binding)
+		if err != nil {
+			return fmt.Errorf("read member updates: %w", err)
+		}
+	} else {
+		// The share is locked. Only this device's snapshot changed since
+		// checking for a restore, so reuse the other devices' snapshots.
+		snapshots = append(snapshots, taskTraceTeamWithoutPersonalPriorities(local))
 	}
 	// Keep each device snapshot during the three-way merge. One user may edit
 	// different fields on two computers at the same time; collapsing both into
@@ -2657,7 +2689,20 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return err
 	}
+	suspended, err := taskTraceTeamSuspendedBranches(s, binding)
+	if err != nil {
+		return err
+	}
 	excluded := removed.prunedNodes()
+	for node := range suspended {
+		excluded[node] = true
+		if !taskTraceTeamTaskDeleted(binding, node) {
+			hidden[node] = true
+		}
+	}
+	if err := taskTraceTeamApplyVisibility(s, a, state, binding, &manifest, actor, hidden); err != nil {
+		return err
+	}
 	for node := range taskTraceTeamUnreadable(&manifest, actor, snapshots) {
 		excluded[node] = true
 	}
@@ -2901,6 +2946,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	}
 	previousBase := binding.Base
 	binding.Base = taskTraceTeamCopyBase(mergedBase)
+	for node := range suspended {
+		retainPending[node] = true
+	}
 	for node := range retainPending {
 		// Do not rebase an unsent edit over changes this copy could not import.
 		if base, ok := previousBase[node]; ok {
@@ -2937,7 +2985,19 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if deferredNodes > 0 {
 		binding.LastError += fmt.Sprintf("有 %d 个子任务在本机超过 %d 层，暂未导入。请调整父任务位置后重新同步。", deferredNodes, MaxTaskHierarchyDepth) //nolint:gosmopolitan // Local sync status.
 	}
-	if binding.Notify && localChanged && progressChange != nil {
+	var progressChange *taskTraceTeamProgressChange
+	if binding.Notify && localChanged {
+		// A newer edit in a concurrently deleted subtree cannot be opened
+		// by the recipient and must not mask an update on a visible task.
+		visible := local
+		if len(suspended) > 0 {
+			visible.Tasks = slices.DeleteFunc(slices.Clone(local.Tasks), func(task TaskTraceTeamTask) bool {
+				return suspended[task.NodeID]
+			})
+		}
+		progressChange = taskTraceTeamLatestProgressChange(previousLocal, visible, actor)
+	}
+	if progressChange != nil {
 		created := progressChange.Comment.Updated
 		if created.IsZero() {
 			created = progressChange.Comment.Created
@@ -2972,7 +3032,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return err
 	}
 	for node := range retainPending {
-		pruned[node] = true
+		if !suspended[node] {
+			pruned[node] = true
+		}
 	}
 	if len(pruned) != 0 {
 		final = *taskTraceKeepRemoteViewRows(pruned, &final, &local)
@@ -3414,7 +3476,7 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 		key := node + ":" + conflict.Field
 		if id == 0 || (conflict.TaskID != 0 && conflict.TaskID != id) || taskTraceTeamTaskDeleted(binding, node) ||
 			(records[key].ID != "" && records[key].ID != binding.ResolutionAcks[key]) {
-			return nil, errors.New("collaboration conflict changed, sync before resolving")
+			return nil, errTaskTraceStaleResolution{}
 		}
 		valid := value == conflict.Base
 		for _, option := range conflict.Options {
@@ -3430,13 +3492,13 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 		if shared, exists := manifest.Base[node]; exists && len(versions) > 0 {
 			current := taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, conflict.Field, taskTraceTeamBaseValue(shared, conflict.Field))
 			if !slices.Contains(versions, taskTraceTeamVersion(current)) {
-				return nil, errors.New("collaboration conflict changed, sync before resolving")
+				return nil, errTaskTraceStaleResolution{}
 			}
 		}
 		planned = append(planned, taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC(), Compared: versions})
 	}
 	if len(planned) == 0 || len(planned) != len(choices) {
-		return nil, errors.New("collaboration conflict is no longer pending")
+		return nil, errTaskTraceStaleResolution{}
 	}
 	binding.Conflicts = remaining
 	return planned, nil
@@ -3474,6 +3536,10 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
+	live, err := taskTraceTeamReadSnapshots(binding)
+	if err != nil {
+		return nil, err
+	}
 	if err := db.ReserveWrite(s); err != nil {
 		return nil, fmt.Errorf("reserve local conflict resolution: %w", err)
 	}
@@ -3484,10 +3550,8 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
-	for _, record := range planned {
-		if record.unseenEdit(before) {
-			return nil, errors.New("collaboration conflict changed locally, sync before resolving")
-		}
+	if err := taskTraceCheckReviewedVersions(binding, &manifest, planned, before, live); err != nil {
+		return nil, err
 	}
 	for _, choice := range request.Resolutions {
 		delete(binding.ConflictVersions, choice.ConflictID)

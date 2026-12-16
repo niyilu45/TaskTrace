@@ -819,22 +819,28 @@ func taskTraceTeamInheritPermissions(child, parent []TaskTraceTeamMemberPermissi
 // Read the same parent links that are published in snapshots. A moved task
 // may be in a different local project or underneath an unrelated local task.
 // Its saved shared parent (including an explicit zero) remains authoritative.
-func taskTraceTeamPermissionHierarchy(s *xorm.Session, binding *TaskTraceTeamBinding, rootNode string) ([]string, map[string]string, error) {
+func taskTraceTeamParentLinks(s *xorm.Session, binding *TaskTraceTeamBinding, includeDeleted bool) (map[string]string, map[string][]string, error) {
 	nodes := make(map[int64]string, len(binding.NodeTasks))
 	ids := make([]int64, 0, len(binding.NodeTasks))
 	for node, id := range binding.NodeTasks {
-		if id > 0 && !taskTraceTeamTaskDeleted(binding, node) {
+		if id > 0 && (includeDeleted || !taskTraceTeamTaskDeleted(binding, node)) {
 			nodes[id] = node
 			ids = append(ids, id)
 		}
 	}
-	var rows []taskTraceTeamPermissionParentRow
-	if err := taskTraceTeamPermissionParents(s).In("t.id", ids).Where("t.deleted_at IS NULL").
-		Asc("t.id", "r.other_task_id").Find(&rows); err != nil {
-		return nil, nil, err
-	}
 	parents := map[string]string{}
 	children := map[string][]string{}
+	if len(ids) == 0 {
+		return parents, children, nil
+	}
+	var rows []taskTraceTeamPermissionParentRow
+	query := taskTraceTeamPermissionParents(s).In("t.id", ids)
+	if !includeDeleted {
+		query = query.Where("t.deleted_at IS NULL")
+	}
+	if err := query.Asc("t.id", "r.other_task_id").Find(&rows); err != nil {
+		return nil, nil, err
+	}
 	for _, row := range rows {
 		if row.TaskID == binding.RootTaskID {
 			continue
@@ -851,6 +857,14 @@ func taskTraceTeamPermissionHierarchy(s *xorm.Session, binding *TaskTraceTeamBin
 		}
 		parents[node] = parent
 		children[parent] = append(children[parent], node)
+	}
+	return parents, children, nil
+}
+
+func taskTraceTeamPermissionHierarchy(s *xorm.Session, binding *TaskTraceTeamBinding, rootNode string) ([]string, map[string]string, error) {
+	parents, children, err := taskTraceTeamParentLinks(s, binding, false)
+	if err != nil {
+		return nil, nil, err
 	}
 	// Apply each parent's actual changes before visiting its descendants.
 	ordered := []string{rootNode}

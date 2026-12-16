@@ -69,7 +69,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         string path=request.RequestUri.AbsolutePath,method=request.Method.Method;
         if(path=="/api/v2/oauth/token" && method=="POST"){Renewals++;return Reply(new{access_token="test.jwt.token",refresh_token="new-refresh-token"});}
         if(path=="/api/v2/tasktrace/team" && method=="GET")return Reply(new {enabled=true,username=Environment.UserName,
-            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67},owner=Environment.UserName}}});
+            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67,69},owner=Environment.UserName}}});
         if(path=="/api/v2/tasktrace/undo" && method=="GET")return Reply(new {id=0,label=""});
         if(path=="/api/v2/projects" && method=="GET")return Reply(new {items=new object[0],total=0});
         if(path=="/api/v2/tasktrace/tasks/44/priority" && method=="PUT") {
@@ -134,7 +134,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                     FailNextOutstanding=false;
                     return Reply(new {message="fixture: outstanding content write failed"},HttpStatusCode.Forbidden);
                 }
-                if(daily && ((taskId==65 && method=="PUT") || taskId==67 || taskId==68)) {
+                if(daily && ((taskId==65 && method=="PUT") || taskId==67 || taskId==68 || taskId==69)) {
                     var current=Notes(taskId).LastOrDefault();
                     var original=current==null?"":Convert.ToString(current["comment"]);
                     string digest;
@@ -992,6 +992,56 @@ internal sealed partial class FloatingWindow {
         if(failure!=null)throw failure;
         Console.WriteLine("PASS ordinary progress write precondition survives a date round trip and a lost PUT response.");
     }
+    async Task TestConcurrentProgressBranches(ProgressSaveHttp fake) {
+        const int taskId=69;
+        string today=DateTime.Today.ToString("yyyy-MM-dd");
+        string heading="<h3 data-tasktrace-team-merged=\"base\">每日进展 · "+today+"</h3><p>开头</p>";
+        fake.Seed(taskId,heading+"<p>设备甲</p><p>结尾</p>"+FloatingTeamMarkerHtml("A",Environment.UserName));
+        fake.Seed(taskId,heading+"<p>设备乙</p><p>结尾</p>"+FloatingTeamMarkerHtml("a",Environment.UserName));
+        var notes=fake.Notes(taskId);
+        notes.First()["created"]=notes.Last()["created"];
+        var ui=await OpenSaveUi(taskId);
+        Exception failure=null;
+        try {
+            string combined="开头\r\n设备甲\r\n设备乙\r\n结尾";
+            var row=ProgressHistoryRows(taskId,notes).Single();
+            var quote=ReferenceForDay(taskId,today,DateTime.Today.AddDays(1).ToString("yyyy-MM-dd"),notes);
+            SaveCheck(Plain(ui.Editor.Html)==combined && Plain(quote.Html)==combined && quote.CommentIds.Count==2 &&
+                row.Text.Contains(combined) && row.Text.Contains(ConcurrentProgressHint) && row.Html.Contains(ConcurrentProgressHint) &&
+                ui.Feedback.Text.Contains(ConcurrentProgressHint),"Editor, history and quote disagree on the concurrent branches: "+ui.Feedback.Text);
+            int attempts=fake.DailyAttempts;
+            ui.Save.PerformClick();await Task.Delay(60);
+            SaveCheck(fake.DailyAttempts==attempts,"Viewing a concurrent day must not publish an unreviewed merge");
+            SilentProgressEdit(ui,"本地草稿");
+            ui.Day.Value=DateTime.Today.AddDays(-1);
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="" && !ui.Editor.IsReadOnly,"Could not switch away from a branched draft");
+            // Another sibling arrived while away. Its stable id sorts below
+            // the same primary, so checking only the primary SHA would miss it.
+            fake.Seed(taskId,heading+"<p>设备丙</p><p>结尾</p>"+FloatingTeamMarkerHtml("0",Environment.UserName));
+            var sibling=notes.Last();
+            sibling["created"]=notes.First()["created"];
+            notes.Remove(sibling);notes.Insert(0,sibling);
+            ui.Day.Value=DateTime.Today;
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="本地草稿" && !ui.Editor.IsReadOnly,"The local draft disappeared on branch arrival");
+            ui.Save.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled,"Save did not finish after a new sibling arrived");
+            SaveCheck(fake.DailyAttempts==attempts && ui.Feedback.Text.Contains("其他版本"),
+                "An unseen sibling was silently absorbed by a stale draft");
+            var review=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="核对最新进展");
+            review.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && review.Text=="查看历史进展","Could not review the new sibling");
+            SaveCheck(Plain(ui.Editor.Html)=="本地草稿","Review discarded local input");
+            SilentProgressEdit(ui,"核对后合并");
+            await PressSave(ui,fake,fake.DailyWrites+1,"Concurrent day did not save against the raw primary revision");
+            string stored=(string)notes.Last()["comment"];
+            SaveCheck(notes.Count==4 && new HashSet<string>(TeamMergedIds(stored)).SetEquals(new[]{"base","0","A","a"}) &&
+                MergedIds(stored).Count==3 && Plain(ProgressBody((string)DailyHistory(notes).Single()["comment"],taskId))=="核对后合并",
+                "Saving did not absorb every reviewed stable revision");
+        } catch(Exception error){failure=error;}
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+        Console.WriteLine("PASS same-author concurrent day protects a draft from a new sibling and saves once against the raw primary SHA.");
+    }
     async Task TestGuardedProgressCreation(ProgressSaveHttp fake) {
         string heading="<h3>每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3>";
         foreach(int taskId in new[]{67,68}) {
@@ -1088,6 +1138,7 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestDisconnectedShare(fake);
                     if(!baseline)await host.TestProtectedProgressUpdate(fake);
                     if(!baseline)await host.TestGuardedProgressCreation(fake);
+                    if(!baseline)await host.TestConcurrentProgressBranches(fake);
                 }
                 catch(Exception error){code=1;Console.Error.WriteLine(error);}
                 finally{host.Close();}

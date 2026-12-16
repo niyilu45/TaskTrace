@@ -261,3 +261,72 @@ describe('progress shared across independent databases', () => {
 		expect(sortProgressNotes(history)[0].id).toBe(9)
 	})
 })
+
+describe('offline revisions of the same shared progress', () => {
+	const day = '2026-12-16'
+	function revision(id: number, teamId: string, body: string, parents = 'base', time = '01.000', author = 'alice') {
+		return {
+			id,
+			created: day + 'T09:00:' + time + 'Z',
+			comment: '<h3 data-tasktrace-team-merged="' + parents + '">每日进展 · ' + day + '</h3>' + body + serializeTeamCommentMarker({id: teamId, author, editor: 'editor-' + id}),
+		}
+	}
+
+	it.each([false, true])('combines visible branches in the same order on both devices, reversed ids = %s', reverse => {
+		const history = [
+			revision(1, 'base', '<p>old</p>', '', '00.000'),
+			revision(reverse ? 91 : 5, 'Z', '<p>start</p><p>first</p><p>end</p>', 'base', '01.000', 'CHINA\\alice'),
+			revision(reverse ? 5 : 91, 'a', '<p>start</p><p>second</p><p>end</p>'),
+		]
+		if (reverse) history.reverse()
+		const expected = '<p>start</p><p>first</p><p>second</p><p>end</p>'
+		const shown = finalProgressNotes(history)
+		expect(shown).toHaveLength(1)
+		expect(shown[0].teamId).toBe('a')
+		expect(shown[0].progress).toBe(expected)
+		expect(mergedDay(history, day).html).toBe(expected)
+		const selected = mergedDay(history, day, 'alice@example.com')
+		expect(selected.html).toBe(expected)
+		expect(selected.teamId).toBe('a')
+		expect(selected.mergedTeamIds).toEqual(['Z', 'base'])
+		const next = revision(105, 'next', '<p>reviewed</p>', [...selected.mergedTeamIds, selected.teamId].join(','), '02.000')
+		expect(finalProgressNotes([...history, next]).map(note => note.progress)).toEqual(['<p>reviewed</p>'])
+	})
+
+	it('follows indirect common ancestors and preserves millisecond order despite missing base comments', () => {
+		const notes = [
+			revision(45, 'early', '<p>previous</p>', 'base', '03.000'),
+			revision(46, 'Z', '<p>later</p>', 'early', '03.002'),
+			revision(47, 'a', '<p>earlier</p>', 'base', '03.001'),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe('<p>earlier</p><p>later</p>')
+		expect(finalProgressNotes(notes)[0].teamId).toBe('Z')
+	})
+
+	it('deduplicates identical versions, common images and references without dropping repeated paragraphs', () => {
+		const image = '<p><img src="/api/v2/tasks/7/attachments/6"></p>'
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>quote</p>'}])
+		const text = '<p>repeat</p><p>repeat</p>'
+		const notes = [revision(2, 'a', image + text + quote), revision(3, 'b', image + text + quote), revision(4, 'c', image + '<p>other</p>' + quote)]
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(image + text + '<p>other</p>')
+		expect(edit.references).toHaveLength(1)
+		expect(edit.mergedTeamIds).toEqual(expect.arrayContaining(['base', 'a', 'b']))
+		expect(finalProgressNotes(notes)[0].progress).toBe(edit.html + quote)
+	})
+
+	it('does not combine versions by foreign authors, dates or numeric references', () => {
+		for (const foreign of [
+			revision(1, 'base', '<p>bob</p>', '', '00.000', 'bob'),
+			{...revision(1, 'base', '<p>yesterday</p>', ''), comment: revision(1, 'base', '<p>yesterday</p>', '').comment.replace(day, '2026-12-15')},
+		]) {
+			const notes = [foreign, revision(2, 'a', '<p>unrelated</p>'), revision(3, 'b', '<p>final</p>')]
+			expect(mergedDay(notes, day, 'alice').html).toBe('<p>final</p>')
+		}
+		const numeric = ['a', 'b'].map((key, i) => {
+			const row = revision(i + 2, key, '<p>' + key + '</p>', '')
+			return {...row, comment: row.comment.replace('<h3 ', '<h3 data-tasktrace-merged="1" ')}
+		})
+		expect(mergedDay(numeric, day, 'alice').html).toBe('<p>b</p>')
+	})
+})

@@ -88,8 +88,7 @@ func taskTraceTeamTaskStatesFromSnapshots(binding *TaskTraceTeamBinding, manifes
 	return states
 }
 
-func taskTraceTeamApplyTaskStates(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot) ([]TaskTraceTeamSnapshot, error) {
-	states := taskTraceTeamTaskStatesFromSnapshots(binding, manifest, snapshots)
+func taskTraceTeamApplyStateRows(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, states map[string]TaskTraceTeamTaskState) error {
 	for node, state := range states {
 		id := binding.NodeTasks[node]
 		if id == 0 {
@@ -98,7 +97,7 @@ func taskTraceTeamApplyTaskStates(s *xorm.Session, a web.Auth, binding *TaskTrac
 		var task Task
 		found, err := s.Unscoped().ID(id).Get(&task)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !found {
 			if !state.Deleted {
@@ -117,17 +116,25 @@ func taskTraceTeamApplyTaskStates(s *xorm.Session, a web.Auth, binding *TaskTrac
 			}
 		}
 		if _, err := s.Unscoped().Table("tasks").Where("id = ?", id).Update(map[string]any{"deleted_at": deletedAt}); err != nil {
-			return nil, err
+			return err
 		}
 		if state.Deleted {
 			if _, err := s.Where("task_id = ?", id).Delete(&TaskPosition{}); err != nil {
-				return nil, err
+				return err
 			}
 			if _, err := s.Where("task_id = ?", id).Delete(&TaskBucket{}); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		events.DispatchOnCommit(s, &TaskTraceTaskChangedEvent{Task: &Task{ID: id, ProjectID: task.ProjectID}, Doer: doerFromAuth(s, a)})
+	}
+	return nil
+}
+
+func taskTraceTeamApplyTaskStates(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot) ([]TaskTraceTeamSnapshot, error) {
+	states := taskTraceTeamTaskStatesFromSnapshots(binding, manifest, snapshots)
+	if err := taskTraceTeamApplyStateRows(s, a, binding, states); err != nil {
+		return nil, err
 	}
 	binding.TaskStates = states
 	filtered := make([]TaskTraceTeamSnapshot, 0, len(snapshots))

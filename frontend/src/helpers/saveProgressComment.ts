@@ -2,13 +2,20 @@ import {taskCommentsCreate, taskCommentsUpdate, type TaskComment} from '@/client
 import {readTaskHistory, invalidateTaskHistory} from './sharedOutstanding'
 import {readTeamCommentMarker} from './tasktraceTeam'
 import {mergedDay} from './progressNotes'
+import {serializeProgressReferences} from './progressReferences'
 import {editorContentSignature} from './editorContentSignature'
 import {TaskSaveTimeoutError, taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from './taskSave'
 
 export function progressBase(history: TaskComment[], day: string, author: string) {
 	const selected = mergedDay(history, day, author)
 	const source = selected.id ? history.find(note => note.id === selected.id)?.comment || '' : ''
-	return {selected, source}
+	// A late sibling can arrive without changing the newest record. Pin the
+	// full set seen by this draft, while the API still expects the primary HTML.
+	const siblings = new Set(selected.siblings)
+	const others = siblings.size ? history.filter(note => siblings.has(readTeamCommentMarker(note.comment || '')?.id || '')).map(note => note.comment).sort() : []
+	const version = others.length ? JSON.stringify([source, ...others]) : source
+	const preview = others.length ? selected.html + serializeProgressReferences(selected.references) : source
+	return {selected, source, version, preview}
 }
 
 export type ProgressBase = ReturnType<typeof progressBase>
@@ -16,7 +23,7 @@ export type ProgressBase = ReturnType<typeof progressBase>
 // A revision only supersedes the content seen by its editor. An earlier save
 // whose response was lost is the one exception: replay its stable id.
 export function unseenRevision(original: string, latest: ProgressBase, pendingId?: string) {
-	return original !== latest.source && !(pendingId && latest.selected.teamId === pendingId)
+	return original !== latest.version && !(pendingId && latest.selected.teamId === pendingId && !latest.selected.siblings.length)
 }
 
 // A progress save starts with a read so revisions from a synchronized task

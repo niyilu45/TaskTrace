@@ -36,13 +36,22 @@ func newerProgressVersion(a, b *TaskComment) bool {
 		return true
 	}
 	left, right := a.Created.UnixMilli(), b.Created.UnixMilli()
-	return left > right || (left == right && a.ID > b.ID)
+	if left != right {
+		return left > right
+	}
+	first, marked := taskTraceTeamReadMarker(a.Comment)
+	if marked {
+		if second, ok := taskTraceTeamReadMarker(b.Comment); ok && first.ID != second.ID {
+			return first.ID > second.ID
+		}
+	}
+	return a.ID > b.ID
 }
 
 // Shared edits append a new revision. Compare the previous revision for this
 // day and author only, inside the create transaction, after idempotent replay.
 func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, history []*TaskComment) error {
-	_, date := taskTraceProgressVersionHeading(tc.Comment)
+	submitted, date := taskTraceProgressVersionHeading(tc.Comment)
 	if date == "" || taskTraceTeamMembershipName(author) == "" {
 		return nil
 	}
@@ -52,9 +61,14 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 		marker  taskTraceTeamMarkerValue
 		heading *html.Node
 	}
+	index := taskTraceRevisionIndex{}
 	var versions []version
 	var legacyAuthors []int64
 	for _, row := range history {
+		marker, marked := taskTraceTeamReadMarker(row.Comment)
+		if marked {
+			index[marker.ID] = taskTraceRevision{} // Known IDs outside this day are not ancestors.
+		}
 		if !strings.Contains(row.Comment, date) {
 			continue
 		}
@@ -62,7 +76,6 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 		if day != date {
 			continue
 		}
-		marker, _ := taskTraceTeamReadMarker(row.Comment)
 		if marker.Author == "" {
 			legacyAuthors = append(legacyAuthors, row.AuthorID)
 		}
@@ -87,8 +100,12 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 			continue
 		}
 		matching = append(matching, v)
-		for value := range strings.SplitSeq(taskTraceAttribute(v.heading, "data-tasktrace-team-merged"), ",") {
-			if id := strings.TrimSpace(value); id != "" && id != v.marker.ID {
+		parents := taskTraceParentVersions(v.heading)
+		if v.marker.ID != "" {
+			index[v.marker.ID] = taskTraceRevision{v.row, date, name, v.marker.ID, parents}
+		}
+		for _, id := range parents {
+			if id != v.marker.ID {
 				absorbedTeam[id] = true
 			}
 		}
@@ -99,12 +116,16 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 		}
 	}
 	var selected *TaskComment
+	var heads []string
 	for _, v := range matching {
 		if absorbedTeam[v.marker.ID] {
 			continue
 		}
 		if source := absorbedLocal[v.row.ID]; v.marker.ID == "" && source != nil && newerProgressVersion(source, v.row) {
 			continue
+		}
+		if v.marker.ID != "" {
+			heads = append(heads, v.marker.ID)
 		}
 		if newerProgressVersion(v.row, selected) {
 			selected = v.row
@@ -114,7 +135,7 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 	if selected != nil {
 		previous = selected.Comment
 	}
-	if !tc.matchesCommentDigest(previous) {
+	if !tc.matchesCommentDigest(previous) || !index.reviewed(submitted, heads) {
 		return errTaskTraceCommentConflict{}
 	}
 	return nil

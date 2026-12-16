@@ -481,6 +481,8 @@ internal sealed partial class FloatingWindow {
         string value=new JavaScriptSerializer().Serialize(new FloatingTeamMarker{id=id,author=author??""});return "<!--tasktrace-team:"+Convert.ToBase64String(Encoding.UTF8.GetBytes(value)).TrimEnd('=').Replace('+','-').Replace('/','_')+"-->";
     }
     static List<string> TeamMergedIds(string html) {
-        var match=Regex.Match(html??"","data-tasktrace-team-merged=\"([^\"]*)\"");return match.Success?match.Groups[1].Value.Split(',').Select(value=>value.Trim()).Where(value=>value!="").ToList():new List<string>();
+        var heading=Regex.Match(html??"", @"<h3\b[^>]*>",RegexOptions.IgnoreCase);
+        string ids=ReferenceAttribute(heading.Value,"data-tasktrace-team-merged")??"";
+        return ids.Split(',').Select(value=>value.Trim()).Where(value=>value!="").ToList();
     }
 }

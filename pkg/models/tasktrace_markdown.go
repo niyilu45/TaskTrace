@@ -162,9 +162,22 @@ type taskTraceMarkdownDay struct {
 }
 
 func taskTraceMarkdownDaily(comments []*TaskComment) []taskTraceMarkdownDay {
+	type revisionKey struct {
+		id   string
+		team bool
+	}
 	entries := []taskTraceMarkdownDay{}
-	hidden := map[string]bool{}
+	byKey := map[revisionKey]taskTraceMarkdownDay{}
+	index := taskTraceRevisionIndex{}
 	for _, c := range comments {
+		marker, team := taskTraceTeamReadMarker(c.Comment)
+		if team {
+			// A known non-progress comment cannot establish shared ancestry.
+			// A copied marker must not erase a revision already indexed.
+			if _, known := index[marker.ID]; !known {
+				index[marker.ID] = taskTraceRevision{}
+			}
+		}
 		doc, err := xhtml.Parse(strings.NewReader(c.Comment))
 		if err != nil {
 			continue
@@ -177,40 +190,67 @@ func taskTraceMarkdownDaily(comments []*TaskComment) []taskTraceMarkdownDay {
 		if len(date) < 2 {
 			continue
 		}
-		marker, team := taskTraceTeamReadMarker(c.Comment)
 		author := marker.Author
 		if author == "" {
 			author = strconv.FormatInt(c.AuthorID, 10)
 		}
-		key := strconv.FormatInt(c.ID, 10)
-		attr := "data-tasktrace-merged"
+		entry := taskTraceMarkdownDay{date: date[1], author: author, id: c.ID, team: team}
 		if team {
-			key = marker.ID
-			attr = "data-tasktrace-team-merged"
+			entry.key = marker.ID
+			entry.merged = taskTraceParentVersions(heading)
+			index[entry.key] = taskTraceRevision{row: c, day: entry.date, author: author, id: entry.key, parents: entry.merged}
+		} else {
+			entry.key = strconv.FormatInt(c.ID, 10)
+			entry.merged = strings.Split(taskTraceAttribute(heading, "data-tasktrace-merged"), ",")
 		}
 		heading.Parent.RemoveChild(heading)
-		body := taskTraceInnerHTML(doc)
-		entries = append(entries, taskTraceMarkdownDay{date: date[1], author: author, body: body, key: key, id: c.ID, merged: strings.Split(taskTraceAttribute(heading, attr), ","), team: team})
+		entry.body = taskTraceInnerHTML(doc)
+		entries = append(entries, entry)
+		byKey[revisionKey{entry.key, team}] = entry
 	}
+
+	// Look up referenced versions directly. Local row numbers and shared ids
+	// are separate namespaces, including when a shared id looks numeric.
+	hidden := map[revisionKey]bool{}
 	for _, e := range entries {
 		for _, id := range e.merged {
-			for _, other := range entries {
-				if other.key == id && other.id != e.id && other.date == e.date && other.author == e.author && other.team == e.team && (e.team || e.id > other.id) {
-					hidden[other.key] = true
-				}
+			key := revisionKey{strings.TrimSpace(id), e.team}
+			other, exists := byKey[key]
+			if exists && other.key != e.key && other.date == e.date && taskTraceTeamMembersEqual(other.author, e.author) && (e.team || e.id > other.id) {
+				hidden[key] = true
 			}
 		}
 	}
+	lineage := func(e taskTraceMarkdownDay) string {
+		return e.date + "/" + taskTraceTeamProfileKey(e.author)
+	}
+	live := map[string][]string{}
+	for _, e := range entries {
+		if e.team && !hidden[revisionKey{e.key, true}] {
+			key := lineage(e)
+			live[key] = append(live[key], e.key)
+		}
+	}
+	// Both callers supply newest first. Preserve that ordering for legacy
+	// versions with no shared ancestry, even when creation times are tied.
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].date > entries[j].date })
 	seen := map[string]bool{}
 	result := []taskTraceMarkdownDay{}
 	for _, e := range entries {
-		lineage := e.date + "/" + taskTraceTeamMembershipName(e.author)
-		if hidden[e.key] || (e.team && seen[lineage]) {
+		key := lineage(e)
+		if hidden[revisionKey{e.key, e.team}] || (e.team && seen[key]) {
 			continue
 		}
-		seen[lineage] = true
+		seen[key] = true
 		if e.team {
+			if heads := index.branches(live[key]); len(heads) > 1 {
+				bodies := make([]string, 0, len(heads))
+				for _, id := range heads {
+					e = byKey[revisionKey{id, true}]
+					bodies = append(bodies, e.body)
+				}
+				e.body = taskTraceMarkdownBranchBody(bodies)
+			}
 			e.author = " · " + e.author
 		} else {
 			e.author = ""

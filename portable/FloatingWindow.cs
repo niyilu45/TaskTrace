@@ -346,48 +346,21 @@ internal sealed partial class FloatingWindow : Form {
     // Match the browser and service when devices use different offsets or sub-millisecond precision.
     static long ProgressCreated(Dictionary<string,object> note) {
         object value;DateTimeOffset stamp;
-        return note.TryGetValue("created",out value) && DateTimeOffset.TryParse(Convert.ToString(value),System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeUniversal,out stamp)?stamp.UtcDateTime.Ticks/TimeSpan.TicksPerMillisecond:0;
+        if(!note.TryGetValue("created",out value))return 0;
+        // .NET rounds sub-tick fractions up, whereas UnixMilli and JS truncate.
+        string created=Regex.Replace(Convert.ToString(value),@"(\.\d{3})\d+","$1");
+        return DateTimeOffset.TryParse(created,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeUniversal,out stamp)?stamp.UtcDateTime.Ticks/TimeSpan.TicksPerMillisecond:0;
     }
     static string ProgressAuthor(Dictionary<string,object> note) {
-        var marker=ReadFloatingTeamMarker(Convert.ToString(note["comment"]));string author=marker==null?"":marker.author;
+        return ProgressAuthor(note,ReadFloatingTeamMarker(Convert.ToString(note["comment"])));
+    }
+    static string ProgressAuthor(Dictionary<string,object> note,FloatingTeamMarker marker) {
+        string author=marker==null?"":marker.author;
         object raw;var user=note.TryGetValue("author",out raw)?raw as Dictionary<string,object>:null;
         if(String.IsNullOrWhiteSpace(author) && user!=null) {object name;if(user.TryGetValue("username",out name))author=Convert.ToString(name);else if(user.TryGetValue("name",out name))author=Convert.ToString(name);}
         return author??"";
     }
-    static string ProgressLineage(Dictionary<string,object> note) {
-        return DayOf(note)+"\\0"+TeamIdentityName(ProgressAuthor(note)).ToLowerInvariant();
-    }
-    static List<Dictionary<string,object>> DailyHistory(List<Dictionary<string,object>> notes) {
-        var daily=notes.Where(note=>DayOf(note)!="" && !IsSharedComment(Convert.ToString(note["comment"]))).GroupBy(note=>Convert.ToInt64(note["id"])).Select(group=>group.First()).ToList();
-        var byId=daily.ToDictionary(note=>Convert.ToInt64(note["id"]));
-        var byTeam=daily.Where(note=>ReadFloatingTeamMarker(Convert.ToString(note["comment"]))!=null)
-            .GroupBy(note=>ReadFloatingTeamMarker(Convert.ToString(note["comment"])).id,StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group=>group.Key,group=>group.First(),StringComparer.OrdinalIgnoreCase);
-        var hidden=new HashSet<long>();
-        foreach(var source in daily) {
-            foreach(long id in MergedIds(Convert.ToString(source["comment"]))) {
-                Dictionary<string,object> target;
-                // Numeric ids belong to the sending database, not the receiving one.
-                // Marked records can only be superseded by their stable shared id.
-                if(byId.TryGetValue(id,out target) && ReadFloatingTeamMarker(Convert.ToString(target["comment"]))==null &&
-                    ProgressLineage(source)==ProgressLineage(target) &&
-                    (ProgressCreated(source)>ProgressCreated(target) || (ProgressCreated(source)==ProgressCreated(target) && Convert.ToInt64(source["id"])>id)))
-                    hidden.Add(id);
-            }
-            foreach(string id in TeamMergedIds(Convert.ToString(source["comment"]))) {
-                Dictionary<string,object> target;
-                if(byTeam.TryGetValue(id,out target) && !Object.ReferenceEquals(source,target) && ProgressLineage(source)==ProgressLineage(target))
-                    hidden.Add(Convert.ToInt64(target["id"]));
-            }
-        }
-        // Older collaborators may publish numeric revision references only. Show
-        // their final revision per author/day, as the web daily-progress view does.
-        var sharedLineages=new HashSet<string>(daily.Where(note=>ReadFloatingTeamMarker(Convert.ToString(note["comment"]))!=null).Select(ProgressLineage));
-        var seen=new HashSet<string>();
-        return daily.Where(note=>!hidden.Contains(Convert.ToInt64(note["id"]))).OrderByDescending(note=>DayOf(note))
-            .ThenByDescending(note=>ProgressCreated(note)).ThenByDescending(note=>Convert.ToInt64(note["id"]))
-            .Where(note=>!sharedLineages.Contains(ProgressLineage(note)) || seen.Add(ProgressLineage(note))).ToList();
-    }    static List<DateTime> ProgressDates(List<Dictionary<string,object>> notes) {
+    static List<DateTime> ProgressDates(List<Dictionary<string,object>> notes) {
         var dates=new List<DateTime>();DateTime date;
         foreach(string value in DailyHistory(notes).Select(note=>DayOf(note)).Distinct())if(DateTime.TryParseExact(value,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out date))dates.Add(date.Date);
         return dates;
@@ -788,7 +761,7 @@ internal sealed partial class FloatingWindow : Form {
         return await SaveProgressComment(id,commentId,note,commentId==0 && !String.IsNullOrWhiteSpace(marker),version,onStored);
     }
     sealed class PendingProgressWrite {public string Signature,Body,References,TeamId;}
-    sealed class ProgressDraft { public string Text, Html, BaseVersion; public List<PastedImage> Pictures; public List<ProgressReference> References; }
+    sealed class ProgressDraft { public string Text, Html, BaseVersion, BranchVersion; public List<PastedImage> Pictures; public List<ProgressReference> References; }
     async void ShowProgress() {
         if(busy || closing) return;
         long id=SelectedTaskId();
@@ -854,7 +827,7 @@ internal sealed partial class FloatingWindow : Form {
                 descriptionEditor.ImageDoubleClicked+=async delegate(object sender,ProgressEditorImageEventArgs image){try{await ShowProgressEditorImage(image,dialog,"任务描述图片");}catch(Exception error){feedback.Text="图片预览失败："+error.Message;}};
                 var uploadedProgressFiles=new Dictionary<string,long>();
                 var pendingWrites=new Dictionary<string,PendingProgressWrite>();var drafts=new Dictionary<string,ProgressDraft>();var pictures=new List<PastedImage>();var references=new List<ProgressReference>();
-                string commentVersion=null;
+                string commentVersion=null,branchVersion="";
                 string selectedDay="",originalBody="",originalText="",lastSaved="",lastCached="",originalDescription=task.ContainsKey("description")?Convert.ToString(task["description"]):"",originalDescriptionEditorHtml="",originalProgressEditorHtml="",originalReferenceSnapshot="";long commentId=0;string currentTeamId="";var mergedIds=new List<long>();var mergedTeamIds=new List<string>();int originalDescriptionVersion=0,originalProgressVersion=0;bool collaborativeProgress=false,needsProgressMerge=false,submitting=false,referenceExpanded=false,taskDeleted=false,loadingDay=false,switchingDay=false,descriptionExpanded=false,descriptionSaving=false,progressDraftRestored=false,updateDiscarded=false;
                 taskName.CanSave=delegate{return !submitting && !descriptionSaving;};
                 descriptionEditor.Html=await PrepareTaskDescriptionEditorHtml(id,originalDescription);originalDescriptionEditorHtml=descriptionEditor.Html;originalDescriptionVersion=descriptionEditor.ChangeVersion;
@@ -886,7 +859,7 @@ internal sealed partial class FloatingWindow : Form {
                 descriptionToggle.Click+=delegate{if(!descriptionSaving)setDescriptionExpanded(!descriptionExpanded);};
                 saveDescription.Click+=async delegate{await writeDescription();};
                 cancelDescription.Click+=async delegate{if(descriptionSaving)return;descriptionEditor.Html=await PrepareTaskDescriptionEditorHtml(id,originalDescription);originalDescriptionEditorHtml=descriptionEditor.Html;originalDescriptionVersion=descriptionEditor.ChangeVersion;setDescriptionExpanded(false);feedback.Text="任务描述修改已取消。";};
-                Action stash=delegate {if(updateDiscarded || selectedDay=="")return;if(progressDirty())drafts[selectedDay]=new ProgressDraft {Html=progress.Html,BaseVersion=commentVersion,References=references.Select(item=>item.Copy()).ToList()};else drafts.Remove(selectedDay);};
+                Action stash=delegate {if(updateDiscarded || selectedDay=="")return;if(progressDirty())drafts[selectedDay]=new ProgressDraft {Html=progress.Html,BaseVersion=commentVersion,BranchVersion=branchVersion,References=references.Select(item=>item.Copy()).ToList()};else drafts.Remove(selectedDay);};
                 Action cacheSelectedDay=delegate {
                     if(selectedDay=="")return;stash();ProgressDraft cached;
                     if(drafts.TryGetValue(selectedDay,out cached)){string current=snapshot();if(current!=lastCached){WriteDraftCache("progress",id,selectedDay,cached);lastCached=current;}feedback.Text="草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。";}
@@ -919,8 +892,7 @@ internal sealed partial class FloatingWindow : Form {
                     var nextHistory=reviewed??(loadedDay?await ReadHistory(id):history);
                     if(dialog.IsDisposed)return;
                     string targetDay=day.Value.ToString("yyyy-MM-dd");
-                    var allRecords=DailyHistory(nextHistory).Where(note=>DayOf(note)==targetDay)
-                        .OrderBy(note=>ProgressCreated(note)).ThenBy(note=>Convert.ToInt64(note["id"])).ToList();
+                    var allRecords=DailyHistory(nextHistory).Where(note=>DayOf(note)==targetDay).Reverse().ToList();
                     string localProgressAuthor=TeamIdentityName(Environment.UserName);
                     bool nextCollaborative=knownSharedTask ?? nextHistory.Select(note=>ReadFloatingTeamMarker((string)note["comment"]))
                         .Any(marker=>marker!=null && !String.IsNullOrEmpty(marker.id) && !marker.id.StartsWith(LocalProgressMarkerPrefix,StringComparison.Ordinal));
@@ -944,19 +916,25 @@ internal sealed partial class FloatingWindow : Form {
                     selectedDay=targetDay;collaborativeProgress=nextCollaborative;
                     collaboratorProgress.Html=preparedCollaborators;
                     collaboratorGroup.Visible=otherRecords.Count>0;layout.RowStyles[4].Height=otherRecords.Count>0?180:0;
-                    commentId=records.Count==0?0:Convert.ToInt64(records.Last()["id"]);needsProgressMerge=records.Count>1;
-                    commentVersion=records.Count==0?"":CommentDigest((string)records.Last()["comment"]);
+                    branchVersion=String.Join("",records.OfType<ConcurrentProgress>().Select(row=>row.BranchVersion));
+                    commentId=records.Count==0?0:Convert.ToInt64(records.Last()["id"]);
+                    needsProgressMerge=records.Count>1 && branchVersion=="";
+                    commentVersion=records.Count==0?"":ProgressBaseVersion(records.Last());
                     mergedIds=records.Select(note=>Convert.ToInt64(note["id"])).Concat(records.SelectMany(note=>MergedIds((string)note["comment"]))).Where(value=>value!=commentId).Distinct().ToList();
                     currentTeamId=records.Select(note=>ReadFloatingTeamMarker((string)note["comment"])).Where(marker=>marker!=null).Select(marker=>marker.id).LastOrDefault()??"";
-                    mergedTeamIds=records.Select(note=>ReadFloatingTeamMarker((string)note["comment"])).Where(marker=>marker!=null).Select(marker=>marker.id).Concat(records.SelectMany(note=>TeamMergedIds((string)note["comment"]))).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    mergedTeamIds=records.Select(note=>ReadFloatingTeamMarker((string)note["comment"])).Where(marker=>marker!=null).Select(marker=>marker.id).Concat(records.SelectMany(note=>TeamMergedIds((string)note["comment"]))).Distinct(StringComparer.Ordinal).ToList();
                     originalBody=nextBody;originalText=Plain(Regex.Replace(originalBody,"<img[^>]*>","",RegexOptions.IgnoreCase));
                     references=records.SelectMany(note=>SplitProgressReferences((string)note["comment"],id).References).GroupBy(item=>item.Id).Select(group=>group.First().Copy()).ToList();
                     progress.Html=preparedProgress;pictures=new List<PastedImage>();originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;originalReferenceSnapshot=referenceSnapshot();progressDraftRestored=false;lastSaved=snapshot();ProgressDraft restored=null;
                     if(drafts.ContainsKey(selectedDay))restored=drafts[selectedDay];else restored=ReadDraftCache<ProgressDraft>("progress",id,selectedDay);
-                    setReviewRequired(reviewed==null && restored!=null && restored.BaseVersion!=null && restored.BaseVersion!=commentVersion);
-                    if(restored!=null){if(reviewed==null)commentVersion=restored.BaseVersion??commentVersion;progress.Html=!String.IsNullOrWhiteSpace(restored.Html)?restored.Html:ProgressTextHtml(restored.Text??"")+String.Join("",(restored.Pictures??new List<PastedImage>()).Select(picture=>"<p><img src=\"data:image/png;base64,"+Convert.ToBase64String(picture.Bytes)+"\"></p>"));references=(restored.References??new List<ProgressReference>()).Select(item=>item.Copy()).ToList();progressDraftRestored=true;drafts[selectedDay]=restored;lastCached=snapshot();}
+                    // A second device can publish an older sibling without
+                    // changing the primary SHA. A draft may not have seen it.
+                    setReviewRequired(reviewed==null && restored!=null && ((restored.BaseVersion!=null && restored.BaseVersion!=commentVersion) ||
+                        (restored.BranchVersion??"")!=branchVersion));
+                    if(restored!=null){if(reviewed==null){commentVersion=restored.BaseVersion??commentVersion;branchVersion=restored.BranchVersion??"";}progress.Html=!String.IsNullOrWhiteSpace(restored.Html)?restored.Html:ProgressTextHtml(restored.Text??"")+String.Join("",(restored.Pictures??new List<PastedImage>()).Select(picture=>"<p><img src=\"data:image/png;base64,"+Convert.ToBase64String(picture.Bytes)+"\"></p>"));references=(restored.References??new List<ProgressReference>()).Select(item=>item.Copy()).ToList();progressDraftRestored=true;drafts[selectedDay]=restored;lastCached=snapshot();}
                     else lastCached="";
                     refreshReferences();feedback.Text=restored!=null?"已恢复 .cache 中的草稿，内容尚未保存；点击保存后才会正式提交。":records.Count==0?"此日期尚无进展。修改后会缓存到 .cache，点击保存才会提交。":"已载入当天合并内容；修改后会缓存到 .cache，点击保存才会提交。";loadedDay=true;
+                    if(branchVersion!="")feedback.Text=ConcurrentProgressHint+"。已合并显示同日的进展，请核对内容并编辑后再保存。";
                     if(reviewRequired)feedback.Text="此日期已有其他版本。请点击“核对最新进展”，当前草稿已保留。";
                     } finally {
                         loadingDay=false;
@@ -1066,7 +1044,7 @@ internal sealed partial class FloatingWindow : Form {
                         using(BeginUndoGroup()) {
                         var legacyOutstanding=ReadShared(history);
                         if(legacyOutstanding.CommentId==0 && legacyOutstanding.Items.Count>0)await WriteShared(id,legacyOutstanding);
-                        bool appendProgress=knownSharedTask ?? collaborativeProgress;
+                        bool appendProgress=branchVersion!="" || (knownSharedTask ?? collaborativeProgress);
                         if(reviewRequired || (commentId==0)!=(commentVersion=="")) {
                             setReviewRequired(true);
                             throw new Exception("此日期已有其他版本，当前输入已保留。请点击“核对最新进展”。");
@@ -1092,13 +1070,13 @@ internal sealed partial class FloatingWindow : Form {
                         string body=samePending?pending.Body:await PersistProgressEditorImages(id,progress.Html,uploadedProgressFiles);
                         string newTeamId=samePending?pending.TeamId:appendProgress?Guid.NewGuid().ToString("N"):
                             !String.IsNullOrWhiteSpace(currentTeamId)?currentTeamId:LocalProgressMarkerPrefix+Guid.NewGuid().ToString("N");
-                        if(appendProgress && pending!=null && !samePending)mergedTeamIds=mergedTeamIds.Concat(new[]{pending.TeamId}).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        if(appendProgress && pending!=null && !samePending)mergedTeamIds=mergedTeamIds.Concat(new[]{pending.TeamId}).Distinct(StringComparer.Ordinal).ToList();
                         pendingWrites[selectedDay]=new PendingProgressWrite{Signature=signature,Body=body,References=SerializeProgressReferences(references),TeamId=newTeamId};
                         if(appendProgress) {
                             var absorbedIds=mergedIds.Concat(commentId>0?new[]{commentId}:new long[0]).Distinct().ToList();
-                            var absorbedTeamIds=mergedTeamIds.Concat(String.IsNullOrWhiteSpace(currentTeamId)?new string[0]:new[]{currentTeamId}).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                            var absorbedTeamIds=mergedTeamIds.Concat(String.IsNullOrWhiteSpace(currentTeamId)?new string[0]:new[]{currentTeamId}).Distinct(StringComparer.Ordinal).ToList();
                             string numericAttribute=absorbedIds.Count==0?"":" data-tasktrace-merged=\""+String.Join(",",absorbedIds)+"\"";
-                            string teamAttribute=absorbedTeamIds.Count==0?"":" data-tasktrace-team-merged=\""+String.Join(",",absorbedTeamIds)+"\"";
+                            string teamAttribute=absorbedTeamIds.Count==0?"":" data-tasktrace-team-merged=\""+WebUtility.HtmlEncode(String.Join(",",absorbedTeamIds))+"\"";
                             string comment="<h3"+numericAttribute+teamAttribute+">每日进展 · "+day.Value.ToString("yyyy-MM-dd")+"</h3>"+body+SerializeProgressReferences(references)+FloatingTeamMarkerHtml(newTeamId,Environment.UserName);
                             commentId=await SaveProgressComment(id,0,comment,true,expectedVersion,html=>commentVersion=CommentDigest(html));
                             mergedIds=absorbedIds;mergedTeamIds=absorbedTeamIds;currentTeamId=newTeamId;
@@ -1107,7 +1085,7 @@ internal sealed partial class FloatingWindow : Form {
                                 expectedVersion,html=>commentVersion=CommentDigest(html));
                             currentTeamId=newTeamId;
                         }
-                        persisted=true;setReviewRequired(false);pendingWrites.Remove(selectedDay);uploadedProgressFiles.Clear();needsProgressMerge=false;originalBody=body;originalText=Plain(body);
+                        persisted=true;setReviewRequired(false);pendingWrites.Remove(selectedDay);uploadedProgressFiles.Clear();needsProgressMerge=false;branchVersion="";originalBody=body;originalText=Plain(body);
                         originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;progressDraftRestored=false;originalReferenceSnapshot=referenceSnapshot();lastSaved=snapshot();drafts.Remove(selectedDay);DeleteDraftCache("progress",id,selectedDay);lastCached="";
                         progress.Html=await PrepareProgressEditorHtml(id,body);originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;
                         history=await ReadHistory(id);day.SetMarkedDates(ProgressDates(history));refreshReferences();feedback.Text="当天进展已正式保存，可以继续编辑。";

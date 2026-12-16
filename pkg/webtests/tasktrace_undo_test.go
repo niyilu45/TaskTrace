@@ -173,6 +173,15 @@ func TestTaskTraceProgressConcurrentAppend(t *testing.T) {
 	post(note("04", testuser1.Username, "wrong-base", ""), "", http.StatusConflict)
 	post(note("04", testuser1.Username, "first-marked", ""), legacy.Comment, http.StatusCreated)
 	post("<p>Ordinary comment</p>", "irrelevant", http.StatusCreated)
+
+	// Sync can insert a lower-clock sibling after the editor already read
+	// the primary version. Only a save naming both live heads may absorb them.
+	post(note("05", "alice", "base", ""), "no-header", http.StatusCreated)
+	post(note("05", "alice", "branch-a", "base"), "no-header", http.StatusCreated)
+	branch := post(note("05", "alice", "branch-b", "base"), "no-header", http.StatusCreated)
+	post(note("05", "alice", "incomplete", "branch-b"), branch.Comment, http.StatusConflict)
+	joined := post(note("05", "alice", "combined", "branch-a,branch-b,base"), branch.Comment, http.StatusCreated)
+	post(note("05", "alice", "after-combined", "combined"), joined.Comment, http.StatusCreated)
 }
 
 // Two windows can both read an empty list, or edit different items based on

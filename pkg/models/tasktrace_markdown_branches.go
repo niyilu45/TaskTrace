@@ -1,0 +1,146 @@
+// Vikunja is a to-do list application to facilitate your life.
+// Copyright 2018-present Vikunja and contributors. All rights reserved.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package models
+
+import (
+	"strings"
+
+	"golang.org/x/net/html"
+)
+
+// Render live revisions in the same order as the daily editor. Only reparse
+// the small set of concurrent bodies, not each version in a task's history.
+func taskTraceMarkdownBranchBody(bodies []string) string {
+	if len(bodies) == 0 {
+		return ""
+	}
+	var blocks [][]string
+	var references strings.Builder
+	seenReference := map[string]bool{}
+	seenBody := map[string]bool{}
+	onlyBlocks := true
+	for _, raw := range bodies {
+		body := taskTraceTeamMarker.ReplaceAllString(raw, "")
+		doc, err := html.Parse(strings.NewReader(body))
+		if err != nil {
+			// Keep the source if it cannot be split safely.
+			return strings.Join(bodies, "")
+		}
+		var container *html.Node
+		taskTraceWalk(doc, func(node *html.Node) {
+			if node.Type == html.ElementNode && node.Data == "body" {
+				container = node
+			}
+		})
+		if container == nil {
+			return strings.Join(bodies, "")
+		}
+		var group []string
+		for node := container.FirstChild; node != nil; node = node.NextSibling {
+			if node.Type == html.ElementNode && node.Data == "blockquote" && taskTraceAttribute(node, "data-tasktrace-reference") == "1" {
+				id := taskTraceAttribute(node, "data-reference-id")
+				if id != "" {
+					if !seenReference[id] {
+						seenReference[id] = true
+						_ = html.Render(&references, node)
+					}
+					continue
+				}
+			}
+			onlyBlocks = onlyBlocks && node.Type == html.ElementNode
+			var block strings.Builder
+			_ = html.Render(&block, node)
+			group = append(group, block.String())
+		}
+		if key := strings.Join(group, ""); !seenBody[key] {
+			seenBody[key] = true
+			blocks = append(blocks, group)
+		}
+	}
+
+	// Strip shared prefixes and suffixes only at complete element boundaries.
+	// Keep repeated paragraphs within each revision and never split a table.
+	merged := taskTraceMarkdownMergeBlocks(blocks, onlyBlocks)
+	return taskTraceMarkdownDistinctImages(merged) + references.String()
+}
+
+func taskTraceMarkdownMergeBlocks(blocks [][]string, onlyBlocks bool) string {
+	first := blocks[0]
+	prefix, suffix := len(first), len(first)
+	for _, group := range blocks[1:] {
+		if !onlyBlocks {
+			prefix, suffix = 0, 0
+			break
+		}
+		start := 0
+		for start < prefix && start < len(group) && first[start] == group[start] {
+			start++
+		}
+		end := 0
+		for end < suffix && end < len(group) && first[len(first)-1-end] == group[len(group)-1-end] {
+			end++
+		}
+		prefix, suffix = start, end
+	}
+	for _, group := range blocks {
+		suffix = min(suffix, len(group)-prefix)
+	}
+	var result strings.Builder
+	result.WriteString(strings.Join(first[:prefix], ""))
+	for _, group := range blocks {
+		result.WriteString(strings.Join(group[prefix:len(group)-suffix], ""))
+	}
+	result.WriteString(strings.Join(first[len(first)-suffix:], ""))
+	return result.String()
+}
+
+// Deduplicate only the author's own attachments. Quoted snapshots keep
+// their own images, even if the same picture also appears in the edit.
+func taskTraceMarkdownDistinctImages(body string) string {
+	if !strings.Contains(body, "<img") {
+		return body
+	}
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return body
+	}
+	seen := map[string]bool{}
+	var duplicates []*html.Node
+	taskTraceWalk(doc, func(node *html.Node) {
+		if node.Type != html.ElementNode || node.Data != "img" {
+			return
+		}
+		key := taskTraceAttribute(node, "data-src")
+		if key == "" {
+			key = taskTraceAttribute(node, "src")
+		}
+		if key == "" {
+			return
+		}
+		if match := taskTraceMarkdownImage.FindStringSubmatch(key); len(match) == 3 {
+			key = match[1] + ":" + match[2]
+		}
+		if seen[key] {
+			duplicates = append(duplicates, node)
+		}
+		seen[key] = true
+	})
+	for _, node := range duplicates {
+		node.Parent.RemoveChild(node)
+	}
+	return taskTraceTeamRenderDocument(doc)
+}

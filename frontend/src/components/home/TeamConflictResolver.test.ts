@@ -15,6 +15,7 @@ function makeStore() {
 		status: {conflicts: [first, second] as TaskTraceTeamConflict[]},
 		refresh: vi.fn().mockResolvedValue({}),
 		resolve: vi.fn(),
+		sync: vi.fn().mockResolvedValue({}),
 		displayNameFor: (name: string) => name,
 	})
 }
@@ -42,6 +43,28 @@ describe('resolve one conflict at a time', () => {
 		await wrapper!.get('.conflict-footer .button:not(.is-primary)').trigger('click')
 		expect(mocks.store.resolve).not.toHaveBeenCalled()
 		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务乙')
+	})
+	it('syncs after a remote change and never submits the old selection twice', async () => {
+		mocks.store.resolve.mockRejectedValueOnce({status: 409, code: 4099})
+		mocks.store.sync.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [second]
+			return {}
+		})
+		await wrapper!.findAll('input[type="radio"]')[1].setValue(true)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledTimes(1)
+		expect(mocks.store.sync).toHaveBeenCalledTimes(1)
+		expect(wrapper!.text()).toContain('未提交原选择')
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务乙')
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+	it('explains sync failure without retaining a stale choice', async () => {
+		mocks.store.resolve.mockRejectedValueOnce({status: 409, code: 4099})
+		mocks.store.sync.mockResolvedValueOnce({bindings: [{share_id: 'share', last_error: '共享目录不可用'}]})
+		await wrapper!.findAll('input[type="radio"]')[1].setValue(true)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(wrapper!.get('[role="alert"]').text()).toContain('共享目录不可用')
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
 	})
 	it('retains the chosen version after a save fails', async () => {
 		mocks.store.resolve.mockRejectedValueOnce(new Error('共享目录无法连接，请重试'))

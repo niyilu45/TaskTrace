@@ -35,7 +35,7 @@ vi.mock('@/helpers/tasktraceDraftCache', () => ({
 vi.mock('@/helpers/sharedOutstanding', () => ({invalidateTaskHistory: vi.fn(), readTaskHistory: vi.fn(async () => []), sharedOutstanding: vi.fn(), changeOutstanding: vi.fn()}))
 vi.mock('./AutoSaveSettings.vue', () => ({default: {template: '<span />'}}))
 vi.mock('./SharedOutstanding.vue', () => ({default: {template: '<section class="shared-outstanding-stub" />'}}))
-vi.mock('./ReadonlyRichText.vue', () => ({default: {template: '<span />'}}))
+vi.mock('./ReadonlyRichText.vue', () => ({default: {props: ['html'], template: '<span>{{ html }}</span>'}}))
 
 let wrapper: VueWrapper
 beforeEach(() => {
@@ -546,6 +546,67 @@ describe('daily progress editor isolation', () => {
 		await wrapper.setProps({author: 'CHINA\\中文账号'})
 		await flushPromises()
 		expect(draftMocks.read).toHaveBeenLastCalledWith('progress', 81, expect.stringMatching(/^[A-Za-z0-9._-]{1,120}$/))
+	})
+
+	it.each(['current', 'alice'])('loads the combined progress of %s and supersedes only reviewed branches on save', async author => {
+		useTasktraceTeamStore().status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const history = ['z-last', 'a-first'].map((key, index) => ({
+			id: 10 + index,
+			created: day + 'T10:00:00.326Z',
+			comment: '<h3 data-tasktrace-team-merged="base">每日进展 · 2026-12-01</h3><p>shared</p><p>' + key + '</p>' + serializeTeamCommentMarker({id: key, author}),
+		}))
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue(history)
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>(author === 'current' ? '.daily-progress__editor textarea' : '.member-progress-editor textarea')
+		expect(editor.element.value).toBe('<p>shared</p><p>a-first</p><p>z-last</p>')
+		await editor.setValue(editor.element.value + '<p>reviewed</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([...history].reverse())
+		if (author === 'current') await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		else await wrapper.get('.member-progress-editor').trigger('submit')
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		const saved = vi.mocked(taskCommentsCreate).mock.calls[0][0]
+		expect(saved.headers).toMatchObject({'X-TaskTrace-Comment-SHA256': createHash('sha256').update(history[0].comment).digest('hex')})
+		expect(saved.body?.comment).toContain('<p>shared</p><p>a-first</p><p>z-last</p><p>reviewed</p>')
+		expect(readTeamCommentMarker(saved.body?.comment || '')?.author).toBe(author)
+	})
+
+	it.each(['current', 'alice'])('guards %s against a concurrent branch arriving behind the primary version', async author => {
+		const teamStore = useTasktraceTeamStore()
+		teamStore.status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const revision = (id: number, key: string) => ({
+			id,
+			created: '2026-12-01T10:00:00Z',
+			comment: '<h3 data-tasktrace-team-merged="base">每日进展 · 2026-12-01</h3><p>' + key + '</p>' + serializeTeamCommentMarker({id: key, author}),
+		})
+		const primary = revision(10, 'z-last')
+		const late = revision(11, 'a-first')
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([primary])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>(author === 'current' ? '.daily-progress__editor textarea' : '.member-progress-editor textarea')
+		const submit = () => author === 'current' ? wrapper.get('.daily-progress__heading-row button').trigger('click') : wrapper.get('.member-progress-editor').trigger('submit')
+		await editor.setValue('<p>unsaved draft</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([primary, late])
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		expect(editor.element.value).toContain('unsaved draft')
+		const preview = wrapper.get('details.progress-reference')
+		expect(preview.text()).toContain('a-first')
+		expect(preview.text()).toContain('z-last')
+		await preview.get('button').trigger('click')
+		await editor.setValue('<p>both branches reviewed</p>')
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		const saved = vi.mocked(taskCommentsCreate).mock.calls[0][0]
+		expect(saved.headers).toMatchObject({'X-TaskTrace-Comment-SHA256': createHash('sha256').update(primary.comment).digest('hex')})
+		const html = new DOMParser().parseFromString(saved.body?.comment || '', 'text/html')
+		expect(html.querySelector('h3')?.getAttribute('data-tasktrace-team-merged')?.split(',').sort()).toEqual(['a-first', 'base', 'z-last'])
 	})
 
 	it.each(['current', 'alice'])('keeps the draft for %s until a concurrent shared revision is reviewed', async author => {

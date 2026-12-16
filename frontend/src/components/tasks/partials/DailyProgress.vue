@@ -61,7 +61,7 @@
 
 			<DailyProgressConflict
 				v-if="conflict"
-				:source="conflict.source"
+				:source="conflict.preview"
 				:disabled="saving || restoring || importingMedia || referenceLoading"
 				@accept="acceptLatestBase"
 			/>
@@ -307,14 +307,14 @@ const referenceCandidates = computed(() => referenceDates.value.map(day => ({dat
 type ProgressDraft = {html: string, references: ProgressReference[], source?: string}
 type CachedProgressDraft = {progress?: string, references?: ProgressReference[], source?: string}
 const conflict = ref<ProgressBase | null>(null)
-let originalComment = ''
+let originalVersion = ''
 
-function applyBase({selected, source}: ProgressBase, keepInput = false) {
+function applyBase({selected, version: baseVersion}: ProgressBase, keepInput = false) {
 	autoCommentId.value = selected.id
 	autoTeamId.value = selected.teamId
 	mergedIds.value = selected.mergedIds
 	mergedTeamIds.value = selected.mergedTeamIds
-	originalComment = source
+	originalVersion = baseVersion
 	const refs = normalizeProgressReferences(selected.references)
 	lastSaved.value = snapshot(selected.html, refs)
 	if (!keepInput) {
@@ -360,7 +360,7 @@ function stash() {
 		}
 		return
 	}
-	drafts.set(key, {html: progress.value, source: originalComment, references: normalizeProgressReferences(references.value)})
+	drafts.set(key, {html: progress.value, source: originalVersion, references: normalizeProgressReferences(references.value)})
 }
 
 function rememberCurrentDraft() {
@@ -369,7 +369,7 @@ function rememberCurrentDraft() {
 		forgetRememberedTaskTraceDraft('progress', props.taskId, date.value)
 		return
 	}
-	rememberTaskTraceDraft('progress', props.taskId, date.value, {progress: progress.value, source: originalComment, references: normalizeProgressReferences(references.value), images: []})
+	rememberTaskTraceDraft('progress', props.taskId, date.value, {progress: progress.value, source: originalVersion, references: normalizeProgressReferences(references.value), images: []})
 }
 
 function handleBeforeUnload(event: BeforeUnloadEvent) {
@@ -452,7 +452,7 @@ async function switchDate(value: string, initial = false) {
 		if (draft) {
 			// A background refresh or date switch must not silently rebase a draft
 			// onto a newer server version that the editor never displayed.
-			originalComment = draft.source ?? base.source
+			originalVersion = draft.source ?? base.source
 			progress.value = draft.html
 			references.value = normalizeProgressReferences(draft.references)
 		}
@@ -588,7 +588,7 @@ async function save() {
 	const author = currentUsername.value, shared = collaborative.value
 	const submittedReferences = normalizeProgressReferences(references.value)
 	const submittedIds = [...mergedIds.value], submittedTeamIds = [...mergedTeamIds.value]
-	const previousId = autoCommentId.value, previousTeamId = autoTeamId.value, original = originalComment
+	const previousId = autoCommentId.value, previousTeamId = autoTeamId.value, original = originalVersion
 	const key = draftKey(taskId, day)
 	let prepared = progress.value
 	let visibleSignature = editorContentSignature(prepared)
@@ -606,7 +606,8 @@ async function save() {
 		const latestHistory = await readProgressHistoryForSave(taskId)
 		const latest = progressBase(latestHistory, day, author)
 		const latestSelected = latest.selected
-		const compareBeforeWrite = shared || previousId !== latestSelected.id || !globalThis.crypto?.subtle
+		const appendRevision = shared || latestSelected.siblings.length > 0
+		const compareBeforeWrite = appendRevision || previousId !== latestSelected.id || !globalThis.crypto?.subtle
 		if (compareBeforeWrite && unseenRevision(original, latest, pendingCreates.get(key)?.id)) {
 			if (current()) {
 				conflict.value = latest
@@ -623,14 +624,14 @@ async function save() {
 		const numericAttribute = absorbedIds.length ? ` data-tasktrace-merged="${absorbedIds.join(',')}"` : ''
 		const teamAttribute = absorbedTeamIds.length ? ` data-tasktrace-team-merged="${absorbedTeamIds.join(',')}"` : ''
 		let comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}`
-		const teamId = shared || !previousId ? pendingCreateId(key, createSignature, shared) : previousTeamId
+		const teamId = appendRevision || !previousId ? pendingCreateId(key, createSignature, appendRevision) : previousTeamId
 		if (teamId) comment += serializeTeamCommentMarker({id: teamId, author})
-		const guarded = await commentWriteHeaders(headers, original)
-		const saved = await saveProgressComment(taskId, comment, shared ? undefined : previousId, guarded)
+		const guarded = await commentWriteHeaders(headers, appendRevision ? latest.source : original)
+		const saved = await saveProgressComment(taskId, comment, appendRevision ? undefined : previousId, guarded)
 		pendingCreates.delete(key)
 		if (!current()) return
 		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
-		originalComment = saved.comment || comment
+		originalVersion = saved.comment || comment
 		conflict.value = null
 		autoCommentId.value = saved.id
 		autoTeamId.value = teamId

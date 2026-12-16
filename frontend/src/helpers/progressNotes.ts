@@ -1,5 +1,5 @@
 import type {TaskComment} from '@/client/generated'
-import {splitProgressReferences, normalizeProgressReferences} from './progressReferences'
+import {splitProgressReferences, normalizeProgressReferences, serializeProgressReferences} from './progressReferences'
 import {readTeamCommentMarker, stripTeamCommentMarkers} from './tasktraceTeam'
 import {teamMemberKey} from './tasktraceTeamMembers'
 import {deduplicateHtmlImages} from './tasktraceImages'
@@ -59,9 +59,117 @@ function progressAuthorKey(author: string) {
 	return teamMemberKey(author) || author.trim().toLocaleLowerCase()
 }
 
-function mergedAttribute(comment: string, name: string) {
-	const heading = new DOMParser().parseFromString(comment || '', 'text/html').querySelector('h3')
-	return (heading?.getAttribute(name) || '').split(',').map(value => value.trim()).filter(Boolean)
+type ProgressNote = ReturnType<typeof parseProgressNote>
+
+function compareCreated(a: ProgressNote, b: ProgressNote) {
+	if (a.created !== b.created) return a.created - b.created
+	// Imported database ids reflect arrival order, not which revision is newer.
+	if (a.teamId && b.teamId && a.teamId !== b.teamId) return a.teamId < b.teamId ? -1 : 1
+	return (a.id || 0) - (b.id || 0)
+}
+
+function lineage(note: ProgressNote) {
+	return note.date + '\u0000' + progressAuthorKey(note.author)
+}
+
+function revisionIndex(history: TaskComment[]) {
+	const byTeam = new Map<string, ReturnType<typeof readProgressNote>>()
+	for (const raw of history) {
+		const record = readProgressNote(raw)
+		if (record.parsed.teamId) byTeam.set(record.parsed.teamId, record)
+	}
+	return byTeam
+}
+
+// Two live heads descended from the same shared revision carry independent
+// edits. Legacy versions with no such evidence keep their last-version rule.
+// Known foreign dates/authors are never ancestors, even if a marker is stale.
+function concurrentHeads(heads: ProgressNote[], index: ReturnType<typeof revisionIndex>) {
+	const latest = heads[0]
+	if (heads.length < 2 || !latest.teamId) return [latest]
+	const key = lineage(latest)
+	const ancestors = (head: ProgressNote) => {
+		const pending = new Set(index.get(head.teamId)?.mergedTeamIds)
+		const seen = new Set<string>()
+		for (const id of pending) {
+			if (id === head.teamId) continue
+			const row = index.get(id)
+			if (row && (!row.parsed.daily || lineage(row.parsed) !== key)) continue
+			seen.add(id)
+			if (row) for (const parent of row.mergedTeamIds) pending.add(parent)
+		}
+		return seen
+	}
+	const shared = ancestors(latest)
+	if (!shared.size) return [latest]
+	const included = new Set([latest.teamId])
+	const result = [latest]
+	for (const candidate of heads.slice(1)) {
+		if (!candidate.teamId || included.has(candidate.teamId)) continue
+		if (![...ancestors(candidate)].some(id => shared.has(id))) continue
+		included.add(candidate.teamId)
+		result.push(candidate)
+	}
+	return result.reverse()
+}
+
+// Compare complete top-level blocks, never slices of HTML or repeated lines
+// within a single revision. Keep bare text and complex markup intact.
+function mergeBranchBodies(heads: ProgressNote[]) {
+	const bodies = [...new Set(heads.map(note => note.ownProgress))]
+	if (bodies.length === 1) return bodies[0]
+	const blocks: string[][] = []
+	for (const html of bodies) {
+		const {body} = new DOMParser().parseFromString(html, 'text/html')
+		if (body.childNodes.length !== body.children.length) return bodies.join('')
+		blocks.push(Array.from(body.children, element => element.outerHTML))
+	}
+	const first = blocks[0]
+	const length = Math.min(...blocks.map(group => group.length))
+	let start = 0, end = 0
+	while (start < length && blocks.every(group => group[start] === first[start])) start++
+	while (start + end < length && blocks.every(group => group[group.length - 1 - end] === first[first.length - 1 - end])) end++
+	return first.slice(0, start).join('') +
+		blocks.map(group => group.slice(start, group.length - end).join('')).join('') +
+		first.slice(first.length - end).join('')
+}
+
+// Input is newest first. Display one combined row per author/day. The
+// individual source comments stay intact for audit history and future edits.
+function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLocal = false) {
+	const groups = new Map<string, ProgressNote[]>()
+	for (const note of notes) {
+		if (!note.daily || (keepLocal && !note.teamId)) continue
+		const key = lineage(note)
+		const group = groups.get(key)
+		if (group) group.push(note)
+		else groups.set(key, [note])
+	}
+	let index: ReturnType<typeof revisionIndex> | undefined
+	const siblings: string[] = []
+	const visible: ProgressNote[] = []
+	for (const note of notes) {
+		if (!note.daily || (keepLocal && !note.teamId)) {
+			visible.push(note)
+			continue
+		}
+		const group = groups.get(lineage(note))!
+		if (group[0] !== note) continue
+		if (group.length === 1 || !note.teamId) {
+			visible.push(note)
+			continue
+		}
+		const heads = concurrentHeads(group, index ??= revisionIndex(history))
+		if (heads.length === 1) {
+			visible.push(note)
+			continue
+		}
+		for (const head of heads.slice(0, -1)) siblings.push(head.teamId)
+		const ownProgress = deduplicateHtmlImages(mergeBranchBodies(heads))
+		const references = normalizeProgressReferences(heads.flatMap(head => head.references))
+		visible.push({...note, ownProgress, references, progress: ownProgress + serializeProgressReferences(references)})
+	}
+	return {visible, siblings}
 }
 
 export function sortProgressNotes(notes: TaskComment[]) {
@@ -90,18 +198,11 @@ export function sortProgressNotes(notes: TaskComment[]) {
 	return entries.filter(entry => !absorbed.has(entry.raw.id || 0) && (!entry.parsed.teamId || !absorbedTeam.has(entry.parsed.teamId)))
 		.filter(entry => !entry.outstandingRecord)
 		.map(entry => copyParsedNote(entry.parsed))
-		.sort((a, b) => (b.date === '日期未知' ? '' : b.date).localeCompare(a.date === '日期未知' ? '' : a.date) || b.created - a.created || (b.id || 0) - (a.id || 0))
+		.sort((a, b) => (b.date === '日期未知' ? '' : b.date).localeCompare(a.date === '日期未知' ? '' : a.date) || compareCreated(b, a))
 }
 
 export function finalProgressNotes(notes: TaskComment[]) {
-	const seen = new Set<string>()
-	return sortProgressNotes(notes).filter(note => {
-		if (!note.daily) return true
-		const key = `${note.date}\u0000${progressAuthorKey(note.author)}`
-		if (seen.has(key)) return false
-		seen.add(key)
-		return true
-	})
+	return visibleRevisions(sortProgressNotes(notes), notes).visible
 }
 
 export function limitProgressNotes(notes: ReturnType<typeof sortProgressNotes>, days: number): ReturnType<typeof sortProgressNotes> {
@@ -141,17 +242,21 @@ export function progressBacklinks(history: TaskComment[]): Record<number, Progre
 }
 export function mergedDay(history: TaskComment[], date: string, author?: string) {
 	const authorKey = author ? progressAuthorKey(author) : ''
-	const notes = sortProgressNotes(history).filter(note => note.daily && note.date === date && (!authorKey || progressAuthorKey(note.author) === authorKey)).sort((a, b) => a.created - b.created || (a.id || 0) - (b.id || 0))
-	const primaryNote = notes.reduce<(typeof notes)[number] | undefined>((latest, note) => !latest || note.created > latest.created || (note.created === latest.created && (note.id || 0) > (latest.id || 0)) ? note : latest, undefined)
+	const notes = sortProgressNotes(history).filter(note => note.daily && note.date === date && (!authorKey || progressAuthorKey(note.author) === authorKey))
+	const {visible, siblings} = visibleRevisions(notes, history, !author)
+	const primaryNote = notes[0]
 	const primary = primaryNote?.id
 	const primaryTeamId = primaryNote?.teamId || ''
 	const ids = new Set(notes.map(note => note.id).filter((id): id is number => !!id && id !== primary))
 	const teamIds = new Set(notes.map(note => note.teamId).filter(id => !!id && id !== primaryTeamId))
-	for (const note of history.filter(note => notes.some(active => active.id === note.id))) {
-		for (const id of mergedAttribute(note.comment || '', 'data-tasktrace-merged')) if (Number(id) > 0 && Number(id) !== primary) ids.add(Number(id))
-		for (const id of mergedAttribute(note.comment || '', 'data-tasktrace-team-merged')) if (id !== primaryTeamId) teamIds.add(id)
+	const activeIds = new Set(notes.map(note => note.id))
+	for (const note of history) {
+		if (!activeIds.has(note.id)) continue
+		const original = readProgressNote(note)
+		for (const id of original.mergedIds) if (Number(id) > 0 && Number(id) !== primary) ids.add(Number(id))
+		for (const id of original.mergedTeamIds) if (id !== primaryTeamId) teamIds.add(id)
 	}
-	const contentNotes = author && primaryNote ? [primaryNote] : notes
+	const contentNotes = visible.reverse()
 	const html = deduplicateHtmlImages(contentNotes.map(note => note.ownProgress).join(''))
 	const references = normalizeProgressReferences(contentNotes.flatMap(note => note.references))
 	const doc = new DOMParser().parseFromString(html, 'text/html')
@@ -159,5 +264,5 @@ export function mergedDay(history: TaskComment[], date: string, author?: string)
 	doc.querySelectorAll('img').forEach(img => img.remove())
 	doc.querySelectorAll('br').forEach(br => br.replaceWith('\n'))
 	doc.querySelectorAll('p,div,li').forEach(el => el.append('\n'))
-	return {id: primary, teamId: primaryTeamId, mergedIds: [...ids], mergedTeamIds: [...teamIds], html, images, text: (doc.body.textContent || '').trim(), references}
+	return {id: primary, teamId: primaryTeamId, siblings, mergedIds: [...ids], mergedTeamIds: [...teamIds], html, images, text: (doc.body.textContent || '').trim(), references}
 }

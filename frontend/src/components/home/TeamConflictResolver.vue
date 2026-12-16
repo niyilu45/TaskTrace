@@ -151,6 +151,7 @@ import XButton from '@/components/input/Button.vue'
 import ReadonlyRichText from '@/components/tasks/partials/ReadonlyRichText.vue'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import {getErrorText} from '@/message'
+import {taskSaveStatus} from '@/helpers/taskSave'
 import {changedText, conflictFieldLabel, conflictVersions, type ConflictDetail} from '@/helpers/teamConflictDiff'
 
 defineEmits<{close: []}>()
@@ -214,8 +215,29 @@ async function save() {
 		if (conflicts.value.some(item => item.id === conflict.id)) throw new Error('此项仍未处理，请检查共享目录连接后重试。')
 		resolvedCount.value++
 		resultMessage.value = `已保存 ${resolvedCount.value} 项，其他未选中的冲突保持不变`
-	} catch (cause) { saveError.value = getErrorText(cause) }
-	finally { saving.value = false }
+	} catch (cause) {
+		if (taskSaveStatus(cause) !== 409) {
+			saveError.value = getErrorText(cause)
+			return
+		}
+		// Another device changed the available versions. Never repeat the
+		// original choice after synchronizing a different set of options.
+		selected.value = ''
+		resultMessage.value = '其他成员已更新或处理此项，正在同步…'
+		try {
+			const latest = await teamStore.sync()
+			const failure = latest.bindings?.find(binding => binding.share_id === conflict.share_id)?.last_error
+			if (failure) {
+				resultMessage.value = ''
+				saveError.value = '未提交原选择，请重新同步。' + failure
+			} else {
+				resultMessage.value = '协作内容已更新，未提交原选择。请核对剩余冲突。'
+			}
+		} catch (syncError) {
+			resultMessage.value = ''
+			saveError.value = '未提交原选择，请重新同步。' + getErrorText(syncError)
+		}
+	} finally { saving.value = false }
 }
 </script>
 

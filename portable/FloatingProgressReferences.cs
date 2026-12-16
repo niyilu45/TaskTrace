@@ -67,7 +67,9 @@ internal sealed partial class FloatingWindow {
         return html.ToString();
     }
     static string ProgressTextHtml(string text) { string value=(text??"").Replace("\r\n","\n").Replace("\r","\n");return value==""?"":"<p>"+WebUtility.HtmlEncode(value).Replace("\n","<br>")+"</p>"; }
-    static string ProgressDisplayBody(string html) { return Regex.Replace(Regex.Replace(html??"",@"^\s*<h3\b[^>]*>每日进展\s*[·:：]\s*[0-9]{4}-[0-9]{2}-[0-9]{2}</h3>","",RegexOptions.Singleline),@"<p>\s*<strong>遗留问题 / 下一步</strong>\s*</p>\s*<p>.*?</p>","",RegexOptions.Singleline); }
+    static string ProgressDisplayBody(string html) {
+        string visible=Regex.Replace(html??"",@"<!--tasktrace-team:[A-Za-z0-9_-]+-->","");
+        return Regex.Replace(Regex.Replace(visible,@"^\s*<h3\b[^>]*>每日进展\s*[·:：]\s*[0-9]{4}-[0-9]{2}-[0-9]{2}</h3>","",RegexOptions.Singleline),@"<p>\s*<strong>遗留问题 / 下一步</strong>\s*</p>\s*<p>.*?</p>","",RegexOptions.Singleline); }
     static string ProgressSnapshotHtml(string html,long taskId,bool keepImagePositions=false) {
         html=SplitProgressReferences(html).Body;
         html=TaskDescriptionEditorHtml(html);
@@ -106,11 +108,15 @@ internal sealed partial class FloatingWindow {
         return new ProgressReference {Id="r"+Guid.NewGuid().ToString("N"),TaskId=taskId,Date=sourceDay,Html=snapshot,CommentIds=notes.Select(note=>Convert.ToInt64(note["id"])).Concat(notes.SelectMany(note=>MergedIds((string)note["comment"]))).Distinct().OrderBy(value=>value).ToList()};
     }
     sealed class ProgressCitation { public long Id;public string Date,Html; }
-    sealed class ProgressReferenceCandidate { public string Date,Html;public List<ProgressCitation> Citations=new List<ProgressCitation>(); }
+    sealed class ProgressReferenceCandidate { public string Date,Html;public bool Concurrent;public List<ProgressCitation> Citations=new List<ProgressCitation>(); }
     List<ProgressCitation> ProgressCitationsForDay(long taskId,string sourceDay,List<Dictionary<string,object>> history) {
-        var sourceIds=new HashSet<long>(DailyHistory(history).Where(note=>DayOf(note)==sourceDay).Select(note=>Convert.ToInt64(note["id"])).Concat(DailyHistory(history).Where(note=>DayOf(note)==sourceDay).SelectMany(note=>MergedIds((string)note["comment"]))));
+        return VisibleProgressCitations(taskId,sourceDay,DailyHistory(history));
+    }
+    static List<ProgressCitation> VisibleProgressCitations(long taskId,string sourceDay,List<Dictionary<string,object>> daily) {
+        var source=daily.Where(note=>DayOf(note)==sourceDay).ToList();
+        var sourceIds=new HashSet<long>(source.Select(note=>Convert.ToInt64(note["id"])).Concat(source.SelectMany(note=>MergedIds((string)note["comment"]))));
         var result=new List<ProgressCitation>();var seen=new HashSet<long>();
-        foreach(var note in DailyHistory(history)) {
+        foreach(var note in daily) {
             long id=Convert.ToInt64(note["id"]);var parts=SplitProgressReferences((string)note["comment"],taskId);
             if(parts.References.Any(reference=>reference.CommentIds.Any(sourceIds.Contains)) && seen.Add(id))result.Add(new ProgressCitation {Id=id,Date=DayOf(note),Html=ProgressDisplayBody(parts.Body)});
         }
@@ -118,8 +124,11 @@ internal sealed partial class FloatingWindow {
     }
     List<string> SelectProgressReferences(long taskId,string targetDay,List<Dictionary<string,object>> history,IEnumerable<ProgressReference> existing,Form owner,bool verify=false) {
         var used=new HashSet<string>((existing??Enumerable.Empty<ProgressReference>()).Select(item=>item.Date));
-        var candidates=DailyHistory(history).Select(note=>DayOf(note)).Distinct().Where(day=>String.CompareOrdinal(day,targetDay)<0 && !used.Contains(day)).OrderByDescending(day=>day).Select(day=>new ProgressReferenceCandidate {
-            Date=day,Html=ProgressSnapshotHtml(String.Join("",DailyHistory(history).Where(note=>DayOf(note)==day).OrderBy(note=>Convert.ToInt64(note["id"])).Select(note=>ProgressBody((string)note["comment"],taskId))),taskId),Citations=ProgressCitationsForDay(taskId,day,history)
+        var daily=DailyHistory(history);
+        var candidates=daily.GroupBy(DayOf).Where(group=>String.CompareOrdinal(group.Key,targetDay)<0 && !used.Contains(group.Key)).Select(group=>new ProgressReferenceCandidate {
+            Date=group.Key,Concurrent=group.Any(note=>note is ConcurrentProgress),
+            Html=ProgressSnapshotHtml(String.Join("",group.OrderBy(note=>Convert.ToInt64(note["id"])).Select(note=>ProgressBody((string)note["comment"],taskId))),taskId),
+            Citations=VisibleProgressCitations(taskId,group.Key,daily)
         }).Where(item=>!String.IsNullOrWhiteSpace(item.Html)).ToList();
         using(var dialog=DpiDialog(new Form {Text="引用历史进展",ClientSize=new Size(760,500),MinimumSize=new Size(560,390),Font=Font,TopMost=TopMost,StartPosition=FormStartPosition.CenterParent,ShowInTaskbar=false})) {
             var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=3};
@@ -129,7 +138,7 @@ internal sealed partial class FloatingWindow {
             content.RowStyles.Add(new RowStyle(SizeType.Percent,100));content.RowStyles.Add(new RowStyle(SizeType.Absolute,0));
             var table=new DataGridView {Dock=DockStyle.Fill,AllowUserToAddRows=false,AllowUserToDeleteRows=false,AllowUserToResizeRows=false,AutoGenerateColumns=false,RowHeadersVisible=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect,MultiSelect=false,AccessibleName="历史进展多选表格"};
             table.Columns.Add(new DataGridViewCheckBoxColumn {HeaderText="选择",Width=54,FlatStyle=FlatStyle.Standard});table.Columns.Add(new DataGridViewTextBoxColumn {HeaderText="日期",Width=100,ReadOnly=true});table.Columns.Add(new DataGridViewTextBoxColumn {HeaderText="历史进展信息",AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill,ReadOnly=true});table.Columns.Add(new DataGridViewButtonColumn {HeaderText="引用方",Width=116,ReadOnly=true,FlatStyle=FlatStyle.Standard});
-            foreach(var item in candidates){int index=table.Rows.Add(false,item.Date,Plain(item.Html).Replace("\r\n"," ").Replace("\n"," "),item.Citations.Count==0?"无引用方":"查看引用方（"+item.Citations.Count+"）");table.Rows[index].Tag=item;}
+            foreach(var item in candidates){int index=table.Rows.Add(false,item.Date,(item.Concurrent?"【"+ConcurrentProgressHint+"】":"")+Plain(item.Html).Replace("\r\n"," ").Replace("\n"," "),item.Citations.Count==0?"无引用方":"查看引用方（"+item.Citations.Count+"）");table.Rows[index].Tag=item;}
             table.CurrentCellDirtyStateChanged+=delegate{if(table.IsCurrentCellDirty)table.CommitEdit(DataGridViewDataErrorContexts.Commit);};
             content.Controls.Add(table,0,0);
             var citationDetails=new TextBox {Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Visible=false,AccessibleName="引用方的进展信息"};content.Controls.Add(citationDetails,0,1);layout.Controls.Add(content,0,1);
@@ -165,10 +174,12 @@ internal sealed partial class FloatingWindow {
                 string author=hasTeamAuthors?ProgressAuthor(note):"";
                 html.Append("<div>");
                 if(!String.IsNullOrWhiteSpace(author))html.Append("<p><strong>").Append(WebUtility.HtmlEncode(author)).Append("：</strong></p>");
+                if(note is ConcurrentProgress)html.Append("<p><strong>【").Append(ConcurrentProgressHint).Append("】</strong></p>");
                 // Keep each author's text, inline pictures and references together in saved order.
                 html.Append(body).Append(SerializeProgressReferences(SplitProgressReferences(saved,taskId).References)).Append("</div>");
                 string text=Plain(body);
                 if(!String.IsNullOrWhiteSpace(author))text=author+"："+(String.IsNullOrWhiteSpace(text)?"（仅包含图片或引用）":text);
+                if(note is ConcurrentProgress)text="【"+ConcurrentProgressHint+"】"+text;
                 if(!String.IsNullOrWhiteSpace(text))summaries.Add(text);
             }
             var references=ordered.SelectMany(note=>SplitProgressReferences((string)note["comment"],taskId).References).GroupBy(item=>item.Id).Select(items=>items.First()).ToList();

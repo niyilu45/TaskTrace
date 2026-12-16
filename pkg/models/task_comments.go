@@ -276,6 +276,12 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 		}
 	}
 
+	if tc.recordOutstandingActivity && !outstanding {
+		if err := tc.assignSharedCommentIdentity(s); err != nil {
+			return err
+		}
+	}
+
 	if !tc.Created.IsZero() && !tc.Updated.IsZero() {
 		_, err = s.NoAutoTime().Insert(tc)
 		if err != nil {
@@ -379,6 +385,9 @@ func (tc *TaskComment) Update(s *xorm.Session, a web.Auth) error {
 	}
 	if tc.recordOutstandingActivity {
 		tc.Comment = normalizeDailyProgressMarker(tc.Comment)
+		if err := tc.preserveSharedCommentIdentity(s, saved); err != nil {
+			return err
+		}
 	}
 	if err := tc.checkCommentVersion(s, saved.Comment, saved.Comment == tc.Comment); err != nil {
 		return err

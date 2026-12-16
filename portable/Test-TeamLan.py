@@ -500,6 +500,91 @@ def change_access(owner, member, target, writable, *, readable=True):
     write_json(path, manifest)
 
 
+def test_same_account_discussions(server):
+    """Two copies of one account must not overwrite comments with matching local IDs."""
+    with clients(server, "bob") as (owner, first):
+        second = Peer(server, first.root / "second-device", first.name)
+        try:
+            second.start()
+            second.project = second.request("POST", "/projects", {"title": "Second device"})["id"]
+            second.import_from(owner)
+            second.sync()
+            check(second.state["device_id"] != first.state["device_id"], "test needs two device IDs")
+            peers = (owner, first, second)
+            # Aim for the same database second. The immediate identity checks
+            # below do not depend on the scheduler or clock granularity.
+            time.sleep(1.05 - time.time() % 1)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                a = pool.submit(first.post, "<p>First computer</p>")
+                b = pool.submit(second.post, "<p>Second computer</p>")
+                left, right = a.result(), b.result()
+            check(left["id"] == right["id"], "local row IDs must match")
+            marker = re.compile(r"<!--tasktrace-team:([A-Za-z0-9_-]+)-->")
+
+            def identity(body):
+                encoded, = marker.findall(body)
+                value = json.loads(base64.urlsafe_b64decode(encoded + "==="))
+                check(value["author"] == first.name, "wrong discussion author")
+                return value["id"]
+
+            first_id, second_id = identity(left["comment"]), identity(right["comment"])
+            check(first_id != second_id, "two devices produced one discussion identity")
+            exchange(*peers)
+            row, = [r for r in owner.rows() if "First computer" in r["comment"]]
+            # An older editor strips the hidden marker. Replay with the old
+            # digest as if the first HTTP response had been lost.
+            for _ in range(2):
+                owner.request(
+                    "PUT", f'{owner.comments}/{row["id"]}', {"comment": "<p>Owner update</p>"},
+                    previous=row["comment"],
+                )
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    history = peer.history()
+                    check(len(history) == 2, "discussion lost or duplicated")
+                    by_id = {identity(body): marker.sub("", body) for body in history}
+                    check(by_id == {first_id: "<p>Owner update</p>", second_id: "<p>Second computer</p>"},
+                          "wrong discussion after owner update")
+        finally:
+            second.stop()
+
+
+def test_concurrent_daily_revisions(server):
+    """Both editors started from one shared daily update before seeing each other."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+
+        def revision(peer, revision_id, parents, text, previous, status=201):
+            meta = {"id": revision_id, "author": writer.name, "editor": peer.name}
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parents}">每日进展 · 2026-12-15</h3>'
+            html = f"{heading}<p>{text}</p><!--tasktrace-team:{tag}-->"
+            return peer.request("POST", peer.comments, {"comment": html}, previous=previous, status=status)
+
+        def read(peer, text):
+            row, = [row for row in peer.rows() if f"<p>{text}</p>" in row["comment"]]
+            return row
+
+        revision(writer, "start", "", "Original", "")
+        exchange(*peers)
+        revision(owner, "v-B", "start", "Edit B", read(owner, "Original")["comment"])
+        revision(writer, "v-A", "start", "Edit A", read(writer, "Original")["comment"])
+        exchange(*peers)
+        for peer in peers:
+            heads = [(read(peer, f"Edit {label}"), "v-" + label) for label in ("A", "B")]
+            primary, key = max(heads, key=lambda pair: (datetime.fromisoformat(
+                pair[0]["created"].replace("Z", "+00:00")).timestamp(), pair[1]))
+            # The primary digest alone cannot prove that both contributions were read.
+            revision(peer, "stale", f"start,{key}", "Missing branch", primary["comment"], 409)
+        revision(reviewer, "combined", "start,v-A,v-B", "Both contributions", primary["comment"])
+        exchange(*peers)
+        for peer in peers:
+            for text in ("Original", "Edit A", "Edit B", "Both contributions"):
+                read(peer, text)
+            check(not any("Missing branch" in html for html in peer.history()), "stale save committed")
+
+
 def test_comment_access(server):
     """Imported comments belong to the actual writer despite local database IDs."""
     with clients(server, "bob", "carol") as peers:
@@ -888,6 +973,137 @@ def resolve_choice(member, conflict, value):
     check(not result["conflicts"], "conflict resolution failed")
 
 
+def test_stale_resolution(server):
+    """Only the reviewed versions can be resolved, even before the next poll."""
+    def submit(peer, conflict, value, expected=409):
+        body = dict(share_id=conflict["share_id"], resolutions=[dict(conflict_id=conflict["id"], value=value)])
+        response = peer.request("POST", RESOLVE, body, status=expected)
+        if expected == 409:
+            check(response.get("code") == 4099, "wrong stale resolution error")
+
+    with clients(server, "bob", "carol") as peers:
+        owner, member, late = peers
+        change_task(late, title="Third title")
+        stale = competing_titles(owner, member)
+        latest, = late.sync(conflicts=1)["conflicts"]
+        late.stop()
+        submit(member, stale, "Second title")
+        # A published edit must stay selectable even when its writer is offline.
+        for peer in (owner, member):
+            conflict, = peer.sync(conflicts=1)["conflicts"]
+            check(conflict["id"] == latest["id"], "not reviewing the same set of versions")
+            check({opt["value"] for opt in conflict["options"]} ==
+                  {"First title", "Second title", "Third title"}, "missing third choice")
+        change_task(owner, description="<p>Independent change</p>")
+        owner.sync(conflicts=1)
+        resolve_choice(member, conflict, "Third title")
+        submit(owner, latest, "First title")
+        late.start()
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, title="Third title", description="<p>Independent change</p>")
+
+    with clients(server, "bob") as (owner, member):
+        competing_titles(owner, member)
+        old, = owner.sync(conflicts=1)["conflicts"]
+        change_task(member, title="First title")
+        member.sync()
+        submit(owner, old, "Second title")
+        exchange(owner, member)
+        for peer in (owner, member):
+            check_task(peer, title="First title")
+
+
+def test_simultaneous_resolutions(server):
+    """The share lock admits exactly one choice for a given conflict."""
+    with clients(server, "bob") as peers:
+        owner, member = peers
+        competing_titles(owner, member)
+        conflict, = owner.sync(conflicts=1)["conflicts"]
+        gate = threading.Barrier(2)
+
+        def choose(peer, text):
+            choice = dict(conflict_id=conflict["id"], value=text)
+            body = dict(share_id=conflict["share_id"], resolutions=[choice])
+            gate.wait(timeout=10)
+            try:
+                peer.request("POST", RESOLVE, body, status=201)
+            except AssertionError as err:
+                if "HTTP 409 " not in str(err):
+                    raise
+                return None
+            return text
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(choose, peers, ("First title", "Second title")))
+        winner, = [value for value in results if value]
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, title=winner)
+
+
+def test_nested_children_on_restore(server):
+    """Remote children must not detach when another user deletes the parent."""
+    def parent(peer):
+        return peer.state["bindings"][0]["node_tasks"]["child"]
+
+    def children(peer):
+        with closing(sqlite3.connect(peer.database.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(
+                "SELECT t.id, t.title, t.deleted_at IS NOT NULL OR t.task_trace_hidden_by <> 0, r.other_task_id "
+                "FROM tasks t LEFT JOIN task_relations r ON r.task_id = t.id AND r.relation_kind = 'parenttask' "
+                "WHERE t.project_id = ? AND t.title LIKE 'Nested-%'", (peer.project,),
+            ).fetchall()
+
+    for order in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        with clients(server, "bob", "carol") as peers:
+            owner, bob, carol = peers
+            for peer in (bob, carol):
+                child = peer.task("Nested-" + peer.name, parent(peer))
+                leaf = peer.task("Nested-leaf-" + peer.name, child)
+                peer.request("POST", f"/tasks/{leaf}/comments",
+                             {"comment": progress(peer.name, "Work by " + peer.name)})
+            bob.request("PATCH", f"/tasks/{parent(bob)}", {"title": "Revised parent"})
+            owner.request("DELETE", f"/tasks/{parent(owner)}", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            for index in order * 3:
+                peers[index].sync()
+            for peer in peers:
+                for child_id, _, hidden, _ in children(peer):
+                    check(hidden, f"{peer.name}: orphaned child")
+                    peer.request("GET", f"/tasks/{child_id}", status=404)
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            for index in order * 4:
+                peers[index].sync()
+            for peer in peers:
+                restored = children(peer)
+                check(len(restored) == 4 and not any(row[2] for row in restored), "incomplete restore")
+                by_title = {title: (task_id, parent_id) for task_id, title, _, parent_id in restored}
+                check(peer.request("GET", f"/tasks/{parent(peer)}")["title"] == "Revised parent",
+                      "restore lost a pending rename")
+                for name in ("bob", "carol"):
+                    child, ancestor = by_title["Nested-" + name]
+                    leaf, direct = by_title["Nested-leaf-" + name]
+                    check(ancestor == parent(peer) and direct == child, f"{peer.name}: wrong restored parent")
+                    notes = peer.request("GET", f"/tasks/{leaf}/comments")["items"]
+                    check(len(notes) == 1 and "Work by " + name in notes[0]["comment"], "lost leaf progress")
+
+
+def test_resolution_after_task_removal(server):
+    """A local delete races with a decision the other device already confirmed."""
+    with clients(server, "bob") as (owner, member):
+        conflict = competing_titles(owner, member)
+        owner.request("DELETE", f"/tasks/{owner.task_id}", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        resolve_choice(member, conflict, "Second title")
+        owner.sync()
+        owner.sync()
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(owner, member)
+        for peer in (owner, member):
+            check_task(peer, title="Second title")
+
+
 def test_title_conflict_persistence(server):
     with clients(server, "bob") as (owner, member):
         first = competing_titles(owner, member)
@@ -1138,6 +1354,7 @@ def main():
         test_images_and_restart,
         test_disconnect,
         test_comment_access,
+        test_concurrent_daily_revisions,
         test_item_access,
         test_pending_access,
         test_revoked_access,
@@ -1146,6 +1363,11 @@ def main():
         test_multi_writer_order,
         test_item_parallel_fields,
         test_item_concurrent_completion,
+        test_stale_resolution,
+        test_simultaneous_resolutions,
+        test_nested_children_on_restore,
+        test_resolution_after_task_removal,
+        test_same_account_discussions,
         test_title_conflict_persistence,
         test_title_after_resolution,
         test_repeated_status_change,

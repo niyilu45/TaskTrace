@@ -16,8 +16,57 @@ internal sealed partial class FloatingWindow {
     static Dictionary<string,object> ProgressTestRecord(long id,string day,string author,string shared,string merged,string team,string created) {
         return new Dictionary<string,object>{{"id",id},{"created",created},{"comment","<h3 data-tasktrace-merged=\""+merged+"\" data-tasktrace-team-merged=\""+team+"\">每日进展 · "+day+"</h3><p>"+shared+"</p>"+(String.IsNullOrEmpty(shared)?"":FloatingTeamMarkerHtml(shared,author))},{"author",new Dictionary<string,object>{{"username",author}}}};
     }
+    static void TestConcurrentProgress(string day) {
+        const string time="2026-10-13T10:00:00.123Z";
+        foreach(bool reverse in new[]{false,true}) {
+            var top=ProgressTestRecord(1,day,"member","base","","",time);
+            var a=ProgressTestRecord(reverse?2:3,day,"CHINA\\member","A","1","base","2026-10-13T18:00:00.123999999+08:00");
+            var b=ProgressTestRecord(reverse?3:2,day,"member@example.test","a","1","base",time);
+            string prefix="<div><p>Start</p></div>",suffix="<p>End</p>";
+            string refHtml=SerializeProgressReferences(new[]{new ProgressReference{TaskId=99,Id="r"+new string('a',32),Date="2026-10-12",CommentIds=new List<long>{87},Html="<p>Quote</p>"}});
+            a["comment"]=((string)a["comment"]).Replace("<p>A</p>",prefix+"<p>A<img src=\"/api/v1/tasks/99/attachments/42\"></p>"+suffix+refHtml);
+            b["comment"]=((string)b["comment"]).Replace("<p>a</p>",prefix+"<p>B<img src=\"/api/v2/tasks/99/attachments/42\"></p>"+suffix+refHtml);
+            var notes=new List<Dictionary<string,object>>{b,top,a};
+            string raw=(string)b["comment"];
+            var joined=DailyHistory(notes).Single();
+            string html=(string)joined["comment"];
+            if(!(joined is ConcurrentProgress) || ProgressBaseVersion(joined)!=CommentDigest(raw) || (string)b["comment"]!=raw)
+                throw new Exception("Concurrent progress lost the exact primary SHA");
+            if(ProgressBody(html,99)!=prefix+"<p>A<img src=\"/api/v1/tasks/99/attachments/42\"></p><p>B</p>"+suffix ||
+                SplitProgressReferences(html,99).References.Count!=1)
+                throw new Exception("Branch order, block boundaries, duplicate images or references: "+html);
+            if(!new HashSet<long>(MergedIds(html)).SetEquals(new[]{1L,Convert.ToInt64(a["id"])}))
+                throw new Exception("Missing branch ids in the reference snapshot");
+            var all=TeamMergedIds(html).Concat(new[]{ReadFloatingTeamMarker(html).id}).ToList();
+            if(!new HashSet<string>(all).SetEquals(new[]{"base","A","a"}))throw new Exception("Stable branch ids were lost or compared case-insensitively");
+            notes.Add(ProgressTestRecord(4,day,"member","combined","",String.Join(",",all),time));
+            if(ReadFloatingTeamMarker((string)DailyHistory(notes).Single()["comment"]).id!="combined")
+                throw new Exception("Saving the reviewed day resurrected its source branches");
+        }
+        var left=ProgressTestRecord(8,day,"member","left","","missing",time);
+        var right=ProgressTestRecord(7,day,"member","right","","missing",time);
+        var history=new List<Dictionary<string,object>>{left,right};
+        if(!(DailyHistory(history).Single() is ConcurrentProgress))throw new Exception("Missing base hid one of two shared edits");
+        foreach(var invalid in new[]{
+            ProgressTestRecord(10,day,"other","missing","","",time),
+            ProgressTestRecord(10,"2026-10-12","member","missing","","",time),
+            new Dictionary<string,object>{{"id",10},{"comment","ordinary"+FloatingTeamMarkerHtml("missing","member")}}
+        }) {
+            if(DailyHistory(history.Concat(new[]{invalid}).ToList()).Any(row=>row is ConcurrentProgress))
+                throw new Exception("Unrelated author, date or discussion became a shared base");
+        }
+        history.Add(ProgressTestRecord(9,day,"member","child","","left",time));
+        string nested=(string)DailyHistory(history).Single()["comment"];
+        if(ProgressBody(nested)!="<p>child</p><p>right</p>" || !TeamMergedIds(nested).Contains("missing"))
+            throw new Exception("Transitive siblings disappeared or the absorbed parent was shown: "+nested);
+        if(MergeBranchBodies(new[]{"<p>X</p><p>X</p>","<p>X</p><p>X</p>"})!="<p>X</p><p>X</p>" ||
+            MergeBranchBodies(new[]{"text <p>X</p>","text <p>Y</p>"})!="text <p>X</p>text <p>Y</p>")
+            throw new Exception("Intentional lines or unwrapped text were lost");
+        Console.WriteLine("PASS concurrent same-author branches, ordinal device-independent primary, SHA, images, references, ancestor and replay checks.");
+    }
     internal static void TestProgressSync() {
         string day="2026-10-13";
+        TestConcurrentProgress(day);
         var history=new List<Dictionary<string,object>>{
             ProgressTestRecord(40,day,"member","first","","","2026-10-13T08:00:00Z"),
             ProgressTestRecord(41,day,"member","second","42","first","2026-10-13T09:00:00Z"),

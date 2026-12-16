@@ -28,7 +28,7 @@
 		/>
 		<DailyProgressConflict
 			v-if="conflict"
-			:source="conflict.source"
+			:source="conflict.preview"
 			:disabled="saving || restoring || importingMedia"
 			@accept="acceptLatestBase"
 		/>
@@ -98,15 +98,15 @@ const cacheDay = computed(() => {
 })
 type CachedDraft = {progress?: string, references?: ProgressReference[], source?: string}
 const conflict = ref<ProgressBase | null>(null)
-let originalComment = ''
+let originalVersion = ''
 let hasCachedDraft = false
 
 function currentDraft() {
-	return {progress: progress.value, references: normalizeProgressReferences(references.value), images: [], source: originalComment}
+	return {progress: progress.value, references: normalizeProgressReferences(references.value), images: [], source: originalVersion}
 }
 
-function applyBase({selected, source}: ProgressBase, keepInput = false) {
-	originalComment = source
+function applyBase({selected, version: baseVersion}: ProgressBase, keepInput = false) {
+	originalVersion = baseVersion
 	if (!keepInput) progress.value = selected.html
 	references.value = normalizeProgressReferences(selected.references)
 	loadedId.value = selected.id
@@ -145,7 +145,7 @@ async function load() {
 			references.value = normalizeProgressReferences(draft.references)
 			if (!unchanged.value) {
 				hasCachedDraft = true
-				if (typeof draft.source === 'string') originalComment = draft.source
+				if (typeof draft.source === 'string') originalVersion = draft.source
 				message.value = '已恢复 .cache 中的草稿，内容尚未保存。'
 			}
 		}
@@ -188,7 +188,7 @@ async function save() {
 	const taskId = props.taskId, day = props.date, author = props.author, editor = props.editor
 	const request = version, cache = cacheDay.value
 	const submittedReferences = normalizeProgressReferences(references.value)
-	const previousId = loadedId.value, previousTeamId = loadedTeamId.value, original = originalComment
+	const previousId = loadedId.value, previousTeamId = loadedTeamId.value, original = originalVersion
 	const submittedIds = [...mergedIds.value], submittedTeamIds = [...mergedTeamIds.value]
 	let prepared = progress.value
 	let visibleSignature = editorContentSignature(prepared)
@@ -222,12 +222,12 @@ async function save() {
 		const teamAttribute = absorbedTeamIds.length ? ` data-tasktrace-team-merged="${absorbedTeamIds.join(',')}"` : ''
 		const teamId = pendingCreate.id
 		const comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}${serializeTeamCommentMarker({id: teamId, author, editor})}`
-		const guarded = await commentWriteHeaders(undoGroupHeaders(), original)
+		const guarded = await commentWriteHeaders(undoGroupHeaders(), base.source)
 		const saved = await saveProgressComment(taskId, comment, undefined, guarded)
 		pendingCreate = undefined
 		if (!current()) return
 		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
-		originalComment = saved.comment || comment
+		originalVersion = saved.comment || comment
 		conflict.value = null
 		loadedId.value = saved.id
 		loadedTeamId.value = teamId
