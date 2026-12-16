@@ -56,6 +56,10 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 		return nil
 	}
 
+	if err := taskTraceMarkArchivedProgress(s, history); err != nil {
+		return err
+	}
+
 	type version struct {
 		row     *TaskComment
 		marker  taskTraceTeamMarkerValue
@@ -99,11 +103,14 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 		if !taskTraceTeamMembersEqual(author, name) {
 			continue
 		}
-		matching = append(matching, v)
 		parents := taskTraceParentVersions(v.heading)
 		if v.marker.ID != "" {
 			index[v.marker.ID] = taskTraceRevision{v.row, date, name, v.marker.ID, parents}
 		}
+		if v.row.ProgressArchived {
+			continue
+		}
+		matching = append(matching, v)
 		for _, id := range parents {
 			if id != v.marker.ID {
 				absorbedTeam[id] = true

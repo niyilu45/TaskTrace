@@ -3,6 +3,7 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {createPinia, setActivePinia} from 'pinia'
 import {mount, flushPromises, type VueWrapper} from '@vue/test-utils'
 import DailyProgress from './DailyProgress.vue'
+import ProgressDatePicker from './ProgressDatePicker.vue'
 import DailyProgressMemberEditor from './DailyProgressMemberEditor.vue'
 import {taskCommentsCreate, taskCommentsUpdate} from '@/client/generated'
 import {changeOutstanding, readTaskHistory, sharedOutstanding} from '@/helpers/sharedOutstanding'
@@ -432,6 +433,51 @@ describe('daily progress editor isolation', () => {
 		expect(await controls().switchDate(day)).toBe(true)
 		await flushPromises()
 	}
+
+	it('updates a clean editor and its status when only the archive flag changes', async () => {
+		const row = {id: 20, comment: '<h3>每日进展 · 2026-12-01</h3><p>my text</p>' + serializeTeamCommentMarker({id: 'mine', author: 'current'})}
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([row])
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		expect(editor.element.value).toContain('my text')
+		for (const archived of [true, false]) {
+			const next = {...row, progress_archived: archived}
+			vi.mocked(readTaskHistory).mockResolvedValue([next])
+			await controls().refreshHistory()
+			await flushPromises()
+			expect(editor.element.value).toBe(archived ? '' : '<p>my text</p>')
+			expect(wrapper.get('[role=status]').text()).toContain(archived ? '尚无进展' : '已载入')
+			expect(wrapper.getComponent(ProgressDatePicker).props('markedDates')).toEqual(archived ? [] : [day])
+		}
+		expect(undoBlockReason.value).toBe('')
+	})
+
+	it('removes archived dates, references and clean member editors without clearing a dirty draft', async () => {
+		const current = {id: 20, comment: '<h3>每日进展 · 2026-12-01</h3><p>my text</p>' + serializeTeamCommentMarker({id: 'mine', author: 'current'})}
+		const earlier = {id: 19, comment: '<h3>每日进展 · 2026-11-30</h3><p>previous</p>' + serializeTeamCommentMarker({id: 'earlier', author: 'current'})}
+		const history = [member, current, earlier]
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue(history)
+		await openDay()
+		const picker = () => wrapper.getComponent(ProgressDatePicker).props('markedDates')
+		expect(picker()).toContain(day)
+		expect(wrapper.findComponent(DailyProgressMemberEditor).exists()).toBe(true)
+		expect(wrapper.get('.reference-picker button').attributes('disabled')).toBeUndefined()
+		const editor = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		await editor.setValue('<p>work in progress</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue(history.map(row => ({...row, progress_archived: true})))
+		await controls().refreshHistory()
+		await flushPromises()
+		expect(picker()).toEqual([])
+		expect(wrapper.get('.reference-picker button').attributes('disabled')).toBeDefined()
+		expect(wrapper.findComponent(DailyProgressMemberEditor).exists()).toBe(false)
+		expect(editor.element.value).toContain('work in progress')
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await flushPromises()
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		expect(taskCommentsUpdate).not.toHaveBeenCalled()
+		expect(wrapper.get('[role=status]').text()).toContain('已在其他地方修改')
+		expect(editor.element.value).toContain('work in progress')
+	})
 
 	it('submits a new revision with exactly one fresh marker when only a reference is removed', async () => {
 		const teamStore = useTasktraceTeamStore()

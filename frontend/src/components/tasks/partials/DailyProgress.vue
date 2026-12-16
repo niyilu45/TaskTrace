@@ -281,11 +281,9 @@ let historyRefreshVersion = 0
 
 const imageCount = computed(() => countProgressImages(progress.value))
 const canSave = computed(() => !!autoCommentId.value || references.value.length > 0 || imageCount.value > 0 || !isEditorContentEmpty(progress.value))
-const progressDates = computed(() => {
-	const dates = new Set(sortProgressNotes(referenceHistory.value).filter(note => note.daily).map(note => note.date))
-	if (autoCommentId.value && date.value) dates.add(date.value)
-	return [...dates]
-})
+// A dirty editor can still reference a deleted revision. Only live history
+// marks a date, including a save just added to referenceHistory below.
+const progressDates = computed(() => [...new Set(sortProgressNotes(referenceHistory.value).filter(note => note.daily).map(note => note.date))])
 const otherAuthorsForDate = computed(() => {
 	const current = teamMemberKey(currentUsername.value)
 	const result: string[] = []
@@ -322,6 +320,10 @@ function applyBase({selected, version: baseVersion}: ProgressBase, keepInput = f
 		references.value = refs
 	}
 	conflict.value = null
+}
+
+function loadedProgressMessage() {
+	return autoCommentId.value ? '已载入我在当天的最终进展；保存后评论区会保留修改记录。' : '我在此日期尚无进展。'
 }
 
 function acceptLatestBase() {
@@ -459,7 +461,7 @@ async function switchDate(value: string, initial = false) {
 		loaded = true
 		message.value = draft
 			? '已恢复 .cache 中的草稿，内容尚未保存；点击“保存进展”后才会正式提交。'
-			: base.selected.id ? '已载入我在当天的最终进展；保存后评论区会保留修改记录。' : '我在此日期尚无进展。'
+			: loadedProgressMessage()
 	} catch {
 		message.value = '历史读取失败，已暂停保存，请重新选择日期重试。'
 		return false
@@ -496,7 +498,9 @@ async function refreshHistory() {
 		if (request !== historyRefreshVersion || taskId !== props.taskId || busyMembers.size > 0) return false
 		referenceHistory.value = history
 		if (pristine && day === date.value && !restoring.value && !saving.value && !importingMedia.value && snapshot() === before && before === lastSaved.value) {
+			const hadProgress = !!autoCommentId.value
 			applyBase(progressBase(history, day, currentUsername.value))
+			if (hadProgress !== !!autoCommentId.value) message.value = loadedProgressMessage()
 		}
 		return true
 	} catch {

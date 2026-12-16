@@ -96,8 +96,9 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		before, after teamItemParts
 	}
 	var edits []edit
+	hasNoteBases := true
 	var disputed [itemFields]bool
-	concurrent := false
+	var concurrent [itemFields]bool
 	for _, snapshot := range snapshots {
 		task := taskTraceTeamTaskMap(snapshot)[node]
 		current := taskTraceTeamFieldValue(task, field)
@@ -113,13 +114,16 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		}
 		before := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(previous, base)))
 		after := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(current, base)))
+		if snapshot.Base[node].inferred && before.fields[itemNote] != after.fields[itemNote] {
+			hasNoteBases = false
+		}
 		edits = append(edits, edit{snapshot.Actor, before, after})
 		for i, value := range after.fields {
 			if value == before.fields[i] || value == shared.fields[i] {
 				continue
 			}
 			if shared.fields[i] != before.fields[i] {
-				concurrent = true
+				concurrent[i] = true
 				disputed[i] = true
 			} else if merged.fields[i] != shared.fields[i] && merged.fields[i] != value {
 				disputed[i] = true
@@ -128,6 +132,19 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 			if i == itemCompletion && (merged.completedAt == "" || (after.completedAt != "" && after.completedAt < merged.completedAt)) {
 				merged.completedAt = after.completedAt
 			}
+		}
+	}
+	if disputed[itemNote] && hasNoteBases {
+		var changes []taskTraceParagraphEdit
+		for _, change := range edits {
+			before, after := change.before.fields[itemNote], change.after.fields[itemNote]
+			if before != after && after != shared.fields[itemNote] {
+				changes = append(changes, taskTraceParagraphEdit{before, after})
+			}
+		}
+		if result, ok := taskTraceMergeParagraphs(shared.fields[itemNote], changes); ok {
+			merged.fields[itemNote] = result
+			disputed[itemNote], concurrent[itemNote] = false, false
 		}
 	}
 	if !slices.Contains(disputed[:], true) {
@@ -142,7 +159,7 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		}
 	}
 	choices := map[string][]string{}
-	if concurrent {
+	if slices.Contains(concurrent[:], true) {
 		choices[merged.render()] = []string{taskTraceTeamSharedVersion}
 	}
 	for _, change := range edits {
@@ -176,6 +193,10 @@ func (p *teamItemParts) copyField(i int, source teamItemParts) {
 // A combined value may differ from every contributor's entire row. Acknowledge
 // the original fingerprint only if all of its changed components were accepted.
 func taskTraceItemDeltaAccepted(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field, current, accepted string) bool {
+	return taskTraceItemDeltaMatches(snapshot, task, field, current, accepted, false)
+}
+
+func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field, current, accepted string, paragraphs bool) bool {
 	if !strings.HasPrefix(field, "outstanding:") || current == "" || accepted == "" {
 		return false
 	}
@@ -187,13 +208,18 @@ func taskTraceItemDeltaAccepted(snapshot TaskTraceTeamSnapshot, task TaskTraceTe
 	if previous == current {
 		return false
 	}
+	partial := false
 	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
 	for i, value := range after.fields {
 		if value != before.fields[i] && value != result.fields[i] {
+			if i == itemNote && paragraphs && taskTraceParagraphDeltaAccepted(before.fields[i], value, result.fields[i]) {
+				partial = true
+				continue
+			}
 			return false
 		}
 	}
-	return true
+	return !paragraphs || partial
 }
 
 // A device may keep editing a losing version before receiving a decision.

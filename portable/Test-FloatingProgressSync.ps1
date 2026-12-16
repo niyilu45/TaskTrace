@@ -39,6 +39,17 @@ internal sealed partial class FloatingWindow {
         }
         string first=original.Replace("Old-A","New-A"),second=original.Replace("Old-A","Other-A");
         string third=original.Replace("Old-C","New-C");
+        string edges=first.Replace("Old-C","New-C"),middle=original.Replace("Old-B","New-B");
+        if(MergeBranchBodies(new[]{edges,middle},original)!=expected || MergeBranchBodies(new[]{middle,edges},original)!=expected)
+            throw new Exception("Changes surrounding an independent edit brought back old paragraphs");
+        old["progress_archived"]=true;
+        basis["progress_archived"]=true;
+        var archived=new List<Dictionary<string,object>>{old,basis};
+        if(DailyHistory(archived).Count!=0 || ProgressDates(archived).Count!=0)
+            throw new Exception("Deleted progress reappeared in history or on the calendar");
+        archived.Add(ProgressTestRecord(12,day,"member","sibling","","base",time));
+        if(Convert.ToInt64(DailyHistory(archived).Single()["id"])!=12)
+            throw new Exception("An independent branch was archived");
         if(MergeBranchBodies(new[]{first,third,second},original)!=first.Replace("New-A</p>","New-A</p><p>Other-A</p>").Replace("Old-C","New-C"))
             throw new Exception("Overlapping edits dropped a competing paragraph or duplicated an independent change");
         if(MergeBranchBodies(new[]{original.Replace("<p>Old-A</p>",""),third},original)!=third.Replace("<p>Old-A</p>",""))

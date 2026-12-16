@@ -199,11 +199,12 @@ func taskTraceDiscussionBlocks(body string) ([]string, bool) {
 }
 
 type taskTraceDiscussionChange struct {
-	start, end  int
-	replacement []string
+	start, end, writer int
+	replacement        []string
 }
 
-func taskTraceChangedBlocks(base, blocks []string) taskTraceDiscussionChange {
+// Trim common edges, retaining the original coordinates of the replacement.
+func taskTraceBlockChange(base, blocks []string, offset, writer int) taskTraceDiscussionChange {
 	first, last, tail := 0, len(base), len(blocks)
 	for first < last && first < tail && base[first] == blocks[first] {
 		first++
@@ -212,7 +213,92 @@ func taskTraceChangedBlocks(base, blocks []string) taskTraceDiscussionChange {
 		last--
 		tail--
 	}
-	return taskTraceDiscussionChange{first, last, blocks[first:tail]}
+	return taskTraceDiscussionChange{offset + first, offset + last, writer, blocks[first:tail]}
+}
+
+func taskTraceUniquePositions(blocks []string) map[string]int {
+	positions := make(map[string]int, len(blocks))
+	for i, block := range blocks {
+		if _, ok := positions[block]; ok {
+			positions[block] = -1
+		} else {
+			positions[block] = i
+		}
+	}
+	return positions
+}
+
+// An unchanged paragraph inside a revision can separate several edits.
+// Only align blocks that occur once on both sides and keep their order
+// relative to every other unique match. Repeated and moved blocks never
+// justify discarding another writer's text. Avoid a quadratic diff table.
+func taskTraceSplitBlockChanges(changes []taskTraceDiscussionChange, base, blocks []string, writer int) []taskTraceDiscussionChange {
+	whole := taskTraceBlockChange(base, blocks, 0, writer)
+	if whole.start == whole.end && len(whole.replacement) == 0 {
+		return changes
+	}
+	original, edited := base[whole.start:whole.end], whole.replacement
+	if len(original) < 2 || len(edited) < 2 {
+		return append(changes, whole)
+	}
+	left, right := taskTraceUniquePositions(original), taskTraceUniquePositions(edited)
+	type match struct{ old, next, rightMin int }
+	var matches []match
+	for i, block := range original {
+		if j, ok := right[block]; ok && left[block] == i && j >= 0 {
+			matches = append(matches, match{old: i, next: j})
+		}
+	}
+	limit := len(edited)
+	for i := len(matches) - 1; i >= 0; i-- {
+		matches[i].rightMin = limit
+		limit = min(limit, matches[i].next)
+	}
+	a, b := 0, 0
+	appendGap := func(end, tail int) {
+		if end == a && tail == b {
+			return
+		}
+		part := taskTraceBlockChange(original[a:end], edited[b:tail], whole.start+a, writer)
+		if part.start != part.end || len(part.replacement) != 0 {
+			changes = append(changes, part)
+		}
+	}
+	highest := -1
+	for _, point := range matches {
+		if point.next > highest && point.next < point.rightMin {
+			appendGap(point.old, point.next)
+			a, b = point.old+1, point.next+1
+		}
+		highest = max(highest, point.next)
+	}
+	appendGap(len(original), len(edited))
+	return changes
+}
+
+// A wide replacement may overlap multiple distinct edits by the same
+// person. Reconstruct one alternative per writer, in stable revision order.
+func taskTraceCompetingBlocks(base []string, group []taskTraceDiscussionChange, start, end int) string {
+	sort.SliceStable(group, func(i, j int) bool { return group[i].writer < group[j].writer })
+	seen := map[string]bool{}
+	choices := make([][]string, 0)
+	for len(group) > 0 {
+		writer, cursor := group[0].writer, start
+		var choice []string
+		for len(group) > 0 && group[0].writer == writer {
+			edit := group[0]
+			choice = append(choice, base[cursor:edit.start]...)
+			choice = append(choice, edit.replacement...)
+			cursor, group = edit.end, group[1:]
+		}
+		choice = append(choice, base[cursor:end]...)
+		key := strings.Join(choice, "")
+		if !seen[key] {
+			choices = append(choices, choice)
+			seen[key] = true
+		}
+	}
+	return taskTraceMarkdownMergeBlocks(choices, true)
 }
 
 func taskTraceCombineDiscussion(original string, bodies []string) string {
@@ -238,15 +324,9 @@ func taskTraceMergeEditedBlocks(base []string, alternatives [][]string) string {
 	if len(base) == 0 || len(alternatives) < 2 {
 		return taskTraceMarkdownMergeBlocks(alternatives, true)
 	}
-	type edit struct {
-		taskTraceDiscussionChange
-		order int
-	}
-	var changes []edit
+	var changes []taskTraceDiscussionChange
 	for i, blocks := range alternatives {
-		if !slices.Equal(base, blocks) {
-			changes = append(changes, edit{taskTraceChangedBlocks(base, blocks), i})
-		}
+		changes = taskTraceSplitBlockChanges(changes, base, blocks, i)
 	}
 	sort.SliceStable(changes, func(i, j int) bool {
 		if changes[i].start == changes[j].start {
@@ -259,7 +339,9 @@ func taskTraceMergeEditedBlocks(base []string, alternatives [][]string) string {
 	for len(changes) != 0 {
 		first := changes[0]
 		end, n := first.end, 1
-		for n < len(changes) && changes[n].start < end {
+		// Insertions at the same boundary form a group of their own.
+		for n < len(changes) && (changes[n].start < end ||
+			(first.start == end && changes[n].start == end && changes[n].end == end)) {
 			end = max(end, changes[n].end)
 			n++
 		}
@@ -267,16 +349,7 @@ func taskTraceMergeEditedBlocks(base []string, alternatives [][]string) string {
 		if n == 1 {
 			result.WriteString(strings.Join(first.replacement, ""))
 		} else {
-			group := changes[:n]
-			sort.Slice(group, func(i, j int) bool { return group[i].order < group[j].order })
-			// Every writer in the group has the same prefix and suffix
-			// outside this interval. Preserve their stable display order.
-			choices := make([][]string, 0, n)
-			for _, change := range group {
-				blocks := alternatives[change.order]
-				choices = append(choices, blocks[first.start:len(blocks)-(len(base)-end)])
-			}
-			result.WriteString(taskTraceMarkdownMergeBlocks(choices, true))
+			result.WriteString(taskTraceCompetingBlocks(base, changes[:n], first.start, end))
 		}
 		cursor = end
 		changes = changes[n:]

@@ -2408,6 +2408,10 @@ export type TaskComment = {
      */
     readonly id?: number;
     /**
+     * A superseded daily revision retained in comment history after deletion of its successor.
+     */
+    readonly progress_archived?: boolean;
+    /**
      * The reactions on this comment, keyed by reaction value. Managed through the reactions endpoints, not by writing here.
      */
     readonly reactions?: {
@@ -2444,6 +2448,10 @@ export type TaskCommentReadBody = {
      * The maximum permission the requesting user has on this comment's parent task (0=read, 1=read/write, 2=admin). A collaboration task owner may edit or delete every comment.
      */
     readonly max_permission?: number;
+    /**
+     * A superseded daily revision retained in comment history after deletion of its successor.
+     */
+    readonly progress_archived?: boolean;
     /**
      * The reactions on this comment, keyed by reaction value. Managed through the reactions endpoints, not by writing here.
      */

@@ -8,11 +8,11 @@ import {TaskSaveTimeoutError, taskSaveStatus, transientTaskSaveFailure, withTask
 
 export function progressBase(history: TaskComment[], day: string, author: string) {
 	const selected = mergedDay(history, day, author)
-	const source = selected.id ? history.find(note => note.id === selected.id)?.comment || '' : ''
+	const source = selected.id ? history.find(note => !note.progress_archived && note.id === selected.id)?.comment || '' : ''
 	// A late sibling can arrive without changing the newest record. Pin the
 	// full set seen by this draft, while the API still expects the primary HTML.
 	const siblings = new Set(selected.siblings)
-	const others = siblings.size ? history.filter(note => siblings.has(readTeamCommentMarker(note.comment || '')?.id || '')).map(note => note.comment).sort() : []
+	const others = siblings.size ? history.filter(note => !note.progress_archived && siblings.has(readTeamCommentMarker(note.comment || '')?.id || '')).map(note => note.comment).sort() : []
 	const version = others.length ? JSON.stringify([source, ...others]) : source
 	const preview = others.length ? selected.html + serializeProgressReferences(selected.references) : source
 	return {selected, source, version, preview}
@@ -65,7 +65,7 @@ export async function saveProgressComment(taskId: number, comment: string, comme
 						? comment.replace(/^<h3>/, '<h3 data-tasktrace-team-merged="tasktrace-empty-day-v1">')
 						: null
 					const receipt = (await readTaskHistory(taskId, {fresh: true})).find(note =>
-						note.id && (commentId ? note.id === commentId : !!marker && readTeamCommentMarker(note.comment || '')?.id === marker.id)
+						!note.progress_archived && note.id && (commentId ? note.id === commentId : !!marker && readTeamCommentMarker(note.comment || '')?.id === marker.id)
 						&& (note.comment === firstShared || editorContentSignature(note.comment || '') === editorContentSignature(comment)))
 					if (receipt) {
 						invalidateTaskHistory(taskId)

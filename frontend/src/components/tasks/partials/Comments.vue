@@ -160,7 +160,7 @@
 							class="reference-comment-actions d-print-none"
 						>
 							<button
-								v-if="progressDatesByComment[c.id]"
+								v-if="progressDatesByComment[c.id] && !c.progressArchived"
 								type="button"
 								class="button is-small"
 								@click="editDailyProgress(progressDatesByComment[c.id], commentProgressAuthor(c))"
@@ -367,7 +367,7 @@ const progressDatesByComment = computed<Record<number, string>>(() => Object.fro
 	const note = parseProgressNote({comment: comment.comment})
 	return note.daily ? [[comment.id, note.date]] : []
 })))
-const progressBacklinkMap = computed(() => progressBacklinks(comments.value as unknown as TaskComment[]))
+const progressBacklinkMap = computed(() => progressBacklinks(comments.value.filter(comment => !comment.progressArchived) as unknown as TaskComment[]))
 async function editDailyProgress(date: string, author: string) {
 	if (!await dailyProgress.value?.switchDate(date)) return
 	await nextTick()

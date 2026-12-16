@@ -293,6 +293,45 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes([...history, next]).map(note => note.progress)).toEqual(['<p>reviewed</p>'])
 	})
 
+	it('excludes archived records on flag-only refresh without losing the original comment', () => {
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>quoted</p>'}])
+		const row = {...revision(2, 'previous', '<p>previous</p>' + quote, ''), progress_archived: false}
+		const history = [row]
+		expect(mergedDay(history, day, 'alice').text).toBe('previous')
+		expect(progressBacklinks(history)[55]).toHaveLength(1)
+		row.progress_archived = true
+		expect(sortProgressNotes(history)).toEqual([])
+		expect(finalProgressNotes(history)).toEqual([])
+		expect(mergedDay(history, day, 'alice')).toMatchObject({id: undefined, teamId: '', html: '', mergedIds: [], mergedTeamIds: [], references: []})
+		expect(progressBacklinks(history)).toEqual({})
+		expect(parseProgressNote(row).ownProgress).toBe('<p>previous</p>')
+		row.progress_archived = false
+		expect(finalProgressNotes(history)[0].ownProgress).toBe('<p>previous</p>')
+	})
+
+	it('never lets an archived version suppress active edits or other authors', () => {
+		const hidden = revision(2, 'hidden', '<p>deleted history</p>', 'fresh', '05.000')
+		const history = [
+			{...hidden, comment: hidden.comment.replace('<h3 ', '<h3 data-tasktrace-merged="4" '), progress_archived: true},
+			revision(3, 'fresh', '<p>fresh</p>', ''),
+			{id: 4, created: day + 'T08:00:00Z', comment: daily(day, 'ordinary'), author: {username: 'alice'}},
+			revision(5, 'bob', '<p>bob</p>', '', '03.000', 'bob'),
+		]
+		expect(sortProgressNotes(history).map(note => note.id)).toEqual([5, 3, 4])
+		expect(mergedDay(history, day, 'alice').text).toBe('fresh')
+		expect(mergedDay(history, day, 'bob').text).toBe('bob')
+	})
+
+	it('can align independent surviving changes against a shared archived ancestor', () => {
+		const history = [
+			{...revision(1, 'base', '<p>A</p><p>B</p><p>C</p>', ''), progress_archived: true},
+			revision(2, 'left', '<p>X</p><p>B</p><p>C</p>'),
+			revision(3, 'right', '<p>A</p><p>B</p><p>Z</p>'),
+		]
+		expect(mergedDay(history, day, 'alice').html).toBe('<p>X</p><p>B</p><p>Z</p>')
+		expect(finalProgressNotes(history)).toHaveLength(1)
+	})
+
 	it('combines concurrent first saves while keeping other authors and unguarded history separate', () => {
 		const origin = 'tasktrace-empty-day-v1'
 		const history = [
@@ -362,6 +401,52 @@ describe('offline revisions of the same shared progress', () => {
 			revision(1, 'base', paragraphs('A', 'B', 'C'), ''),
 			...branches.map((body, index) => revision(index + 2, 'branch-' + index, paragraphs(...body))),
 		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...expected))
+		expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs(...expected))
+	})
+
+	it.each([
+		{
+			scenario: 'a member edits both ends and another edits the middle',
+			base: ['Old-A', 'Same', 'Old-B', 'Old-C'],
+			branches: [['New-A', 'Same', 'Old-B', 'New-C'], ['Old-A', 'Same', 'New-B', 'Old-C']],
+			expected: ['New-A', 'Same', 'New-B', 'New-C'],
+		},
+		{
+			scenario: 'a deletion and insertion shift the unchanged middle blocks',
+			base: ['A', 'B', 'C', 'D', 'E'],
+			branches: [['X', 'A', 'B', 'C', 'E'], ['A', 'B', 'Y', 'D', 'E']],
+			expected: ['X', 'A', 'B', 'Y', 'E'],
+		},
+		{
+			scenario: 'two branches make the same insertion next to another replacement',
+			base: ['A', 'B', 'C', 'D'],
+			branches: [['X', 'A', 'B', 'C', 'Y'], ['X', 'A', 'Z', 'C', 'D'], ['W', 'B', 'C', 'D']],
+			expected: ['X', 'W', 'Z', 'C', 'Y'],
+		},
+		{
+			scenario: 'a competing replacement spans both edits by one member',
+			base: ['A', 'B', 'C', 'D', 'E'],
+			branches: [['A', 'X', 'C', 'Z', 'E'], ['A', 'whole', 'E']],
+			expected: ['A', 'X', 'C', 'Z', 'whole', 'E'],
+		},
+		{
+			scenario: 'identical repeated paragraphs surround a unique unchanged block',
+			base: ['A', 'R', 'R', 'B', 'R', 'R', 'C'],
+			branches: [['X', 'R', 'R', 'B', 'R', 'R', 'Y'], ['A', 'R', 'R', 'Z', 'R', 'R', 'C']],
+			expected: ['X', 'R', 'R', 'Z', 'R', 'R', 'Y'],
+		},
+		{
+			scenario: 'crossing blocks are a single disputed move, not stable boundaries',
+			base: ['A', 'B', 'C', 'D', 'E', 'F', 'G'],
+			branches: [['X', 'C', 'B', 'D', 'E', 'Y', 'G'], ['A', 'Q', 'C', 'D', 'Z', 'F', 'G']],
+			expected: ['X', 'C', 'B', 'A', 'Q', 'C', 'D', 'Z', 'Y', 'G'],
+		},
+	])('merges independent ranges when $scenario', ({base, branches, expected}) => {
+		const notes = [
+			revision(1, 'base', paragraphs(...base), ''),
+			...branches.map((body, index) => revision(index + 2, 'branch-' + index, paragraphs(...body))),
+		].reverse()
 		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...expected))
 		expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs(...expected))
 	})

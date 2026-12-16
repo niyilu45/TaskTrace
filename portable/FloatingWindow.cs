@@ -1055,7 +1055,7 @@ internal sealed partial class FloatingWindow : Form {
                         string signature=snapshot();
                         if(pending!=null && pending.Signature!=signature && !appendProgress && commentId==0) {
                             var candidates=await ReadHistory(id);
-                            foreach(var candidate in candidates.Where(note=>DayOf(note)==selectedDay).OrderByDescending(note=>Convert.ToInt64(note["id"]))) {
+                            foreach(var candidate in candidates.Where(note=>!ArchivedProgress(note) && DayOf(note)==selectedDay).OrderByDescending(note=>Convert.ToInt64(note["id"]))) {
                                 var candidateMarker=ReadFloatingTeamMarker((string)candidate["comment"]);
                                 if(candidateMarker==null || candidateMarker.id!=pending.TeamId)continue;
                                 var parts=SplitProgressReferences(Convert.ToString(candidate["comment"]),id);

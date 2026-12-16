@@ -79,6 +79,9 @@ func (m *TaskTraceMarkdownExport) ReadOne(s *xorm.Session, a web.Auth) error {
 		if err = s.Where("task_id = ?", id).Desc("created", "id").Find(&comments); err != nil {
 			return err
 		}
+		if err = taskTraceMarkArchivedProgress(s, comments); err != nil {
+			return err
+		}
 		for _, entry := range taskTraceMarkdownDaily(comments) {
 			content, err = m.convert(s, a, entry.body, images)
 			if err != nil {
@@ -205,7 +208,9 @@ func taskTraceMarkdownDaily(comments []*TaskComment) []taskTraceMarkdownDay {
 		}
 		heading.Parent.RemoveChild(heading)
 		entry.body = taskTraceInnerHTML(doc)
-		entries = append(entries, entry)
+		if !c.ProgressArchived {
+			entries = append(entries, entry)
+		}
 		byKey[revisionKey{entry.key, team}] = entry
 	}
 

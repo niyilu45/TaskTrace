@@ -1631,6 +1631,105 @@ def test_concurrent_daily_revisions(server):
             check(not any("Missing branch" in html for html in peer.history()), "stale save committed")
 
 
+def test_archived_daily_progress(server):
+    """Deleting the current revision must not turn history back into today's progress."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, other = peers
+        initial, latest, neighbor, fresh = "OLD-REVISION", "LATEST-REVISION", "OTHER-AUTHOR", "FRESH-REVISION"
+
+        def submit(peer, text, parent="", previous=""):
+            meta = {"id": text, "author": peer.name}
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            attr = f' data-tasktrace-team-merged="{parent}"' if parent else ""
+            body = f"<h3{attr}>每日进展 · 2026-12-15</h3><p>{text}</p><!--tasktrace-team:{tag}-->"
+            peer.request("POST", peer.comments, {"comment": body}, previous=previous, status=201)
+
+        def find(rows, text):
+            entry, = [row for row in rows if f"<p>{text}</p>" in row["comment"]]
+            return entry
+
+        submit(writer, initial)
+        submit(other, neighbor)
+        exchange(*peers)
+        submit(writer, latest, initial, find(writer.rows(), initial)["comment"])
+        exchange(*peers)
+        originals = {p.name: find(p.rows(), initial)["comment"] for p in peers}
+
+        def verify(peer, current, archived):
+            rows = peer.rows()
+            old = find(rows, initial)
+            check(old["comment"] == originals[peer.name], f"{peer.name}: history was rewritten")
+            check(bool(old.get("progress_archived")) == archived, f"{peer.name}: wrong history flag")
+            check(not find(rows, neighbor).get("progress_archived"), f"{peer.name}: archived another author")
+            if current:
+                check(not find(rows, current).get("progress_archived"), f"{peer.name}: archived current revision")
+            check(len(rows) == 2 + int(bool(current)), f"{peer.name}: unexpected history rows")
+            text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            for key in (initial, latest, neighbor, fresh):
+                check(text.count(key) == int(key in (neighbor, current)),
+                      f"{peer.name}: wrong Markdown after revision change for {key}")
+
+        def delete_latest(undo=False):
+            row = find(owner.rows(), latest)
+            owner.request("DELETE", f'{owner.comments}/{row["id"]}', previous=row["comment"], undo=undo)
+
+        for peer in peers:
+            verify(peer, latest, False)
+        delete_latest(undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        verify(owner, None, True)
+        exchange(*peers)
+        for peer in peers:
+            verify(peer, None, True)
+
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        verify(owner, latest, False)
+        exchange(*peers)
+        for peer in peers:
+            verify(peer, latest, False)
+
+        delete_latest()
+        exchange(*peers)
+        for peer in peers:
+            verify(peer, None, True)
+        # A late retry cannot succeed by matching a historical comment.
+        writer.request("POST", writer.comments, {"comment": originals[writer.name]}, previous="", status=409)
+        # A guarded first save uses the digest of an empty day, not the archived body.
+        submit(writer, fresh)
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                verify(peer, fresh, True)
+
+
+def test_separated_daily_paragraphs(server):
+    """Do not replay old text when contributors update different paragraphs of one entry."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+
+        def revise(peer, revision_id, parents, body, previous="", status=201):
+            meta = {"id": revision_id, "author": writer.name, "editor": peer.name}
+            marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parents}">每日进展 · 2026-12-15</h3>'
+            html = f"{heading}{body}<!--tasktrace-team:{marker}-->"
+            return peer.request("POST", peer.comments, {"comment": html}, previous=previous, status=status)
+
+        base = "<p>Old-A</p><p>Same</p><p>Old-B</p><p>Old-C</p>"
+        revise(writer, "initial", "", base)
+        exchange(*peers)
+        edges = base.replace("Old-A", "New-A").replace("Old-C", "New-C")
+        middle = base.replace("Old-B", "New-B")
+        for who, label, change in ((owner, "edges", edges), (writer, "middle", middle)):
+            old, = who.rows()
+            revise(who, label, "initial", change, old["comment"])
+        exchange(*peers)
+        for peer in peers:
+            text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            check(text.count("Same") == 1 and "Old-" not in text and
+                  all(text.count(f"New-{i}") == 1 for i in "ABC"), f"{peer.name}: obsolete paragraphs {text}")
+            check(len(peer.rows()) == 3, "history overwritten while combining paragraphs")
+
+
 def test_parallel_daily_paragraphs(server):
     """Do not replay old text when contributors update different paragraphs of one entry."""
     with clients(server, "bob", "carol") as peers:
@@ -2553,6 +2652,106 @@ def test_item_edit_during_review(server):
                     check("Neighbor" in peer.current_list()["comment"], "unrelated item lost")
 
 
+def test_deleted_destination_partial_grant(server):
+    """A confirmed deletion must not indefinitely withhold a writable sibling."""
+    for restore in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, observer = peers
+            destination = "child"
+            if restore:
+                created = owner.task("Another destination", owner.task_id)
+                owner.sync()
+                mapping = owner.state["bindings"][0]["node_tasks"]
+                destination, = [node for node, task in mapping.items() if task == created]
+            owner.post(checklist(item("x", "Initial-x"), item("y", "Initial-y"), item("keep", "Keep")))
+            exchange(*peers)
+            image = pixel((42, 21, 9))
+            digest = hashlib.sha256(image).hexdigest()
+            writer.replace_list("Initial-x", "Writer-x")
+            writer.replace_list("Initial-y", "Writer-y" + writer.upload(image))
+            for key in ("x", "y"):
+                change_access(owner, writer, "root/outstanding/" + key, False)
+            writer.sync(pending=True)
+            transfer(owner, owner.task_id, node_id(owner, "child"), "x")
+            transfer(owner, owner.task_id, node_id(owner, destination), "y")
+            owner.sync()
+            writer.sync(pending=True)
+            owner.task_id = node_id(owner, destination)
+            remove_item(owner, "y")
+            owner.task_id = node_id(owner, "root")
+            owner.post(progress(owner.name, "Owner update"))
+            writer.post(progress(writer.name, "Writer update"))
+            owner.sync()
+            observer.sync()
+            change_access(owner, writer, "child/outstanding/x", True)
+
+            def outstanding(peer, node):
+                task = node_id(peer, node)
+                rows = peer.request("GET", f"/tasks/{task}/comments?per_page=100")["items"]
+                return "".join(row["comment"] for row in rows if CHECKLIST in row["comment"])
+
+            if not restore:
+                # A move also leaves a receipt at the old address. That one
+                # alone is insufficient to establish a subsequent deletion.
+                path = owner.folder / "manifest.json"
+                data = read_json(path)
+                prefix = hashlib.sha256(owner.share.encode()).hexdigest()[:20]
+                suffix = hashlib.sha256((destination + "\0y").encode()).hexdigest()[:36]
+                receipt = f"item:{prefix}:{suffix}"
+                check(data["accepted_fields"].pop(receipt) == "removed", "missing removal fixture")
+                write_json(path, data)
+                writer.sync(pending=True)
+                html = outstanding(writer, "root")
+                check("Writer-x" in html and "Writer-y" in html, "unverified absence released a partial move")
+                data = read_json(path)
+                data["accepted_fields"][receipt] = "removed"
+                write_json(path, data)
+
+            for attempt in range(2):
+                if attempt:
+                    writer.stop()
+                    writer.start()
+                writer.sync(pending=True)
+                owner.sync()
+                observer.sync()
+                writer.sync(pending=True)
+                for peer in peers:
+                    root = outstanding(peer, "root")
+                    check("Writer-x" in outstanding(peer, "child") and 'data-id="x"' not in root,
+                          "other item's deletion blocked or duplicated the granted edit")
+                    check('data-id="y"' not in outstanding(peer, destination), "remote deletion reversed")
+                    check(("Writer-y" in root) == (peer is writer), "wrong local pending view")
+                    for message in ("Owner update", "Writer update"):
+                        check(sum(message in row for row in peer.history()) == 1, "independent progress stalled")
+                writer.check_image(outstanding(writer, "root"), image)
+                base = writer.state["bindings"][0]["base"]["root"]["outstanding"]
+                check("Initial-y" in base and "Writer-y" not in base, "lost original item baseline")
+                for path in (owner.folder / "actors").glob("*/*.json"):
+                    text = path.read_text(encoding="utf-8")
+                    check("Writer-y" not in text and digest not in text, "private item, activity or photo published")
+                check(not (owner.folder / "attachments" / digest).exists(), "withheld blob published")
+
+            change_access(owner, writer, destination + "/outstanding/y", True)
+            conflict, = writer.sync(conflicts=1)["conflicts"]
+            check(conflict["node_id"] == destination and conflict["field"] == "outstanding:y",
+                  "delete/edit conflict filed against the wrong task")
+            values = [choice["value"] for choice in conflict["options"]]
+            check(len(values) == 2 and "" in values, "missing deletion option")
+            saved, = [value for value in values if "Writer-y" in value]
+            resolve_choice(writer, conflict, saved if restore else "")
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    check("Writer-x" in outstanding(peer, "child"), "review discarded unrelated edit")
+                    check('data-id="y"' not in outstanding(peer, "root"), "old location revived")
+                    body = outstanding(peer, destination)
+                    check(body.count('data-id="y"') == int(restore), "review did not persist")
+                    if restore:
+                        peer.task_id = node_id(peer, destination)
+                        peer.check_image(body, image)
+                        peer.task_id = node_id(peer, "root")
+
+
 def test_moved_item_partial_grants(server):
     """Independent moved items must not require simultaneous write grants."""
     for shape in ("same", "split", "join"):
@@ -3408,6 +3607,46 @@ def test_conflicts(server):
             check("bob-x" not in html and "alice-y" not in html, "rejected values resurfaced")
 
 
+def test_independent_shared_paragraphs(server):
+    """Edits to separate paragraphs have independent values even on the same task."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        base = "<p>Old-A</p><p>Old-B</p><p>Old-C</p><p>Old-D</p>"
+        change_task(owner, description=base)
+        owner.post(checklist(item("x", "Check", "placeholder").replace("<p>placeholder</p>", base)))
+        exchange(*peers)
+        edits = (("A", "D"), ("B",), ("C",))
+        for n, order in enumerate(permutations(peers)):
+            previous = "Old-" if n == 0 else f"Round-{n}-"
+            for peer, letters in zip(peers, edits):
+                draft = base
+                for letter in letters:
+                    draft = draft.replace(previous + letter, f"Round-{n + 1}-" + letter)
+                change_task(peer, description=draft)
+                peer.replace_list(base, draft)
+            for peer in order:
+                peer.sync()
+            exchange(*reversed(order))
+            base = base.replace(previous, f"Round-{n + 1}-")
+            for peer in peers:
+                check_task(peer, description=base)
+                html = peer.current_list()["comment"]
+                check(html.count(base) == 1 and previous not in html, f"{peer.name}: lost or duplicated a note edit")
+
+        # Two writers really edited the same paragraph. Neither edit is safe to select.
+        for peer in (owner, writer):
+            draft = base.replace("Round-6-B", f"Choice-{peer.name}")
+            change_task(peer, description=draft)
+            peer.replace_list(base, draft)
+        owner.sync()
+        choices = writer.sync(conflicts=2)["conflicts"]
+        check({c["field"] for c in choices} == {"description", "outstanding:x"}, "missing genuine conflicts")
+        for conflict in choices:
+            values = [opt["value"] for opt in conflict["options"]]
+            check(len(values) == 2 and all(any("Choice-" + p.name in value for value in values)
+                                           for p in (owner, writer)), "incorrect paragraph choices")
+
+
 def test_multi_writer_order(server):
     """Repeat independent writes from the same base in all six publication orders."""
     with clients(server, "bob", "carol") as peers:
@@ -3983,6 +4222,8 @@ def main():
         test_referenced_again,
         test_concurrent_daily_revisions,
         test_parallel_daily_paragraphs,
+        test_separated_daily_paragraphs,
+        test_archived_daily_progress,
         test_legacy_uncommitted_upload,
         test_published_standalone_file,
         test_move_while_deleted_and_edited,
@@ -4005,6 +4246,7 @@ def main():
         test_multi_field_item_decision,
         test_item_edit_during_review,
         test_moved_item_partial_grants,
+        test_deleted_destination_partial_grant,
         test_held_item_independent_move,
         test_held_item_relocated_grant,
         test_held_item_move_retry,
@@ -4027,6 +4269,7 @@ def main():
         test_notice_access,
         test_conflicts,
         test_multi_writer_order,
+        test_independent_shared_paragraphs,
         test_item_parallel_fields,
         test_item_concurrent_completion,
         test_stale_resolution,

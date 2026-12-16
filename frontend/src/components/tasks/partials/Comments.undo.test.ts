@@ -59,6 +59,17 @@ describe('comment Undo protection', () => {
 		expect(wrapper.findAll('textarea')[0].attributes('data-edit-enabled')).toBe('true')
 		expect(wrapper.text()).toContain('misc.delete')
 	})
+	it('keeps archived progress readable and deletable without reopening it for editing', async () => {
+		const archived = {...record(2, '<h3>每日进展 · 2026-12-16</h3><p>history only</p>'), progressArchived: true}
+		const current = record(3, '<h3>每日进展 · 2026-12-16</h3><p>current branch</p>')
+		getAll.mockResolvedValueOnce([archived, current])
+		await open()
+		expect(wrapper.text()).toContain('history only')
+		expect(wrapper.text()).toContain('current branch')
+		expect(wrapper.findAll('button').filter(button => button.text() === '编辑当天进展')).toHaveLength(1)
+		expect(wrapper.findAll('button').filter(button => button.text() === 'misc.delete')).toHaveLength(2)
+	})
+
 	it('keeps the internal outstanding-list record out of the comment feed', async () => {
 		const internal = '<h3 data-tasktrace-comment-type="outstanding">TaskTrace 遗留事项清单</h3><ul></ul>'
 		getAll.mockResolvedValueOnce([record(2, internal)])

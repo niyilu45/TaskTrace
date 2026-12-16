@@ -10,6 +10,11 @@ internal sealed partial class FloatingWindow {
 
     // Local comment ids differ on every replica. Only a stable shared id can
     // establish that two live edits descend from the same shared revision.
+    static bool ArchivedProgress(Dictionary<string,object> note) {
+        object flag;
+        return note.TryGetValue("progress_archived",out flag) && flag is bool && (bool)flag;
+    }
+
     sealed class ProgressRevision : IComparable<ProgressRevision> {
         internal readonly Dictionary<string,object> Note;
         internal readonly long Id,Created;
@@ -100,7 +105,7 @@ internal sealed partial class FloatingWindow {
 
     static List<Dictionary<string,object>> DailyHistory(List<Dictionary<string,object>> notes) {
         var all=notes.Where(note=>note.ContainsKey("id")).GroupBy(note=>Convert.ToInt64(note["id"])).Select(group=>new ProgressRevision(group.First())).ToList();
-        var daily=all.Where(row=>row.Day!="").ToList();
+        var daily=all.Where(row=>row.Day!="" && !ArchivedProgress(row.Note)).ToList();
         var byId=daily.ToDictionary(row=>row.Id);
         var byTeam=all.Where(row=>row.TeamId!="").GroupBy(row=>row.TeamId,StringComparer.Ordinal)
             .ToDictionary(group=>group.Key,group=>group.First(),StringComparer.Ordinal);
@@ -177,39 +182,92 @@ internal sealed partial class FloatingWindow {
             .Concat(first.Skip(first.Count-end)));
     }
 
-    // Work on complete top-level elements only. Each branch has one
-    // replacement interval after trimming its unchanged prefix and suffix.
+    // Match only whole, unique blocks that stay in order on both sides.
+    // This separates independent edits without guessing where a moved or
+    // repeated paragraph belongs, or building a quadratic comparison table.
     sealed class ProgressEdit {
-        internal int Start,End,Order;
+        internal int Start,End,Order,Offset,Length;
+    }
+    static ProgressEdit ProgressGap(List<string> original,List<string> group,int order,int start,int end,int head,int tail) {
+        while(start<end && head<tail && original[start]==group[head]){start++;head++;}
+        while(start<end && head<tail && original[end-1]==group[tail-1]){end--;tail--;}
+        return new ProgressEdit{Start=start,End=end,Order=order,Offset=head,Length=tail-head};
+    }
+    static Dictionary<string,int> UniqueProgressBlocks(List<string> blocks,int start,int end) {
+        var positions=new Dictionary<string,int>(StringComparer.Ordinal);
+        for(int i=start;i<end;i++)positions[blocks[i]]=positions.ContainsKey(blocks[i])?-1:i;
+        return positions;
+    }
+    static void SplitProgressEdits(List<string> original,List<string> group,int order,List<ProgressEdit> changes) {
+        var whole=ProgressGap(original,group,order,0,original.Count,0,group.Count);
+        if(whole.End-whole.Start<2 || whole.Length<2) {
+            if(whole.Start!=whole.End || whole.Length>0)changes.Add(whole);
+            return;
+        }
+        int a=whole.Start,b=whole.Offset,tail=b+whole.Length;
+        var left=UniqueProgressBlocks(original,a,whole.End);
+        var right=UniqueProgressBlocks(group,b,tail);
+        var matches=new List<KeyValuePair<int,int>>();
+        for(int i=a;i<whole.End;i++) {
+            int j;
+            if(left[original[i]]==i && right.TryGetValue(original[i],out j) && j>=0)
+                matches.Add(new KeyValuePair<int,int>(i,j));
+        }
+        int[] after=new int[matches.Count+1];
+        after[matches.Count]=tail;
+        for(int i=matches.Count-1;i>=0;i--)after[i]=Math.Min(after[i+1],matches[i].Value);
+        int highest=-1;
+        for(int i=0;i<=matches.Count;i++) {
+            int end=whole.End,next=tail;
+            if(i<matches.Count) {
+                end=matches[i].Key;
+                next=matches[i].Value;
+                bool ordered=next>highest && next<after[i+1];
+                highest=Math.Max(highest,next);
+                if(!ordered)continue;
+            }
+            if(a<end || b<next) {
+                var change=ProgressGap(original,group,order,a,end,b,next);
+                if(change.Start!=change.End || change.Length>0)changes.Add(change);
+            }
+            a=end+1;
+            b=next+1;
+        }
+    }
+    static string CompetingProgressEdits(List<string> original,List<List<string>> groups,List<ProgressEdit> edits,int start,int end) {
+        var choices=new List<List<string>>();
+        var seen=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var writer in edits.GroupBy(edit=>edit.Order).OrderBy(writer=>writer.Key)) {
+            int cursor=start;
+            var blocks=new List<string>();
+            foreach(var change in writer) {
+                blocks.AddRange(original.GetRange(cursor,change.Start-cursor));
+                blocks.AddRange(groups[writer.Key].GetRange(change.Offset,change.Length));
+                cursor=change.End;
+            }
+            blocks.AddRange(original.GetRange(cursor,end-cursor));
+            if(seen.Add(String.Join("",blocks)))choices.Add(blocks);
+        }
+        return JoinProgressAlternatives(choices);
     }
     static string MergeProgressEdits(List<string> original,List<List<string>> groups) {
         if(original==null || original.Count==0)return JoinProgressAlternatives(groups);
         var changes=new List<ProgressEdit>();
-        for(int i=0;i<groups.Count;i++) {
-            var group=groups[i];
-            int start=0,end=original.Count,tail=group.Count;
-            while(start<end && start<tail && original[start]==group[start])start++;
-            while(start<end && start<tail && original[end-1]==group[tail-1]){end--;tail--;}
-            if(start!=end || start!=tail)changes.Add(new ProgressEdit{Start=start,End=end,Order=i});
-        }
+        for(int i=0;i<groups.Count;i++)SplitProgressEdits(original,groups[i],i,changes);
         changes=changes.OrderBy(edit=>edit.Start).ThenBy(edit=>edit.End).ToList();
         var result=new List<string>();
         int cursor=0;
         for(int i=0;i<changes.Count;) {
-            int start=changes[i].Start,end=changes[i].End,next=i+1;
-            while(next<changes.Count && changes[next].Start<end) {
+            var first=changes[i];
+            int start=first.Start,end=first.End,next=i+1;
+            while(next<changes.Count && (changes[next].Start<end ||
+                (start==end && changes[next].Start==end && changes[next].End==end))) {
                 end=Math.Max(end,changes[next].End);
                 next++;
             }
             result.AddRange(original.GetRange(cursor,start-cursor));
-            // Only combine the competing region. Leave unrelated edits in
-            // place and display all alternatives in stable revision order.
-            var choices=new List<List<string>>();
-            foreach(var edit in changes.GetRange(i,next-i).OrderBy(edit=>edit.Order)) {
-                var group=groups[edit.Order];
-                choices.Add(group.GetRange(start,group.Count-(original.Count-end)-start));
-            }
-            result.Add(JoinProgressAlternatives(choices));
+            if(next==i+1)result.AddRange(groups[first.Order].GetRange(first.Offset,first.Length));
+            else result.Add(CompetingProgressEdits(original,groups,changes.GetRange(i,next-i),start,end));
             i=next;
             cursor=end;
         }

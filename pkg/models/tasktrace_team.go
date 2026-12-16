@@ -102,20 +102,21 @@ type TaskTraceTeamAttachment struct {
 }
 
 type TaskTraceTeamTask struct {
-	NodeID       string                    `json:"node_id"`
-	ParentNode   string                    `json:"parent_node,omitempty"`
-	Title        string                    `json:"title"`
-	Description  string                    `json:"description"`
-	Owner        string                    `json:"owner,omitempty"`
-	Assignees    []string                  `json:"assignees,omitempty"`
-	Done         bool                      `json:"done"`
-	Status       TaskStatus                `json:"status"`
-	PercentDone  *float64                  `json:"percent_done,omitempty"`
-	Outstanding  string                    `json:"outstanding,omitempty"`
-	RemovedItems []string                  `json:"removed_items,omitempty"`
-	Comments     []TaskTraceTeamComment    `json:"comments"`
-	Attachments  []TaskTraceTeamAttachment `json:"attachments,omitempty"`
-	Updated      time.Time                 `json:"updated"`
+	NodeID          string                    `json:"node_id"`
+	ParentNode      string                    `json:"parent_node,omitempty"`
+	Title           string                    `json:"title"`
+	Description     string                    `json:"description"`
+	Owner           string                    `json:"owner,omitempty"`
+	Assignees       []string                  `json:"assignees,omitempty"`
+	Done            bool                      `json:"done"`
+	Status          TaskStatus                `json:"status"`
+	PercentDone     *float64                  `json:"percent_done,omitempty"`
+	Outstanding     string                    `json:"outstanding,omitempty"`
+	RemovedItems    []string                  `json:"removed_items,omitempty"`
+	ProgressArchive taskTraceProgressArchive  `json:"progress_archive,omitempty"`
+	Comments        []TaskTraceTeamComment    `json:"comments"`
+	Attachments     []TaskTraceTeamAttachment `json:"attachments,omitempty"`
+	Updated         time.Time                 `json:"updated"`
 }
 
 type TaskTraceTeamSnapshot struct {
@@ -135,6 +136,9 @@ type TaskTraceTeamSnapshot struct {
 }
 
 type TaskTraceTeamBase struct {
+	// Transient only. Filling absent legacy data for comparison does not
+	// prove which paragraphs the writer actually saw.
+	inferred        bool
 	Title           string     `json:"title"`
 	Description     string     `json:"description"`
 	Done            bool       `json:"done"`
@@ -1179,6 +1183,14 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 	if err := taskTraceCollectItemRemovals(s, &snapshot); err != nil {
 		return snapshot, err
 	}
+	archives, err := taskTraceReadProgressArchives(s, 0)
+	if err != nil {
+		return snapshot, err
+	}
+	for i := range snapshot.Tasks {
+		task := &snapshot.Tasks[i]
+		task.ProgressArchive = archives[binding.NodeTasks[task.NodeID]]
+	}
 	return snapshot, nil
 }
 
@@ -1897,6 +1909,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	}
 	baseValue := taskTraceTeamCanonicalFieldValue(baseTask, field, base)
 	key := node + ":" + field
+	var paragraphs []taskTraceParagraphEdit
 	concurrentWithCanonical := false
 	for _, snapshot := range snapshots {
 		if requiredResolution != "" && snapshot.ResolutionAcks[key] != requiredResolution {
@@ -1927,6 +1940,15 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 			snapshotBaseCanonical = taskTraceTeamCanonicalFieldValue(task, field, snapshotBaseValue)
 		}
 		if canonical != snapshotBaseCanonical {
+			if field == "description" {
+				// An older peer with no explicit baseline cannot prove that
+				// only a particular paragraph changed.
+				before := snapshotBaseCanonical
+				if parent, known := snapshot.Base[node]; !known || parent.inferred {
+					before = ""
+				}
+				paragraphs = append(paragraphs, taskTraceParagraphEdit{before, canonical})
+			}
 			if values[canonical] == nil {
 				// Distinct computers can assign the very same numeric URL to
 				// different images. Resolve the winning author's links before
@@ -1949,6 +1971,9 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 		for _, grouped := range values {
 			return grouped.value, nil, false
 		}
+	}
+	if merged, ok := taskTraceMergeParagraphs(baseValue, paragraphs); ok {
+		return merged, nil, false
 	}
 	if concurrentWithCanonical {
 		values[baseValue] = &fieldValue{value: base, actors: []string{taskTraceTeamSharedVersion}}
@@ -3008,7 +3033,11 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 				}
 				continue
 			}
-			if taskTraceTeamRememberAcceptedField(&manifest, observedSnapshots, node, field, taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{Attachments: taskTraceTeamAllAttachments(rows)}, field, value)) {
+			accepted := taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{Attachments: taskTraceTeamAllAttachments(rows)}, field, value)
+			if taskTraceTeamRememberAcceptedField(&manifest, observedSnapshots, node, field, accepted) {
+				manifestBaseChanged = true
+			}
+			if taskTraceRememberParagraphDeltas(&manifest, snapshots, node, field, required, accepted) {
 				manifestBaseChanged = true
 			}
 			switch field {
@@ -3114,6 +3143,21 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		projection := taskTraceTeamCommentProjection{manifest: &manifest, replacements: replacements, revertedTimes: revertedTimes[node]}
 		if err := taskTraceTeamMergeComments(s, a, binding, node, actor, taskID, comments, projection); err != nil {
 			return fmt.Errorf("merge shared comments: %w", err)
+		}
+		archive := taskTraceProgressArchive{}
+		for cause, parents := range ownLists[node].ProgressArchive {
+			archive[cause] = parents
+		}
+		for _, row := range rows {
+			if len(row.task.ProgressArchive) == 0 || !taskTraceTeamCan(&manifest, node, "", row.actor, true) {
+				continue
+			}
+			for cause, parents := range row.task.ProgressArchive {
+				archive[cause] = append(archive[cause], parents...)
+			}
+		}
+		if err := taskTraceMergeProgressArchive(s, taskID, archive, comments); err != nil {
+			return fmt.Errorf("merge daily revision history: %w", err)
 		}
 		if previous, exists := manifest.Base[node]; !exists || previous != merged {
 			manifestBaseChanged = true

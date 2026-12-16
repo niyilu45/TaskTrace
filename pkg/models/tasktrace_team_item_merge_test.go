@@ -23,6 +23,85 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTaskTraceTeamParagraphSafety(t *testing.T) {
+	const base = "<p>A</p><p>B</p>"
+	const first = "<p>X</p><p>B</p>"
+	const second = "<p>A</p><p>Y</p>"
+	const both = "<p>X</p><p>Y</p>"
+	for _, changes := range [][]taskTraceParagraphEdit{
+		{{base, first}, {base, second}},
+		{{base, second}, {base, first}},
+		{{base, first}, {base, first}, {base, second}},
+	} {
+		value, ok := taskTraceMergeParagraphs(base, changes)
+		require.True(t, ok)
+		require.Equal(t, both, value)
+	}
+	for _, changes := range [][]taskTraceParagraphEdit{
+		{{base, first}, {first, "<p>Z</p><p>B</p>"}},
+		{{first, "<p>Z</p><p>B</p>"}, {base, first}},
+		{{base, first}, {base, "<p>Z</p><p>B</p>"}},
+		{{"", first}, {base, second}},
+		{{base, "<p>B</p><p>A</p>"}, {base, second}},
+		{{base, "<p>B</p><p>B</p>"}, {base, second}},
+		{{base, "<p>A</p>"}, {base, second}},
+		{{base, "<p>A</p><p>B</p><p>C</p>"}, {base, second}},
+		{{base, "<ul><li>A</li></ul><p>B</p>"}, {base, second}},
+		{{base, "<p>A</p>extra<p>B</p>"}, {base, second}},
+		{{base, `<p><img src="/api/v2/tasks/1/attachments/2"/></p><p>B</p>`}, {base, second}},
+	} {
+		_, ok := taskTraceMergeParagraphs(base, changes)
+		require.False(t, ok, "ambiguous edits %#v", changes)
+	}
+	_, ok := taskTraceMergeParagraphs("<p>B</p><p>A</p>", []taskTraceParagraphEdit{{base, first}})
+	require.False(t, ok, "shared paragraphs moved")
+	require.True(t, taskTraceParagraphDeltaAccepted(base, first, both))
+	require.False(t, taskTraceParagraphDeltaAccepted(base, first, second))
+	require.False(t, taskTraceParagraphDeltaAccepted(base, base, both))
+
+	manifest := &TaskTraceTeamManifest{}
+	peer := TaskTraceTeamSnapshot{Actor: "bob", DeviceID: "one", Base: map[string]TaskTraceTeamBase{"root": {Description: base}}, Tasks: []TaskTraceTeamTask{{NodeID: "root", Description: first}}}
+	peers := []TaskTraceTeamSnapshot{peer}
+	require.False(t, taskTraceRememberParagraphDeltas(manifest, peers, "root", "description", "pending", both))
+	require.False(t, taskTraceRememberParagraphDeltas(manifest, peers, "root", "description", "", second))
+	require.True(t, taskTraceRememberParagraphDeltas(manifest, peers, "root", "description", "", both))
+	require.False(t, taskTraceRememberParagraphDeltas(manifest, peers, "root", "description", "", both))
+	filtered := taskTraceTeamAcknowledgeSnapshots(peers, manifest)
+	const latest = "<p>Newer</p><p>Y</p>"
+	value, _, conflict := taskTraceTeamFindField(filtered, "root", "description", latest, "")
+	require.False(t, conflict)
+	require.Equal(t, latest, value)
+}
+
+func TestTaskTraceTeamLegacyParagraphBaseline(t *testing.T) {
+	const original = "<p>A</p><p>B</p>"
+	item := func(note string) string {
+		return taskTraceTeamOutstandingHTML(map[string]string{"one": `Work<aside data-tasktrace-outstanding-note="true" hidden>` + note + `</aside>`}, nil)
+	}
+	base := TaskTraceTeamBase{Description: original, Outstanding: item(original)}
+	manifest := TaskTraceTeamManifest{Owner: "owner", Members: []string{"owner", "writer"}, Base: map[string]TaskTraceTeamBase{"root": base}, Permissions: map[string][]TaskTraceTeamMemberPermission{"root": {{Username: "owner", Owner: true, Read: true, Write: true}, {Username: "writer", Read: true, Write: true}}}}
+	binding := TaskTraceTeamBinding{Base: manifest.Base}
+	peer := func(actor, content string) TaskTraceTeamSnapshot {
+		return TaskTraceTeamSnapshot{Actor: actor, Tasks: []TaskTraceTeamTask{{NodeID: "root", Description: content, Outstanding: item(content)}}}
+	}
+	first := peer("owner", "<p>X</p><p>B</p>")
+	first.Base = manifest.Base
+	legacy := peer("writer", "<p>A</p><p>Y</p>")
+	for _, receipt := range []bool{false, true} {
+		if receipt {
+			key, version := taskTraceTeamFieldReceipt(legacy, legacy.Tasks[0], "title")
+			manifest.AcceptedFields = map[string]string{key: version}
+		}
+		peers := taskTraceTeamAcknowledgeSnapshots([]TaskTraceTeamSnapshot{first, legacy}, &manifest)
+		filtered := taskTraceTeamFilterSnapshotsPermissions(peers, &binding, &manifest)
+		for _, field := range []string{"description", "outstanding:one"} {
+			_, choices, conflict := taskTraceTeamFindMergeField(filtered, &manifest, "root", field, taskTraceTeamBaseValue(base, field), "", first.Tasks[0])
+			require.True(t, conflict, field)
+			require.Len(t, choices, 2, field)
+		}
+	}
+}
+
 func TestTaskTraceTeamItemFieldMerge(t *testing.T) {
 	const field = "outstanding:one"
 	const body = "Work"
@@ -70,6 +149,22 @@ func TestTaskTraceTeamItemFieldMerge(t *testing.T) {
 		require.Contains(t, choices[1].Value, "weekly")
 		_, reversed, _ := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{b, a}, &TaskTraceTeamManifest{}, "root", field, body, "", TaskTraceTeamTask{})
 		require.Equal(t, choices, reversed)
+	})
+	t.Run("CompetingTitlesKeepBothNoteEdits", func(t *testing.T) {
+		memo := func(title, text string) string {
+			return title + `<aside data-tasktrace-outstanding-note="true" hidden>` + text + `</aside>`
+		}
+		base := memo(body, "<p>A</p><p>B</p>")
+		writers := []TaskTraceTeamSnapshot{peer("one", base, memo("Left", "<p>X</p><p>B</p>")), peer("two", base, memo("Right", "<p>A</p><p>Y</p>"))}
+		manifest := &TaskTraceTeamManifest{}
+		_, choices, conflict := taskTraceTeamFindMergeField(writers, manifest, "root", field, base, "", TaskTraceTeamTask{})
+		require.True(t, conflict)
+		require.Len(t, choices, 2)
+		for _, choice := range choices {
+			require.Contains(t, choice.Value, "<p>X</p><p>Y</p>")
+		}
+		require.True(t, taskTraceRememberParagraphDeltas(manifest, writers, "root", field, "", canonical(memo("Left", "<p>X</p><p>Y</p>"))))
+		require.Len(t, manifest.AcceptedFields, 1, "a note receipt must not acknowledge the losing title")
 	})
 	t.Run("LegacyMissingProgress", func(t *testing.T) {
 		base := state(` data-progress="80"`) + body

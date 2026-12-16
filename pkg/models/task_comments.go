@@ -36,11 +36,12 @@ import (
 
 // TaskComment represents a task comment
 type TaskComment struct {
-	ID       int64      `xorm:"autoincr pk unique not null" json:"id" param:"commentid" readOnly:"true" doc:"The unique, numeric id of this comment."`
-	Comment  string     `xorm:"text not null" json:"comment" valid:"dbtext,required" doc:"The comment text. May contain HTML; mentions are parsed and notify the mentioned users."`
-	AuthorID int64      `xorm:"not null" json:"-"`
-	Author   *user.User `xorm:"-" json:"author" readOnly:"true" doc:"The user who wrote the comment. Set from the authenticated user on create; ignored on write."`
-	TaskID   int64      `xorm:"index not null" json:"-" param:"task"`
+	ProgressArchived bool       `xorm:"-" json:"progress_archived,omitempty" readOnly:"true" doc:"A superseded daily revision retained in comment history after deletion of its successor."`
+	ID               int64      `xorm:"autoincr pk unique not null" json:"id" param:"commentid" readOnly:"true" doc:"The unique, numeric id of this comment."`
+	Comment          string     `xorm:"text not null" json:"comment" valid:"dbtext,required" doc:"The comment text. May contain HTML; mentions are parsed and notify the mentioned users."`
+	AuthorID         int64      `xorm:"not null" json:"-"`
+	Author           *user.User `xorm:"-" json:"author" readOnly:"true" doc:"The user who wrote the comment. Set from the authenticated user on create; ignored on write."`
+	TaskID           int64      `xorm:"index not null" json:"-" param:"task"`
 
 	Reactions ReactionMap `xorm:"-" json:"reactions" readOnly:"true" doc:"The reactions on this comment, keyed by reaction value. Managed through the reactions endpoints, not by writing here."`
 
@@ -264,6 +265,16 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 					taskTraceProgressReplayContent(candidate.Comment) != taskTraceProgressReplayContent(tc.Comment)) {
 				return errTaskTraceCommentConflict{}
 			}
+			if tc.recordOutstandingActivity && sameMarkedWrite && !outstanding {
+				// A delayed retry is no longer a receipt for a successful save
+				// if this version survives only in deleted progress history.
+				if err := taskTraceMarkArchivedProgress(s, []*TaskComment{candidate}); err != nil {
+					return err
+				}
+				if candidate.ProgressArchived {
+					return errTaskTraceCommentConflict{}
+				}
+			}
 			candidate.Author = tc.Author
 			*tc = *candidate
 			tc.creationReplayed = true
@@ -328,6 +339,12 @@ func (tc *TaskComment) Delete(s *xorm.Session, a web.Auth) error {
 	}
 	if err := tc.checkCommentVersion(s, tc.Comment, false); err != nil {
 		return err
+	}
+
+	if tc.recordOutstandingActivity {
+		if err := taskTraceArchiveProgressParents(s, tc); err != nil {
+			return err
+		}
 	}
 
 	deleted, err := s.
@@ -506,7 +523,7 @@ func (tc *TaskComment) ReadOne(s *xorm.Session, _ web.Auth) (err error) {
 	}
 
 	tc.Author = authors[tc.AuthorID]
-	return nil
+	return taskTraceMarkArchivedProgress(s, []*TaskComment{tc})
 }
 
 // ReadAll returns all comments for a task
@@ -623,6 +640,9 @@ func getAllCommentsForTasksWithoutPermissionCheck(s *xorm.Session, taskIDs []int
 	}
 	err = query.Find(&comments)
 	if err != nil {
+		return
+	}
+	if err = taskTraceMarkArchivedProgress(s, comments); err != nil {
 		return
 	}
 

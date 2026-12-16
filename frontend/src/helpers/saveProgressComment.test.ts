@@ -1,6 +1,6 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {taskCommentsCreate, taskCommentsUpdate} from '@/client/generated'
-import {saveProgressComment} from './saveProgressComment'
+import {progressBase, saveProgressComment} from './saveProgressComment'
 import {commentWriteHeaders, TaskSaveTimeoutError} from './taskSave'
 import {readTaskHistory} from './sharedOutstanding'
 import {serializeTeamCommentMarker} from './tasktraceTeam'
@@ -73,6 +73,15 @@ describe('progress write recovery', () => {
 		await expect(saveProgressComment(8, comment, undefined, empty)).rejects.toMatchObject({status: 409, code: 4098})
 		expect(readTaskHistory).toHaveBeenCalledTimes(3)
 	})
+	it('does not acknowledge a timeout from an archived record or use it as an active draft baseline', async () => {
+		const history = [{id: 31, comment, progress_archived: true}]
+		expect(progressBase(history, '2026-12-02', 'alice')).toMatchObject({source: '', version: '', preview: ''})
+		vi.mocked(taskCommentsCreate).mockRejectedValueOnce(new TaskSaveTimeoutError())
+		vi.mocked(readTaskHistory).mockResolvedValue(history)
+		await expect(saveProgressComment(8, comment, undefined, headers)).rejects.toBeInstanceOf(TaskSaveTimeoutError)
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+	})
+
 	it('recognizes a committed ordinary update by id and content', async () => {
 		vi.mocked(taskCommentsUpdate).mockRejectedValueOnce({status: 502})
 		vi.mocked(readTaskHistory).mockResolvedValue([{id: 31, comment}])

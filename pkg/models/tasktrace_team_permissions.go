@@ -537,6 +537,7 @@ func taskTraceTeamFilterSnapshotsPermissions(snapshots []TaskTraceTeamSnapshot, 
 			acknowledged, hasAcknowledged := snapshot.Base[task.NodeID]
 			if !hasAcknowledged {
 				acknowledged = base
+				acknowledged.inferred = true
 			}
 			writable := taskTraceTeamCan(manifest, task.NodeID, "", snapshot.Actor, true)
 			if !writable {

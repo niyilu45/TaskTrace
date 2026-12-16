@@ -548,6 +548,11 @@ func taskTraceUndoReplaceRows(s *xorm.Session, kind string, current, before []ta
 		if _, err := s.NoAutoTime().Insert(next); err != nil {
 			return err
 		}
+		if comment, ok := next.(*TaskComment); ok {
+			if err := taskTraceUndoProgressArchive(s, comment); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

@@ -76,7 +76,7 @@ function revisionIndex(history: TaskComment[]) {
 	const byTeam = new Map<string, ReturnType<typeof readProgressNote>>()
 	for (const raw of history) {
 		const record = readProgressNote(raw)
-		if (record.parsed.teamId) byTeam.set(record.parsed.teamId, record)
+		if (record.parsed.teamId && (!raw.progress_archived || !byTeam.has(record.parsed.teamId))) byTeam.set(record.parsed.teamId, record)
 	}
 	return byTeam
 }
@@ -148,13 +148,77 @@ function mergeAlternatives(blocks: string[][]) {
 		first.slice(first.length - tail).join('')
 }
 
-// Each branch changes one interval in the original block coordinates. Apply
-// independent edits once. Only competing intervals need alternative versions.
+type BlockChange = {order: number, start: number, end: number, replacement: string[]}
+
+function uniquePositions(blocks: string[], start: number, end: number) {
+	const positions = new Map<string, number>()
+	for (let i = start; i < end; i++) positions.set(blocks[i], positions.has(blocks[i]) ? -1 : i)
+	return positions
+}
+
+// Only split at blocks that occur once on each side and cross no other
+// match. A moved or repeated paragraph is not a safe boundary for an edit.
+function branchChanges(base: string[], branch: string[], order: number) {
+	const {start, tail} = commonEdges([base, branch])
+	const end = base.length - tail, branchEnd = branch.length - tail
+	if (start === end || start === branchEnd) {
+		return start === end && start === branchEnd ? [] : [{order, start, end, replacement: branch.slice(start, branchEnd)}]
+	}
+	const before = uniquePositions(base, start, end)
+	const after = uniquePositions(branch, start, branchEnd)
+	const matches: {from: number, to: number, stable: boolean}[] = []
+	let maxLeft = -1
+	for (const [block, from] of before) {
+		const to = after.get(block)
+		if (from < 0 || to === undefined || to < 0) continue
+		matches.push({from, to, stable: to > maxLeft})
+		maxLeft = Math.max(maxLeft, to)
+	}
+	let minRight = branchEnd
+	for (let i = matches.length - 1; i >= 0; i--) {
+		const match = matches[i]
+		if (match.to >= minRight) match.stable = false
+		minRight = Math.min(minRight, match.to)
+	}
+
+	const changes: BlockChange[] = []
+	let a = start, b = start
+	matches.push({from: end, to: branchEnd, stable: true})
+	for (const {from, to, stable} of matches) {
+		if (!stable) continue
+		let x = from, y = to
+		while (a < x && b < y && base[a] === branch[b]) { a++; b++ }
+		while (a < x && b < y && base[x - 1] === branch[y - 1]) { x--; y-- }
+		if (a < x || b < y) changes.push({order, start: a, end: x, replacement: branch.slice(b, y)})
+		a = from + 1
+		b = to + 1
+	}
+	return changes
+}
+
+// One broad edit can overlap several smaller changes from another branch.
+// Rebuild each branch once across the whole overlap in its original order.
+function competingChanges(base: string[], start: number, end: number, group: BlockChange[]) {
+	const options = new Map<string, string[]>()
+	group.sort((a, b) => a.order - b.order)
+	for (let i = 0; i < group.length;) {
+		const order = group[i].order
+		const blocks: string[] = []
+		let cursor = start
+		while (i < group.length && group[i].order === order) {
+			const change = group[i++]
+			while (cursor < change.start) blocks.push(base[cursor++])
+			for (const block of change.replacement) blocks.push(block)
+			cursor = change.end
+		}
+		while (cursor < end) blocks.push(base[cursor++])
+		options.set(blocks.join(''), blocks)
+	}
+	return mergeAlternatives([...options.values()])
+}
+
 function mergeAgainstBase(base: string[], branches: string[][]) {
-	const changes = branches.map((blocks, order) => {
-		const {start, tail} = commonEdges([base, blocks])
-		return {order, start, end: base.length - tail, replacement: blocks.slice(start, blocks.length - tail)}
-	}).filter(change => change.start !== change.end || change.replacement.length > 0)
+	const changes = branches.flatMap((branch, order) => branchChanges(base, branch, order))
 		.sort((a, b) => a.start - b.start || a.end - b.end || a.order - b.order)
 
 	const result: string[] = []
@@ -163,21 +227,15 @@ function mergeAgainstBase(base: string[], branches: string[][]) {
 		const {start, replacement} = changes[i]
 		let end = changes[i].end
 		let next = i + 1
-		while (next < changes.length && changes[next].start < end) {
-			end = Math.max(end, changes[next].end)
+		while (next < changes.length) {
+			const candidate = changes[next]
+			const sameInsertion = start === end && candidate.start === start && candidate.end === end
+			if (!sameInsertion && candidate.start >= end) break
+			end = Math.max(end, candidate.end)
 			next++
 		}
 		result.push(base.slice(cursor, start).join(''))
-		if (next === i + 1) {
-			result.push(replacement.join(''))
-		} else {
-			const options = new Map<string, string[]>()
-			for (const change of changes.slice(i, next).sort((a, b) => a.order - b.order)) {
-				const blocks = [...base.slice(start, change.start), ...change.replacement, ...base.slice(change.end, end)]
-				options.set(blocks.join(''), blocks)
-			}
-			result.push(mergeAlternatives([...options.values()]))
-		}
+		result.push(next === i + 1 ? replacement.join('') : competingChanges(base, start, end, changes.slice(i, next)))
 		cursor = end
 		i = next
 	}
@@ -198,7 +256,7 @@ function mergeBranchBodies(heads: ProgressNote[], base?: string) {
 	}
 	const original = base === undefined ? undefined : progressBlocks(base)
 	// Complementary deletions can otherwise turn nonempty branches into a blank day.
-	return (original && mergeAgainstBase(original, blocks)) || mergeAlternatives(blocks)
+	return (original?.length && mergeAgainstBase(original, blocks)) || mergeAlternatives(blocks)
 }
 
 // Input is newest first. Display one combined row per author/day. The
@@ -240,7 +298,10 @@ function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLoc
 }
 
 export function sortProgressNotes(notes: TaskComment[]) {
-	const entries = notes.map(raw => ({raw, ...readProgressNote(raw)}))
+	// Read the flag before consulting the parse cache: archiving a comment does
+	// not change its HTML. An archived ancestor can align live siblings above,
+	// but cannot become a head or supersede a surviving branch.
+	const entries = notes.filter(raw => !raw.progress_archived).map(raw => ({raw, ...readProgressNote(raw)}))
 	const byId = new Map(entries.filter(entry => !!entry.raw.id).map(entry => [entry.raw.id!, entry]))
 	const byTeamId = new Map(entries.filter(entry => !!entry.parsed.teamId).map(entry => [entry.parsed.teamId, entry]))
 	const absorbed = new Set<number>()
@@ -318,7 +379,7 @@ export function mergedDay(history: TaskComment[], date: string, author?: string)
 	const teamIds = new Set(notes.map(note => note.teamId).filter(id => !!id && id !== primaryTeamId))
 	const activeIds = new Set(notes.map(note => note.id))
 	for (const note of history) {
-		if (!activeIds.has(note.id)) continue
+		if (note.progress_archived || !activeIds.has(note.id)) continue
 		const original = readProgressNote(note)
 		for (const id of original.mergedIds) if (Number(id) > 0 && Number(id) !== primary) ids.add(Number(id))
 		for (const id of original.mergedTeamIds) if (id !== primaryTeamId) teamIds.add(id)

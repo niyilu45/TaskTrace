@@ -110,6 +110,8 @@ func TestTaskTraceDailyEditsAgainstCommonVersion(t *testing.T) {
 		changes []string
 		want    string
 	}{
+		{"two sides and middle", []string{"<p>1</p><p>same</p><p>B</p><p>3</p>", "<p>A</p><p>same</p><p>2</p><p>C</p>"}, "<p>1</p><p>same</p><p>2</p><p>3</p>"},
+		{"multiple insertions", []string{"<p>added</p>" + original + "<p>last</p>", "<p>A</p><p>same</p><p>2</p><p>C</p>"}, "<p>added</p><p>A</p><p>same</p><p>2</p><p>C</p><p>last</p>"},
 		{"disjoint", []string{"<p>1</p><p>same</p><p>B</p><p>C</p>", "<p>A</p><p>same</p><p>B</p><p>3</p>", "<p>A</p><p>same</p><p>2</p><p>C</p>"}, "<p>1</p><p>same</p><p>2</p><p>3</p>"},
 		{"competing", []string{"<p>left</p><p>same</p><p>B</p><p>C</p>", "<p>A</p><p>same</p><p>B</p><p>3</p>", "<p>right</p><p>same</p><p>B</p><p>C</p>"}, "<p>left</p><p>right</p><p>same</p><p>B</p><p>3</p>"},
 		{"delete and insert", []string{"<p>same</p><p>B</p><p>C</p>", original + "<p>addition</p>"}, "<p>same</p><p>B</p><p>C</p><p>addition</p>"},

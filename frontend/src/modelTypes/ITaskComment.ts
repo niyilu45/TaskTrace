@@ -7,6 +7,7 @@ export interface ITaskComment extends IAbstract {
 	id: number
 	taskId: ITask['id']
 	comment: string
+	readonly progressArchived?: boolean
 	author: IUser
 	
 	reactions: IReactionPerEntity

@@ -157,6 +157,7 @@ func taskTraceTeamAcknowledgeSnapshots(snapshots []TaskTraceTeamSnapshot, manife
 				base, exists := snapshot.Base[task.NodeID]
 				if !exists {
 					base = manifest.Base[task.NodeID]
+					base.inferred = true
 				}
 				taskTraceTeamSetBaseValue(&base, field, taskTraceTeamFieldValue(task, field))
 				snapshot.Base[task.NodeID] = base

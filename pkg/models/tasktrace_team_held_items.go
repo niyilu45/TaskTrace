@@ -258,7 +258,7 @@ func (held taskTraceHeldItems) isolateRoutes(raw TaskTraceTeamSnapshot, prior ma
 			!taskTraceTeamCan(manifest, r.To, "", raw.Actor, true) ||
 			!taskTraceTeamCan(manifest, r.To, r.Item, raw.Actor, false) ||
 			taskTraceTeamFieldValue(target, r.field()) != "" || taskTraceTeamBaseValue(raw.Base[r.To], r.field()) != "" ||
-			taskTraceTeamBaseValue(manifest.Base[r.To], r.field()) == "" {
+			!r.knownDestination(manifest) {
 			skip[r.From], skip[r.To] = true, true
 		}
 		routes = append(routes, r)
@@ -285,4 +285,16 @@ func (held taskTraceHeldItems) isolateRoutes(raw TaskTraceTeamSnapshot, prior ma
 		}
 		held[r.To].local[r.Item], held[r.To].baseline[r.Item] = "", ""
 	}
+}
+
+// A committed deletion at the destination also identifies this route. The
+// old address has its own removal receipt for the move, which is insufficient.
+// Missing rows without a destination receipt still require the whole barrier.
+func (r taskTraceItemRoute) knownDestination(manifest *TaskTraceTeamManifest) bool {
+	base, exists := manifest.Base[r.To]
+	if !exists {
+		return false
+	}
+	return taskTraceTeamBaseValue(base, r.field()) != "" ||
+		manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, r.To, r.Item)] == "removed"
 }
