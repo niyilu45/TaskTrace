@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {mergedDay, parseProgressNote} from './progressNotes'
+import {mergedDay, parseProgressNote, progressBacklinks} from './progressNotes'
 import {createProgressReference, normalizeProgressReferences, serializeProgressReferences, splitProgressReferences, type ProgressReference} from './progressReferences'
 
 const reference = (overrides: Partial<ProgressReference> = {}): ProgressReference => ({
@@ -19,6 +19,41 @@ describe('progress reference protocol', () => {
 		expect(split.html).toBe(own)
 		expect(split.references).toEqual([ref])
 		expect(serializeProgressReferences(split.references)).toBe(serialized)
+	})
+
+	it('preserves a shared snapshot after its source is gone without linking a different local comment', () => {
+		const ref = reference({commentIds: [], sourceMissing: true})
+		const quote = '<blockquote data-tasktrace-reference="1" data-reference-id="r0123456789abcdef0123456789abcdef" data-task-id="123" data-date="2026-09-17" data-comment-ids="" data-tasktrace-source-missing="1"><p><strong>引用 2026-09-17 的进展</strong> <span>原记录已不可用</span></p><div data-tasktrace-reference-content="1">' + ref.html + '</div></blockquote>'
+		const heading = '<h3>每日进展 · 2026-09-18</h3>'
+		const source = {id: 5, task_id: 123, comment: heading + '<p>更正</p>' + quote}
+		expect(progressBacklinks([source])).toEqual({})
+		for (let revision = 1; revision <= 3; revision++) {
+			const parsed = parseProgressNote(source)
+			expect(parsed.references).toEqual([ref])
+			expect(parsed.ownProgress).not.toContain('旧进展')
+			const selected = mergedDay([source], parsed.date)
+			expect(selected.images).toBe('')
+			const snapshot = serializeProgressReferences(normalizeProgressReferences(JSON.parse(JSON.stringify(selected.references))))
+			expect(snapshot).toBe(quote)
+			source.comment = heading + `<p>更正 ${revision}</p>` + snapshot
+		}
+		const live = reference({id: 'rfedcba9876543210fedcba9876543210', commentIds: [9]})
+		source.comment += serializeProgressReferences([live])
+		expect(progressBacklinks([source])).toEqual({9: [{id: 5, date: '2026-09-18', html: '<p>更正 3</p>'}]})
+		expect(createProgressReference(123, '2026-09-18', '2026-09-19', {...day, html: day.html + quote})?.html).toBe(day.html)
+	})
+
+	it.each([
+		[' data-comment-ids=""', ''],
+		['data-comment-ids=""', 'data-comment-ids="123"'],
+		['data-comment-ids=""', 'data-comment-ids="0"'],
+		[' data-tasktrace-source-missing="1"', ''],
+		['data-tasktrace-source-missing="1"', 'data-tasktrace-source-missing="true"'],
+		['data-tasktrace-source-missing="1"', 'data-tasktrace-source-missing="0"'],
+		['data-date="2026-09-17"', 'data-date="2026-02-29"'],
+	])('does not recognize inconsistent missing-source metadata %s → %s', (before, after) => {
+		const html = serializeProgressReferences([reference({commentIds: [], sourceMissing: true})]).replace(before, after)
+		expect(splitProgressReferences(html)).toEqual({html, references: []})
 	})
 
 	it('round-trips the native SaveProgress fixture without mixing snapshot images into own content', () => {
@@ -56,6 +91,7 @@ describe('progress reference protocol', () => {
 		{id: 'r" onclick="bad()'}, {id: 'rABCDEF0123456789abcdef0123456789ab'},
 		{taskId: 0}, {taskId: -1}, {taskId: 1.5}, {taskId: Number.MAX_SAFE_INTEGER + 1},
 		{date: '2026-02-30'}, {date: '2026-9-17'}, {date: '2026-09-17"'},
+		{commentIds: [], sourceMissing: false}, {commentIds: [1], sourceMissing: true},
 		{commentIds: []}, {commentIds: [0]}, {commentIds: [-1]}, {commentIds: [1.5]}, {commentIds: [Number.MAX_SAFE_INTEGER + 1]},
 	] as Partial<ProgressReference>[])('rejects invalid reference metadata %j', override => {
 		expect(normalizeProgressReferences([reference(override)])).toEqual([])

@@ -17,6 +17,7 @@
 package models
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -159,6 +160,64 @@ func TestTaskTraceMarkdownLegacyVersionsAndIndependentAuthors(t *testing.T) {
 	require.Equal(t, "new", days[0].key)
 	require.Equal(t, "b", days[1].key)
 	require.NotContains(t, days[1].body, "other prior")
+}
+
+func TestTaskTraceDailyRepeatedMergeRounds(t *testing.T) {
+	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	note := func(id int64, key, parents, text string) *TaskComment {
+		return taskTraceBranchExportNote(id, key, "alice", parents, text, now.Add(time.Duration(id)*time.Minute))
+	}
+	const quote = `<blockquote data-tasktrace-reference="1" data-reference-id="r0123456789abcdef0123456789abcdef"><p>obsolete</p></blockquote>`
+	for _, tc := range []struct {
+		name    string
+		history []*TaskComment
+		want    string
+	}{
+		{"offline edit of an earlier version", []*TaskComment{
+			note(1, "base", "", "<p>A0</p><p>B0</p><p>C0</p>"+quote),
+			note(2, "l", "base", "<p>A1</p><p>B0</p><p>C0</p>"+quote),
+			note(3, "r", "base", "<p>A0</p><p>B1</p><p>C0</p>"),
+			note(4, "u", "l,r,base", "<p>A2</p><p>B1</p><p>C0</p>"),
+			note(5, "v", "base,r,l", "<p>A1</p><p>B2</p><p>C0</p>"),
+			note(6, "offline", "base", "<p>A0</p><p>B0</p><p>C1</p>"),
+		}, "<p>A2</p><p>B2</p><p>C1</p>"},
+		{"another round following a late offline edit", []*TaskComment{
+			note(1, "base", "", "<p>A0</p><p>B0</p><p>C0</p>"),
+			note(2, "l", "base", "<p>A1</p><p>B0</p><p>C0</p>"),
+			note(3, "r", "base", "<p>A0</p><p>B1</p><p>C0</p>"),
+			note(4, "u", "l,r,base", "<p>A2</p><p>B1</p><p>C0</p>"),
+			note(5, "v", "base,r,l", "<p>A1</p><p>B2</p><p>C0</p>"),
+			note(6, "offline", "base", "<p>A0</p><p>B0</p><p>C1</p>"),
+			note(7, "x", "u,v,offline", "<p>A3</p><p>B2</p><p>C1</p>"),
+			note(8, "y", "u,v,offline", "<p>A2</p><p>B3</p><p>C1</p>"),
+		}, "<p>A3</p><p>B3</p><p>C1</p>"},
+		{"older sources missing", []*TaskComment{
+			note(1, "l", "removed1", "<p>A1</p>"),
+			note(2, "r", "removed2", "<p>B1</p>"),
+			note(3, "u", "l,r", "<p>A2</p><p>B1</p>"),
+			note(4, "v", "r,l", "<p>A1</p><p>B2</p>"),
+		}, "<p>A2</p><p>B2</p>"},
+		{"two independent initial versions", []*TaskComment{
+			note(1, "l", taskTraceEmptyDayOrigin, "<p>A1</p>"),
+			note(2, "r", taskTraceEmptyDayOrigin, "<p>B1</p>"),
+			note(3, "u", "l,r", "<p>A2</p><p>B1</p>"),
+			note(4, "v", "r,l", "<p>A1</p><p>B2</p>"),
+		}, "<p>A2</p><p>B2</p>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 2 {
+				slices.Reverse(tc.history)
+				days := taskTraceMarkdownDaily(tc.history)
+				require.Len(t, days, 1)
+				require.Equal(t, tc.want, days[0].body)
+				report := &TaskTracePeriodReview{From: now.Add(-time.Hour), Until: now.Add(time.Hour)}
+				entries, err := report.collectEntries(tc.history, func(body string) (string, error) { return body, nil })
+				require.NoError(t, err)
+				require.Len(t, entries, 1)
+				require.Equal(t, tc.want, entries[0].body)
+			}
+		})
+	}
 }
 
 func TestTaskTraceDailyEditsAgainstCommonVersion(t *testing.T) {

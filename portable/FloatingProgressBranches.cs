@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+﻿// SPDX-License-Identifier: AGPL-3.0-or-later
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -19,6 +19,7 @@ internal sealed partial class FloatingWindow {
         internal readonly Dictionary<string,object> Note;
         internal readonly long Id,Created;
         internal readonly string Day,Lineage,TeamId,Html;
+        internal readonly List<string> Parents;
         internal ProgressRevision(Dictionary<string,object> note) {
             Note=note;
             Id=Convert.ToInt64(note["id"]);
@@ -27,6 +28,7 @@ internal sealed partial class FloatingWindow {
             TeamId=marker==null?"":marker.id;
             Day=DayOf(note);
             if(Day=="" || IsSharedComment(Html)) {Day="";return;}
+            Parents=TeamMergedIds(Html);
             Created=ProgressCreated(note);
             Lineage=Day+"\0"+TeamIdentityName(ProgressAuthor(note,marker)).ToLowerInvariant();
         }
@@ -40,7 +42,7 @@ internal sealed partial class FloatingWindow {
             var pending=new Queue<ProgressRevision>();
             pending.Enqueue(this);
             while(pending.Count>0) {
-                foreach(string id in TeamMergedIds(pending.Dequeue().Html)) {
+                foreach(string id in pending.Dequeue().Parents) {
                     if(id==TeamId || result.Contains(id))continue;
                     ProgressRevision parent;
                     // A missing base may already have been cleaned up. A known
@@ -58,7 +60,8 @@ internal sealed partial class FloatingWindow {
     // stored comment with this HTML or use it as the conditional-write digest.
     sealed class ConcurrentProgress : Dictionary<string,object> {
         internal readonly string PrimaryHtml,BranchVersion;
-        internal ConcurrentProgress(List<ProgressRevision> heads,HashSet<string> ancestors,string original)
+        internal ConcurrentProgress(List<ProgressRevision> heads,HashSet<string> ancestors,
+            Dictionary<ProgressRevision,HashSet<string>> parents,Dictionary<string,ProgressRevision> index)
             : base(heads.Last().Note) {
             var primary=heads.Last();
             PrimaryHtml=primary.Html;
@@ -71,7 +74,8 @@ internal sealed partial class FloatingWindow {
             var bodies=parts.Select(part=>ProgressDisplayBody(part.Body));
             this["comment"]="<h3 data-tasktrace-merged=\""+String.Join(",",ids)+"\" data-tasktrace-team-merged=\""+
                 WebUtility.HtmlEncode(String.Join(",",teamIds))+"\">每日进展 · "+primary.Day+"</h3>"+
-                MergeBranchBodies(bodies,original)+SerializeProgressReferences(parts.SelectMany(part=>part.References))+
+                (MergeConnectedProgress(heads,bodies.ToList(),new ProgressMergeWork(index,parents),0)??MergeBranchBodies(bodies))+
+                SerializeProgressReferences(parts.SelectMany(part=>part.References))+
                 FloatingTeamMarkerHtml(primary.TeamId,ProgressAuthor(primary.Note));
         }
     }
@@ -80,35 +84,64 @@ internal sealed partial class FloatingWindow {
         return CommentDigest(concurrent==null?(string)note["comment"]:concurrent.PrimaryHtml);
     }
 
-    // A first save after the previous entry was deleted and an offline edit
-    // of that now missing entry are both live. Without a known shared base,
-    // show both for review but don't infer any paragraph deletions.
-    static bool ProgressAcrossDeletion(HashSet<string> first,HashSet<string> second,Dictionary<string,ProgressRevision> index) {
-        const string empty="tasktrace-empty-day-v1";
-        return first.Contains(empty) && second.Any(id=>id!="" && id!=empty && !index.ContainsKey(id));
+    const string EmptyProgressDay="tasktrace-empty-day-v1";
+
+    // Missing or archived parents can connect two offline edits, but their
+    // synthetic bucket is never saved or used to choose a common body.
+    static string ProgressConnection(string id,Dictionary<string,ProgressRevision> index) {
+        ProgressRevision row;
+        return id!=EmptyProgressDay && index.TryGetValue(id,out row) && !ArchivedProgress(row.Note)?id:"";
     }
     static Dictionary<string,object> VisibleProgress(List<ProgressRevision> active,Dictionary<string,ProgressRevision> index) {
+        if(active.Count==1 || active[0].TeamId=="" || active[0].Parents.Count==0)return active[0].Note;
+        var parents=new Dictionary<ProgressRevision,HashSet<string>>();
+        HashSet<string> ancestors;
+        var heads=ConnectedProgressHeads(active,index,parents,out ancestors);
+        if(heads==null)return active[0].Note;
+        return new ConcurrentProgress(heads,ancestors,parents,index);
+    }
+    static List<ProgressRevision> ConnectedProgressHeads(List<ProgressRevision> active,Dictionary<string,ProgressRevision> index,
+        Dictionary<ProgressRevision,HashSet<string>> parents,out HashSet<string> ancestors) {
+        ancestors=new HashSet<string>(StringComparer.Ordinal);
         var primary=active[0];
-        if(active.Count==1 || primary.TeamId=="")return primary.Note;
-        var shared=primary.Ancestors(index);
-        if(shared.Count==0)return primary.Note;
-        var ancestors=new HashSet<string>(shared,StringComparer.Ordinal);
-        var common=new HashSet<string>(shared,StringComparer.Ordinal);
-        var included=new HashSet<string>(StringComparer.Ordinal){primary.TeamId};
-        var heads=new List<ProgressRevision>{primary};
-        foreach(var candidate in active.Skip(1)) {
-            if(candidate.TeamId=="" || included.Contains(candidate.TeamId))continue;
-            var parents=candidate.Ancestors(index);
-            if(!parents.Overlaps(shared) && !ProgressAcrossDeletion(shared,parents,index) &&
-                !ProgressAcrossDeletion(parents,shared,index))continue;
-            included.Add(candidate.TeamId);
-            ancestors.UnionWith(parents);
-            common.IntersectWith(parents);
-            heads.Add(candidate);
+        var links=new Dictionary<string,List<ProgressRevision>>(StringComparer.Ordinal);
+        var heads=active.Where(row=>row.TeamId!="").GroupBy(row=>row.TeamId,StringComparer.Ordinal)
+            .Select(group=>group.First()).ToList();
+        foreach(var head in heads) {
+            HashSet<string> ids;
+            if(!parents.TryGetValue(head,out ids))parents[head]=ids=head.Ancestors(index);
+            if(head==primary && ids.Count==0)return null;
+            bool missing=false;
+            foreach(string id in ids) {
+                string key=ProgressConnection(id,index);
+                if(key=="") {
+                    if(missing)continue;
+                    missing=true;
+                }
+                List<ProgressRevision> linked;
+                if(!links.TryGetValue(key,out linked))links[key]=linked=new List<ProgressRevision>();
+                linked.Add(head);
+            }
         }
-        if(heads.Count==1)return primary.Note;
+        // A branch can connect two sets that the newest writer alone never
+        // saw together. Visit each parent bucket once, regardless of ordering.
+        var pending=new Queue<ProgressRevision>();
+        var connected=new HashSet<ProgressRevision>{primary};
+        pending.Enqueue(primary);
+        while(pending.Count!=0) {
+            foreach(string id in parents[pending.Dequeue()]) {
+                if(!ancestors.Add(id))continue;
+                string key=ProgressConnection(id,index);
+                List<ProgressRevision> linked;
+                if(!links.TryGetValue(key,out linked))continue;
+                links.Remove(key);
+                foreach(var row in linked)if(connected.Add(row))pending.Enqueue(row);
+            }
+        }
+        if(connected.Count==1)return null;
+        heads.RemoveAll(row=>!connected.Contains(row));
         heads.Reverse();
-        return new ConcurrentProgress(heads,ancestors,CommonProgressBody(common,index));
+        return heads;
     }
 
     static List<Dictionary<string,object>> DailyHistory(List<Dictionary<string,object>> notes) {
@@ -126,7 +159,7 @@ internal sealed partial class FloatingWindow {
                 if(byId.TryGetValue(id,out target) && target.TeamId=="" && source.Lineage==target.Lineage && source.CompareTo(target)>0)
                     hidden.Add(id);
             }
-            foreach(string id in TeamMergedIds(source.Html)) {
+            foreach(string id in source.Parents) {
                 if(id!=source.TeamId && byTeam.TryGetValue(id,out target) && source.Lineage==target.Lineage)
                     hidden.Add(target.Id);
             }
@@ -179,17 +212,91 @@ internal sealed partial class FloatingWindow {
         }
         return start==body.Length?blocks:null;
     }
-    // A missing or ambiguous common ancestor is evidence of concurrent
-    // edits, but does not provide a safe basis for paragraph removals.
-    static string CommonProgressBody(HashSet<string> common,Dictionary<string,ProgressRevision> index) {
-        var older=new HashSet<string>(StringComparer.Ordinal);
+    static HashSet<string> SharedProgressAncestors(IEnumerable<HashSet<string>> parents) {
+        HashSet<string> common=null;
+        foreach(var ids in parents) {
+            if(common==null)common=new HashSet<string>(ids,StringComparer.Ordinal);
+            else common.IntersectWith(ids);
+            if(common.Count==0)break;
+        }
+        return common;
+    }
+    // Common ancestors with no child in the same set are the most recent
+    // common revisions. Validate the entire shared ancestry without recursion
+    // so a cycle cannot quietly supply an unrelated merge baseline.
+    static List<string> NearestProgressAncestors(HashSet<string> common,Dictionary<string,ProgressRevision> index) {
+        var children=common.ToDictionary(id=>id,id=>0,StringComparer.Ordinal);
         ProgressRevision row;
         foreach(string id in common) {
-            if(index.TryGetValue(id,out row))older.UnionWith(TeamMergedIds(row.Html));
+            if(!index.TryGetValue(id,out row))continue;
+            foreach(string parent in row.Parents)if(common.Contains(parent))children[parent]++;
         }
-        common.ExceptWith(older);
-        if(common.Count!=1 || !index.TryGetValue(common.Single(),out row))return null;
+        var nearest=common.Where(id=>children[id]==0).ToList();
+        var pending=new Queue<string>(nearest);
+        int visited=0;
+        while(pending.Count>0) {
+            visited++;
+            if(!index.TryGetValue(pending.Dequeue(),out row))continue;
+            foreach(string parent in row.Parents)if(common.Contains(parent) && --children[parent]==0)pending.Enqueue(parent);
+        }
+        return visited==common.Count?nearest:null;
+    }
+    static string OwnProgressBody(ProgressRevision row) {
         return ProgressDisplayBody(SplitProgressReferences(row.Html).Body);
+    }
+    // One budget for the live merge and all historical rounds and subgroups.
+    // If the graph is malformed or too large, show the original alternatives.
+    sealed class ProgressMergeWork {
+        internal readonly Dictionary<string,ProgressRevision> Index;
+        internal readonly Dictionary<ProgressRevision,HashSet<string>> Parents;
+        internal bool Aborted;
+        int remaining=256;
+        internal ProgressMergeWork(Dictionary<string,ProgressRevision> index,Dictionary<ProgressRevision,HashSet<string>> parents=null) {
+            Index=index;
+            Parents=parents??new Dictionary<ProgressRevision,HashSet<string>>();
+        }
+        internal bool Take() {
+            if(remaining--<=0)Aborted=true;
+            return !Aborted;
+        }
+    }
+    // Reconstruct what the writers saw, including subgroups of siblings who
+    // shared a newer baseline than an offline contributor. A missing older
+    // ancestor allows joining known connected siblings without a text base.
+    static string CommonProgressBody(HashSet<string> common,ProgressMergeWork work,int depth=0) {
+        if(common.Count==0 || work.Aborted)return null;
+        var nearest=NearestProgressAncestors(common,work.Index);
+        if(nearest==null){work.Aborted=true;return null;}
+        if(nearest.Count==0 || nearest.Any(id=>id==EmptyProgressDay || !work.Index.ContainsKey(id)))return null;
+        if(nearest.Count==1)return OwnProgressBody(work.Index[nearest[0]]);
+        if(depth>=32){work.Aborted=true;return null;}
+        var layer=nearest.Select(id=>work.Index[id]).OrderByDescending(row=>row).ToList();
+        HashSet<string> ignored;
+        var heads=ConnectedProgressHeads(layer,work.Index,work.Parents,out ignored);
+        if(heads==null || heads.Count!=layer.Count)return null;
+        return MergeConnectedProgress(heads,heads.Select(OwnProgressBody).ToList(),work,depth+1);
+    }
+    static string MergeConnectedProgress(List<ProgressRevision> heads,List<string> bodies,ProgressMergeWork work,int depth) {
+        if(!work.Take())return null;
+        var parents=work.Parents;
+        var common=SharedProgressAncestors(heads.Select(row=>parents[row]));
+        string original=CommonProgressBody(common,work,depth);
+        if(work.Aborted)return null;
+        if(heads.Count>=3 && heads.Any(row=>parents[row].Count!=common.Count)) {
+            var groups=Enumerable.Range(0,heads.Count).GroupBy(i=>String.Join("",parents[heads[i]]
+                .OrderBy(id=>id,StringComparer.Ordinal).Select(id=>id.Length+":"+id)),StringComparer.Ordinal);
+            foreach(var group in groups) {
+                if(group.Count()<2)continue;
+                int first=group.First();
+                string basis=CommonProgressBody(parents[heads[first]],work,depth);
+                if(work.Aborted)return null;
+                if(String.IsNullOrEmpty(basis))continue;
+                if(!work.Take())return null;
+                bodies[first]=MergeBranchBodies(group.Select(i=>bodies[i]),basis);
+                foreach(int i in group.Skip(1))bodies[i]=null;
+            }
+        }
+        return MergeBranchBodies(bodies.Where(body=>body!=null),original);
     }
     static string JoinProgressAlternatives(List<List<string>> groups) {
         int start=0,end=0,length=groups.Min(group=>group.Count);

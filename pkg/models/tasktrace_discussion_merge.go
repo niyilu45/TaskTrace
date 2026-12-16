@@ -135,6 +135,11 @@ func (heads taskTraceDiscussionHeads) merge(latest, base TaskTraceTeamComment) T
 	result.Edits = taskTraceDiscussionEdits{}
 	// Advance past all input clocks, including an offline client ahead of us.
 	result.Updated = latest.Updated.Truncate(time.Second).Add(time.Second)
+	var quotes taskTraceQuoteMerge
+	for _, head := range heads {
+		quotes.observe(head)
+	}
+	quotes.observe(base)
 	bodies := make([]string, 0, len(heads))
 	for _, head := range heads {
 		for device, version := range head.Edits {
@@ -146,7 +151,7 @@ func (heads taskTraceDiscussionHeads) merge(latest, base TaskTraceTeamComment) T
 		if !head.Edits.includes(base.Edits) || base.Deleted {
 			base = TaskTraceTeamComment{}
 		}
-		body := taskTraceTeamCommentContent(head.Body)
+		body := quotes.comparable(taskTraceTeamCommentContent(head.Body))
 		if !slices.Contains(bodies, body) {
 			bodies = append(bodies, body)
 		}
@@ -155,9 +160,11 @@ func (heads taskTraceDiscussionHeads) merge(latest, base TaskTraceTeamComment) T
 	// offline edit. An intentional undo receives a new revision.
 	if result.Deleted {
 		result.Body = ""
+		result.References = nil
 		return result
 	}
-	merged := taskTraceCombineDiscussion(taskTraceTeamCommentContent(base.Body), bodies)
+	merged := taskTraceCombineDiscussion(quotes.comparable(taskTraceTeamCommentContent(base.Body)), bodies)
+	result.References = quotes.remaining(merged)
 	result.Body = taskTraceTeamAddMarker(merged, result.ID, result.Author)
 	return result
 }

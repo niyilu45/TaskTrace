@@ -41,6 +41,7 @@ func taskTraceReconnectDeleted(snapshot TaskTraceTeamSnapshot, excluded map[stri
 				deleted = make(map[string][]TaskTraceTeamComment)
 			}
 			comment.Body = ""
+			comment.References = nil
 			deleted[task.NodeID] = append(deleted[task.NodeID], comment)
 		}
 	}
@@ -128,6 +129,7 @@ func taskTraceReconnectDeleteReceipts(journal *taskTraceTeamSyncJournal, binding
 		for _, row := range rows {
 			if row.Deleted && row.ID != "" {
 				row.Body = ""
+				row.References = nil
 				task.Comments = append(task.Comments, row)
 			}
 		}

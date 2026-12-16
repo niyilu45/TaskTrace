@@ -17,10 +17,111 @@
 package models
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/html"
 )
+
+// An editor may have read a composite of several revisions. Reconstruct
+// exactly those visible layers, including a newer subgroup and an older
+// offline participant. Only actual versions provide text. The shared limits
+// also bound malformed/cyclic histories and repeated subgroup expansion.
+type taskTraceDailyMerge struct {
+	index     taskTraceRevisionIndex
+	body      func(string) string
+	groups    int
+	exhausted bool
+}
+
+func (merge *taskTraceDailyMerge) base(ids []string, depth int) string {
+	if depth > 32 || merge.groups >= 256 || merge.exhausted {
+		merge.exhausted = true
+		return ""
+	}
+	merge.groups++
+	parents, valid := merge.index.nearest(ids)
+	if !valid {
+		merge.exhausted = true
+		return ""
+	}
+	if len(parents) == 0 {
+		return ""
+	}
+	for _, parent := range parents {
+		if parent == taskTraceEmptyDayOrigin || merge.index[parent].row == nil || slices.Contains(ids, parent) {
+			return ""
+		}
+	}
+	if len(parents) == 1 {
+		return merge.body(parents[0])
+	}
+	// Two unrelated legacy rows are not evidence of a combined version.
+	// A lost older parent can still leave a complete visible group.
+	connected := merge.index.branches(slices.Clone(parents))
+	if len(connected) != len(parents) {
+		return ""
+	}
+	return merge.render(connected, depth+1)
+}
+
+func (merge *taskTraceDailyMerge) render(ids []string, depth int) string {
+	base := merge.base(ids, depth)
+	parts := merge.bodies(ids, depth)
+	if merge.exhausted {
+		if depth > 0 {
+			return ""
+		}
+		base = ""
+		parts = make([]string, 0, len(ids))
+		for _, id := range ids {
+			parts = append(parts, merge.body(id))
+		}
+	}
+	return taskTraceMarkdownBranchBody(base, parts)
+}
+
+// Merge siblings with identical histories first. Preserve the actual
+// revision IDs, authors and digest used for subsequent saves.
+func (merge *taskTraceDailyMerge) bodies(ids []string, depth int) []string {
+	if merge.exhausted {
+		return nil
+	}
+	groups := map[string][]string{}
+	keys := make(map[string]string, len(ids))
+	if len(ids) >= 3 {
+		for _, id := range ids {
+			// Parent IDs come from a comma-delimited list.
+			key := strings.Join(slices.Sorted(maps.Keys(merge.index.ancestors(merge.index[id]))), ",")
+			keys[id] = key
+			groups[key] = append(groups[key], id)
+		}
+	}
+	bodies := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if merge.exhausted {
+			return nil
+		}
+		peers, ok := groups[keys[id]]
+		if !ok && len(ids) >= 3 {
+			continue
+		}
+		if len(peers) > 1 && len(peers) < len(ids) && id == peers[0] {
+			if base := merge.base(peers, depth); base != "" {
+				var parts []string
+				for _, peer := range peers {
+					parts = append(parts, merge.body(peer))
+				}
+				bodies = append(bodies, taskTraceMarkdownBranchBody(base, parts))
+				delete(groups, keys[id])
+				continue
+			}
+		}
+		bodies = append(bodies, merge.body(id))
+	}
+	return bodies
+}
 
 // A common ancestor contributes only the comparison text. Never restore
 // a reference that is absent from every live revision.

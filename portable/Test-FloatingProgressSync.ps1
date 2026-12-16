@@ -128,7 +128,182 @@ internal sealed partial class FloatingWindow {
         }
         Console.WriteLine("PASS first save after deletion and missing-parent offline edits in either order.");
     }
+    static Dictionary<string,object> ProgressTestEdit(string day,long id,string key,string parents,string body) {
+        var note=ProgressTestRecord(id,day,"member",key,"",parents,"2026-10-13T11:00:00Z");
+        note["comment"]=((string)note["comment"]).Replace("<p>"+key+"</p>",body);
+        return note;
+    }
+    static void TestRepeatedProgressRounds(string day) {
+        const string first="<p>A1</p><p>B1</p><p>C0</p>",second="<p>A2</p><p>B2</p><p>C0</p>";
+        const string initial="<p>A0</p><p>B0</p><p>C0</p>";
+        string oldQuote=SerializeProgressReferences(new[]{new ProgressReference{TaskId=99,Id="r"+new string('a',32),
+            Date="2026-10-12",CommentIds=new List<long>{77},Html="<p>Old quote</p>"}});
+        string liveQuote=oldQuote.Replace(new string('a',32),new string('b',32)).Replace("Old quote","Active quote");
+        foreach(string baseline in new[]{"single","empty","offline","third"}) {
+            bool empty=baseline=="empty";
+            string previous=empty?EmptyProgressDay:"I";
+            var notes=new List<Dictionary<string,object>>();
+            if(!empty)notes.Add(ProgressTestEdit(day,1,"I","",initial));
+            notes.Add(ProgressTestEdit(day,3,"L",previous,(empty?"<p>A1</p>":initial.Replace("A0","A1"))+oldQuote));
+            notes.Add(ProgressTestEdit(day,2,"R",previous,empty?"<p>B1</p><p>C0</p>":initial.Replace("B0","B1")));
+            string parents=previous+",L,R";
+            string current=first;
+            string expected=second.Replace("C0","C1");
+            if(baseline=="third") {
+                notes.Add(ProgressTestEdit(day,4,"X",parents,first.Replace("A1","A2")));
+                notes.Add(ProgressTestEdit(day,5,"Y",parents,first.Replace("B1","B2")));
+                parents="X,Y";
+                current=second;
+                expected="<p>A3</p><p>B3</p><p>C1</p>";
+            }
+            notes.Add(ProgressTestEdit(day,9,"U",parents,(baseline=="third"?current.Replace("A2","A3"):current.Replace("A1","A2"))+liveQuote));
+            notes.Add(ProgressTestEdit(day,8,"V",parents,baseline=="third"?current.Replace("B2","B3"):current.Replace("B1","B2")));
+            bool offline=baseline=="offline";
+            var latest=ProgressTestEdit(day,7,"W",offline?"I":parents,(offline?initial:current).Replace("C0","C1"));
+            notes.Add(latest);
+            foreach(bool reverse in new[]{false,true}) {
+                if(reverse)notes.Reverse();
+                var active=DailyHistory(notes).Single();
+                string html=(string)active["comment"];
+                if(!(active is ConcurrentProgress) || ProgressBody(html,99)!=expected ||
+                    ProgressBaseVersion(active)!=CommentDigest((string)latest["comment"]) ||
+                    html.Contains("Old quote") || SplitProgressReferences(html,99).References.Single().Html!="<p>Active quote</p>" ||
+                    !TeamMergedIds(html).Contains("U") || !TeamMergedIds(html).Contains("V"))
+                    throw new Exception("Repeated progress round "+baseline+" replayed history or lost source metadata: "+html);
+            }
+        }
+        Console.WriteLine("PASS repeated daily progress rounds, concurrent first saves, offline subgroup, live references and primary digest.");
+    }
+    static void TestProgressConnections(string day) {
+        var offline=ProgressTestEdit(day,3,"NEXT","deleted-2","<p>Next</p>");
+        var first=ProgressTestEdit(day,4,"FIRST","deleted-1","<p>First</p>");
+        var notes=new List<Dictionary<string,object>>{offline,first};
+        if(ProgressBody((string)DailyHistory(notes).Single()["comment"])!="<p>First</p><p>Next</p>")
+            throw new Exception("Two independent deleted parents lost one offline edit");
+        var archived=ProgressTestEdit(day,2,"deleted-2","","<p>Archived</p>");
+        archived["progress_archived"]=true;
+        notes.Add(archived);
+        notes[1]=ProgressTestEdit(day,4,"FIRST",EmptyProgressDay,"<p>First</p>");
+        if(ProgressBody((string)DailyHistory(notes).Single()["comment"])!="<p>First</p><p>Next</p>")
+            throw new Exception("Archived ancestor hid an offline edit or replayed removed content");
+        notes=new List<Dictionary<string,object>>{
+            ProgressTestEdit(day,1,"one","","<p>First root</p>"),
+            ProgressTestEdit(day,2,"two","","<p>Other root</p>"),
+            ProgressTestEdit(day,3,"three","","<p>Unrelated root</p>"),
+            ProgressTestEdit(day,4,"A","one,two","<p>Bridge</p>"),
+            ProgressTestEdit(day,5,"B","two","<p>Indirect</p>"),
+            ProgressTestEdit(day,6,"C","one","<p>Primary</p>"),
+            ProgressTestEdit(day,7,"D0","three","<p>Disconnected</p>")
+        };
+        notes[6]["created"]="2026-10-13T09:00:00Z";
+        var merged=DailyHistory(notes).Single();
+        if(ProgressBody((string)merged["comment"])!="<p>Bridge</p><p>Indirect</p><p>Primary</p>" ||
+            TeamMergedIds((string)merged["comment"]).Contains("three"))
+            throw new Exception("Newest branch lost its indirectly connected peer or admitted a disconnected edit");
+        Console.WriteLine("PASS distinct deleted parents, archived first record and transitive branch selection.");
+    }
+    static void TestProgressAncestryBounds(string day) {
+        var index=new Dictionary<string,ProgressRevision>();
+        Action<string,string> add=(key,parents)=>index[key]=new ProgressRevision(ProgressTestEdit(day,index.Count+1,key,parents,"<p>"+key+"</p>"));
+        add("cycle1","cycle2"); add("cycle2","cycle1"); add("latest","cycle2");
+        if(CommonProgressBody(new HashSet<string>{"cycle1","cycle2","latest"},new ProgressMergeWork(index))!=null ||
+            CommonProgressBody(new HashSet<string>{"missing"},new ProgressMergeWork(index))!=null)
+            throw new Exception("A malformed ancestor supplied a baseline");
+        index.Clear();
+        add("initial","");
+        string previous="initial";
+        for(int layer=0;layer<33;layer++) {
+            add("a"+layer,previous); add("b"+layer,previous);
+            previous="a"+layer+",b"+layer;
+        }
+        if(CommonProgressBody(index["a32"].Ancestors(index),new ProgressMergeWork(index))==null ||
+            CommonProgressBody(new HashSet<string>(index["a32"].Ancestors(index)){"a32","b32"},new ProgressMergeWork(index))!=null)
+            throw new Exception("Unexpected progress merge depth limit");
+        index.Clear();
+        add("one",""); add("two","");
+        if(CommonProgressBody(new HashSet<string>{"one","two"},new ProgressMergeWork(index))!=null)
+            throw new Exception("Unrelated records supplied a historical baseline");
+        // An outer round plus 255 sibling subgroups exhausts this merge's
+        // budget. A further group must not receive a fresh budget.
+        var branches=new HashSet<string>();
+        for(int i=0;i<256;i++) {
+            string id="prior"+i;
+            add(id,"one"); add("l"+i,id); add("r"+i,id);
+            branches.Add(id); branches.Add("l"+i); branches.Add("r"+i);
+            if(i==254 && CommonProgressBody(branches,new ProgressMergeWork(index))==null)
+                throw new Exception("Valid group at the work limit was discarded");
+        }
+        if(CommonProgressBody(branches,new ProgressMergeWork(index))!=null)
+            throw new Exception("Subgroup merge exceeded its shared work limit");
+        Console.WriteLine("PASS cyclic or missing ancestors and bounded historical merges.");
+    }
+    static void TestMissingProgressSource(string day) {
+        const string text="<p>Correction</p>",snapshot="<p>Quoted</p><p><img src=\"/api/v1/tasks/99/attachments/4\"></p>";
+        const string emptyIds="data-comment-ids=\"\"",flag=" data-tasktrace-source-missing=\"1\"";
+        string quote="<blockquote data-tasktrace-reference=\"1\" data-reference-id=\"r"+new string('c',32)+"\" "+
+            "data-task-id=\"99\" data-date=\"2026-10-12\" "+emptyIds+flag+"><p><strong>引用 2026-10-12 的进展</strong> "+
+            "<span>原记录已不可用</span></p><div data-tasktrace-reference-content=\"1\">"+snapshot+"</div></blockquote>";
+        string saved=quote;
+        for(int i=0;i<3;i++) {
+            var parts=SplitProgressReferences(text+saved,99);
+            var item=parts.References.Single().Copy();
+            if(parts.Body!=text || item.Html!=snapshot || !item.SourceMissing || item.CommentIds.Count!=0 ||
+                !item.ToString().Contains("原记录已不可用") || !item.ToString().Contains("[图片]"))
+                throw new Exception("A deleted source lost its frozen reference or leaked into the daily text");
+            saved=SerializeProgressReferences(new[]{item,item.Copy()});
+            if(saved!=quote || saved.Contains("#comment-"))throw new Exception("Saving a missing source invented a link or lost the snapshot");
+        }
+        foreach(string bad in new[]{quote.Replace(flag,""),quote.Replace(flag,flag+flag),quote.Replace(emptyIds,""),
+            quote.Replace(emptyIds,"data-comment-ids=\"7\""),quote.Replace(flag," data-tasktrace-source-missing=\"0\""),
+            quote.Replace("data-task-id=\"99\"","data-task-id=\"98\""),quote.Replace("2026-10-12","2026-02-31"),
+            quote.Replace("reference-content=\"1\"","reference-content=\"2\"")}) {
+            var parts=SplitProgressReferences(bad,99);
+            if(parts.Body!=bad || parts.References.Count!=0)throw new Exception("Malformed missing-source wrapper was consumed");
+        }
+        var origin=ProgressTestEdit("2026-10-12",7,"older","","<p>Unrelated</p>");
+        var notes=new List<Dictionary<string,object>>{origin,ProgressTestEdit(day,8,"follow","",text+quote)};
+        if(VisibleProgressCitations(99,"2026-10-12",notes).Count!=0)throw new Exception("A removed source pointed at another local comment");
+        string normal=SerializeProgressReferences(new[]{new ProgressReference{TaskId=99,Id="r"+new string('b',32),
+            Date="2026-10-12",CommentIds=new List<long>{7,5},Html=snapshot}});
+        notes[1]=ProgressTestEdit(day,8,"follow","",text+quote+normal);
+        if(!normal.Contains("data-comment-ids=\"5,7\"") || !normal.Contains("/tasks/99#comment-7") ||
+            normal.Contains("source-missing") || VisibleProgressCitations(99,"2026-10-12",notes).Single().Id!=8)
+            throw new Exception("An ordinary reference lost its link or backlink");
+        Console.WriteLine("PASS missing-source snapshots, image and draft round-trip, malformed markup and live backlinks.");
+    }
+    static void TestHistoricalProgressGroups(string day) {
+        const string round="<p>A2</p><p>B2</p><p>C1</p>";
+        var rows=new List<Dictionary<string,object>> {
+            ProgressTestEdit(day,1,"base","","<p>A0</p><p>B0</p><p>C0</p>"),
+            ProgressTestEdit(day,2,"L","base","<p>A1</p><p>B0</p><p>C0</p>"),
+            ProgressTestEdit(day,3,"R","base","<p>A0</p><p>B1</p><p>C0</p>"),
+            ProgressTestEdit(day,4,"U","base,L,R","<p>A2</p><p>B1</p><p>C0</p>"),
+            ProgressTestEdit(day,5,"V","base,L,R","<p>A1</p><p>B2</p><p>C0</p>"),
+            ProgressTestEdit(day,6,"W","base","<p>A0</p><p>B0</p><p>C1</p>")
+        };
+        Func<string> display=()=>ProgressBody((string)DailyHistory(rows).Single()["comment"]);
+        if(display()!=round)throw new Exception("Offline contribution was lost before the new round");
+        rows.Add(ProgressTestEdit(day,7,"X","base,L,R,U,W,V",round.Replace("A2","A3")));
+        rows.Add(ProgressTestEdit(day,8,"Y","base,L,R,U,W,V",round.Replace("B2","B3")));
+        if(display()!="<p>A3</p><p>B3</p><p>C1</p>")throw new Exception("Historical subgroup replayed stale paragraphs: "+display());
+        foreach(string parent in new[]{"removed1","removed2"}) {
+            rows.Clear();
+            rows.Add(ProgressTestEdit(day,1,"A","removed1","<p>A1</p>"));
+            rows.Add(ProgressTestEdit(day,2,"B",parent,"<p>B1</p>"));
+            if(display()!="<p>A1</p><p>B1</p>")throw new Exception("Missing parents hid a live contribution");
+            string parents=parent=="removed1"?"A,B,removed1":"A,B,removed1,removed2";
+            rows.Add(ProgressTestEdit(day,3,"X",parents,"<p>A2</p><p>B1</p>"));
+            rows.Add(ProgressTestEdit(day,4,"Y",parents,"<p>A1</p><p>B2</p>"));
+            if(display()!="<p>A2</p><p>B2</p>")throw new Exception("Missing ancestors invalidated known historical siblings: "+display());
+        }
+        Console.WriteLine("PASS nested historical subgroups and later edits after missing or unrelated deleted parents.");
+    }
     static void TestConcurrentProgress(string day) {
+        TestHistoricalProgressGroups(day);
+        TestMissingProgressSource(day);
+        TestRepeatedProgressRounds(day);
+        TestProgressConnections(day);
+        TestProgressAncestryBounds(day);
         TestAdjacentProgressEdits();
         TestProgressEdgeImages();
         TestOfflineAfterDeletion(day);

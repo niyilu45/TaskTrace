@@ -72,63 +72,174 @@ function lineage(note: ProgressNote) {
 	return note.date + '\u0000' + progressAuthorKey(note.author)
 }
 
+const emptyDayOrigin = 'tasktrace-empty-day-v1'
+type Revisions = Map<string, ReturnType<typeof readProgressNote> & {archived: boolean}>
+
 function revisionIndex(history: TaskComment[]) {
-	const byTeam = new Map<string, ReturnType<typeof readProgressNote>>()
+	const byTeam: Revisions = new Map()
 	for (const raw of history) {
 		const record = readProgressNote(raw)
-		if (record.parsed.teamId && (!raw.progress_archived || !byTeam.has(record.parsed.teamId))) byTeam.set(record.parsed.teamId, record)
+		if (record.parsed.teamId && (!raw.progress_archived || !byTeam.has(record.parsed.teamId))) {
+			byTeam.set(record.parsed.teamId, {...record, archived: !!raw.progress_archived})
+		}
 	}
 	return byTeam
 }
 
-// Two live heads descended from the same shared revision carry independent
-// edits. Legacy versions with no such evidence keep their last-version rule.
-// Known foreign dates/authors are never ancestors, even if a marker is stale.
-function concurrentHeads(heads: ProgressNote[], index: ReturnType<typeof revisionIndex>) {
-	const latest = heads[0]
-	if (heads.length < 2 || !latest.teamId) return {heads: [latest]}
-	const key = lineage(latest)
-	const ancestors = (head: ProgressNote) => {
-		const pending = new Set(index.get(head.teamId)?.mergedTeamIds)
-		const seen = new Set<string>()
-		for (const id of pending) {
-			if (id === head.teamId) continue
-			const row = index.get(id)
-			if (row && (!row.parsed.daily || lineage(row.parsed) !== key)) continue
-			seen.add(id)
-			if (row) for (const parent of row.mergedTeamIds) pending.add(parent)
+// Walk each head once even when a version names both its immediate parents
+// and the versions they absorbed. Unknown parents connect edits but provide
+// no body. An archived parent can still provide comparison text.
+function revisionAncestors(head: ProgressNote, index: Revisions) {
+	const key = lineage(head)
+	const ids = new Set<string>()
+	const active = new Set([head.teamId])
+	const stack = [{id: head.teamId, cursor: 0}]
+	let cyclic = false
+	while (stack.length) {
+		const top = stack[stack.length - 1]
+		const parent = index.get(top.id)?.mergedTeamIds[top.cursor++]
+		if (!parent) {
+			active.delete(top.id)
+			stack.pop()
+			continue
 		}
-		return seen
+		if (active.has(parent)) {
+			cyclic = true
+			continue
+		}
+		if (ids.has(parent)) continue
+		const row = index.get(parent)
+		if (row && (!row.parsed.daily || row.outstandingRecord || lineage(row.parsed) !== key)) continue
+		ids.add(parent)
+		if (row) {
+			active.add(parent)
+			stack.push({id: parent, cursor: 0})
+		}
 	}
-	const shared = ancestors(latest)
-	if (!shared.size) return {heads: [latest]}
-	// A fresh first save after deletion and an offline edit of the removed
-	// version have no shared id. Keep both only with evidence on both sides.
-	const origin = 'tasktrace-empty-day-v1'
-	const missingParent = (ids: Set<string>) => [...ids].some(id => id !== origin && !index.has(id))
-	const latestMissing = missingParent(shared)
-	const common = new Set(shared)
-	const included = new Set([latest.teamId])
-	const result = [latest]
-	for (const candidate of heads.slice(1)) {
-		if (!candidate.teamId || included.has(candidate.teamId)) continue
-		const parents = ancestors(candidate)
-		const afterDeletion = (shared.has(origin) && missingParent(parents)) || (latestMissing && parents.has(origin))
-		if (!afterDeletion && ![...parents].some(id => shared.has(id))) continue
+	return {ids, cyclic}
+}
+
+type ProgressMergeContext = {
+	index: Revisions
+	ancestors: (head: ProgressNote) => Set<string>
+	groups: number
+	exhausted: boolean
+}
+
+// Recreate the body the writers saw, applying the same offline grouping at
+// every round. Keep one work budget across all branches of the reconstruction.
+function commonProgressBody(heads: ProgressNote[], context: ProgressMergeContext, depth: number): string | undefined {
+	if (depth > 32 || ++context.groups > 256) {
+		context.exhausted = true
+		return
+	}
+	const {index, ancestors} = context
+	const common = new Set(ancestors(heads[0]))
+	for (const head of heads.slice(1)) {
+		const parents = ancestors(head)
 		for (const id of common) if (!parents.has(id)) common.delete(id)
-		included.add(candidate.teamId)
-		result.push(candidate)
+		if (!common.size) break
 	}
-	// Edits carry both their source and older versions it superseded. A unique
-	// remaining ancestor is the only safe baseline, regardless of its timestamp.
 	const nearest = new Set(common)
 	for (const id of common) {
 		for (const parent of index.get(id)?.mergedTeamIds || []) nearest.delete(parent)
 	}
-	const source = nearest.size === 1 ? index.get([...nearest][0]) : undefined
-	const base = source?.parsed.daily && !source.outstandingRecord && lineage(source.parsed) === key
-		? source.parsed.ownProgress : undefined
-	return {heads: result.reverse(), base}
+	if (!nearest.size) return
+	const parents: ProgressNote[] = []
+	for (const id of nearest) {
+		const row = index.get(id)
+		if (!row || id === emptyDayOrigin) return
+		parents.push(row.parsed)
+	}
+	if (parents.length === 1) return parents[0].ownProgress
+	// Only a group that would have appeared together can be a shared
+	// baseline. A lost older parent means that display had no comparison
+	// text, not that its surviving branches were invisible.
+	const connected = connectedProgressHeads(parents.sort((a, b) => compareCreated(b, a)), context)
+	if (connected.length !== parents.length) return
+	const base = commonProgressBody(connected, context, depth + 1)
+	if (context.exhausted) return
+	const drafts = groupedProgressBodies(connected, context, depth + 1)
+	if (!context.exhausted) return deduplicateHtmlImages(mergeBranchBodies(drafts, base))
+}
+
+function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeContext, depth: number) {
+	if (active.length < 3 || context.exhausted) return active
+	// A device that missed the previous round must not drag the other
+	// writers back to its older baseline. Collapse only the display bodies.
+	const groups = new Map<string, ProgressNote[]>()
+	for (const head of active) {
+		const key = JSON.stringify([...context.ancestors(head)].sort())
+		const group = groups.get(key)
+		if (group) group.push(head)
+		else groups.set(key, [head])
+	}
+	const combined = new Map<ProgressNote, string | null>()
+	for (const group of groups.values()) {
+		if (group.length < 2 || group.length === active.length) continue
+		const previous = commonProgressBody(group, context, depth)
+		if (context.exhausted) return active
+		if (!previous) continue
+		combined.set(group[0], deduplicateHtmlImages(mergeBranchBodies(group, previous)))
+		for (const member of group.slice(1)) combined.set(member, null)
+	}
+	return active.flatMap(head => {
+		const text = combined.get(head)
+		if (text === undefined) return [head]
+		return text === null ? [] : [{...head, ownProgress: text}]
+	})
+}
+
+// Find the connected component containing the newest version. Deletions may
+// leave different missing parents on two devices. Link them for visibility
+// only, without adding a fictitious common ancestor to the merge.
+function connectedProgressHeads(heads: ProgressNote[], {index, ancestors}: ProgressMergeContext) {
+	const latest = heads[0]
+	if (!ancestors(latest).size) return [latest]
+	const links = new Map<string, ProgressNote[]>()
+	const candidates = new Map<string, ProgressNote>()
+	const linkKey = (id: string) => !index.has(id) || index.get(id)?.archived ? emptyDayOrigin : id
+	for (const head of heads) {
+		if (!head.teamId || candidates.has(head.teamId)) continue
+		candidates.set(head.teamId, head)
+		for (const id of ancestors(head)) {
+			const key = linkKey(id)
+			const members = links.get(key)
+			if (members) members.push(head)
+			else links.set(key, [head])
+		}
+	}
+	const included = new Set([latest])
+	for (const head of included) {
+		for (const id of ancestors(head)) {
+			const key = linkKey(id)
+			const members = links.get(key)
+			if (!members) continue
+			links.delete(key)
+			for (const member of members) included.add(member)
+		}
+	}
+	return [...candidates.values()].filter(head => included.has(head)).reverse()
+}
+
+function concurrentHeads(heads: ProgressNote[], index: Revisions) {
+	const latest = heads[0]
+	if (heads.length < 2 || !latest.teamId) return {heads: [latest]}
+	const cache = new Map<string, ReturnType<typeof revisionAncestors>>()
+	const ancestors = (head: ProgressNote) => {
+		let result = cache.get(head.teamId)
+		if (!result) {
+			result = revisionAncestors(head, index)
+			cache.set(head.teamId, result)
+		}
+		return result.ids
+	}
+	const context = {index, ancestors, groups: 0, exhausted: false}
+	const active = connectedProgressHeads(heads, context)
+	if (active.length < 2 || active.some(head => cache.get(head.teamId)?.cyclic)) return {heads: active}
+	const base = commonProgressBody(active, context, 0)
+	const drafts = groupedProgressBodies(active, context, 0)
+	return context.exhausted ? {heads: active} : {heads: active, base, drafts}
 }
 
 function progressBlocks(html: string) {
@@ -354,7 +465,7 @@ function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLoc
 		if (group) group.push(note)
 		else groups.set(key, [note])
 	}
-	let index: ReturnType<typeof revisionIndex> | undefined
+	let index: Revisions | undefined
 	const siblings: string[] = []
 	const visible: ProgressNote[] = []
 	for (const note of notes) {
@@ -368,13 +479,13 @@ function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLoc
 			visible.push(note)
 			continue
 		}
-		const {heads, base} = concurrentHeads(group, index ??= revisionIndex(history))
+		const {heads, base, drafts} = concurrentHeads(group, index ??= revisionIndex(history))
 		if (heads.length === 1) {
 			visible.push(note)
 			continue
 		}
 		for (const head of heads.slice(0, -1)) siblings.push(head.teamId)
-		const ownProgress = deduplicateHtmlImages(mergeBranchBodies(heads, base))
+		const ownProgress = deduplicateHtmlImages(mergeBranchBodies(drafts ?? heads, base))
 		const references = normalizeProgressReferences(heads.flatMap(head => head.references))
 		visible.push({...note, ownProgress, references, progress: ownProgress + serializeProgressReferences(references)})
 	}

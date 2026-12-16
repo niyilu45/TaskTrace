@@ -247,6 +247,7 @@ func taskTraceTeamCaptureBranchDeletes(s *xorm.Session, binding *TaskTraceTeamBi
 				old.Edits = old.Edits.next(current.DeviceID)
 			}
 			old.Body = ""
+			old.References = nil
 			old.Deleted = true
 			old.Updated = taskTraceNextCommentTime(old.Updated, state.Updated)
 			if current.SuspendedDeletes == nil {

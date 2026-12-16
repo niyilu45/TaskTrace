@@ -71,59 +71,71 @@ func (index taskTraceRevisionIndex) ancestors(head taskTraceRevision) map[string
 
 const taskTraceEmptyDayOrigin = "tasktrace-empty-day-v1"
 
-// A guarded first save after deletion and an offline successor of the
-// deleted version have no common parent left in the history. Keep both active
-// without guessing at a missing base. Known foreign parents cannot qualify.
-func (index taskTraceRevisionIndex) missingParent(parents map[string]bool) bool {
-	for id := range parents {
-		if _, known := index[id]; !known && id != taskTraceEmptyDayOrigin {
-			return true
-		}
-	}
-	return false
+// A new first save, an edit whose parent was deleted and a legacy edit
+// pointing at archived history can all be live on the same author/day.
+// Only use this evidence for connectivity, never invent a comparison body.
+func (index taskTraceRevisionIndex) interrupted(id string) bool {
+	parent, ok := index[id]
+	return !ok || (parent.row != nil && parent.row.ProgressArchived)
 }
 
-// Input is one author's unabsorbed revisions for one date. Keep the primary
-// version last for its original digest. The display body is never a baseline.
-func (index taskTraceRevisionIndex) branches(ids []string) []string {
-	if len(ids) < 2 {
-		return ids
-	}
+func (index taskTraceRevisionIndex) ordered(ids []string) []string {
 	sort.Slice(ids, func(i, j int) bool {
 		left, right := index[ids[i]].row.Created.UnixMilli(), index[ids[j]].row.Created.UnixMilli()
 		return left < right || (left == right && ids[i] < ids[j])
 	})
-	ids = slices.Compact(ids)
-	last := ids[len(ids)-1]
-	common := index.ancestors(index[last])
-	if len(common) == 0 {
-		return []string{last}
-	}
-	active := make([]string, 0, len(ids))
-	missing := index.missingParent(common)
-	for _, id := range ids[:len(ids)-1] {
-		parents := index.ancestors(index[id])
-		if (common[taskTraceEmptyDayOrigin] && index.missingParent(parents)) || (missing && parents[taskTraceEmptyDayOrigin]) {
-			active = append(active, id)
-			continue
-		}
-		for ancestor := range parents {
-			if common[ancestor] {
-				active = append(active, id)
-				break
-			}
-		}
-	}
-	return append(active, last)
+	return slices.Compact(ids)
 }
 
-// Pick the unique nearest common version by parent links, not clock time.
-// A deleted or ambiguous common parent still identifies concurrent revisions,
-// but its body cannot be used to infer which paragraphs a writer removed.
-func (index taskTraceRevisionIndex) mergeBase(ids []string) string {
+// Select the entire connected group of the newest version, not just direct
+// siblings. A third device may have incorporated two different branches.
+// Each ancestor bucket is visited once. The last row remains the raw digest
+// target, and legacy records without any ancestry retain their old ordering.
+func (index taskTraceRevisionIndex) branches(ids []string) []string {
 	if len(ids) < 2 {
-		return ""
+		return ids
 	}
+	ids = index.ordered(ids)
+	newest := ids[len(ids)-1]
+	if len(index[newest].parents) == 0 {
+		return []string{newest}
+	}
+	origins := make(map[string][]string, len(ids))
+	related := map[string][]string{}
+	for _, id := range ids {
+		disconnected := false
+		for parent := range index.ancestors(index[id]) {
+			related[parent] = append(related[parent], id)
+			origins[id] = append(origins[id], parent)
+			disconnected = disconnected || index.interrupted(parent)
+		}
+		if disconnected {
+			// Empty IDs are never valid shared parents.
+			related[""] = append(related[""], id)
+			origins[id] = append(origins[id], "")
+		}
+	}
+	seen := map[string]bool{newest: true}
+	queue := []string{newest}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, parent := range origins[current] {
+			for _, peer := range related[parent] {
+				if !seen[peer] {
+					seen[peer] = true
+					queue = append(queue, peer)
+				}
+			}
+			delete(related, parent)
+		}
+	}
+	return slices.DeleteFunc(ids, func(id string) bool { return !seen[id] })
+}
+
+// Eliminate ancestors by lineage, not timestamps: clocks can disagree and
+// clients can include both immediate and transitive parents in their edits.
+func (index taskTraceRevisionIndex) nearest(ids []string) ([]string, bool) {
 	common := index.ancestors(index[ids[0]])
 	for _, id := range ids[1:] {
 		parents := index.ancestors(index[id])
@@ -133,26 +145,37 @@ func (index taskTraceRevisionIndex) mergeBase(ids []string) string {
 			}
 		}
 		if len(common) == 0 {
-			return ""
+			return nil, true
 		}
 	}
-	older := map[string]bool{}
+	// Process all common predecessors, including any older than the nearest
+	// layer. Never derive a comparison body from a partly cyclic graph.
+	children := map[string]int{}
 	for id := range common {
 		for _, parent := range index[id].parents {
-			older[parent] = true
+			if common[parent] {
+				children[parent]++
+			}
 		}
 	}
-	base := ""
+	var result []string
 	for id := range common {
-		if older[id] {
-			continue
+		if children[id] == 0 {
+			result = append(result, id)
 		}
-		if base != "" || index[id].row == nil {
-			return ""
-		}
-		base = id
 	}
-	return base
+	queue := slices.Clone(result)
+	for i := 0; i < len(queue); i++ {
+		for _, parent := range index[queue[i]].parents {
+			if common[parent] {
+				children[parent]--
+				if children[parent] == 0 {
+					queue = append(queue, parent)
+				}
+			}
+		}
+	}
+	return result, len(queue) == len(common)
 }
 
 func (index taskTraceRevisionIndex) reviewed(heading *html.Node, ids []string) bool {

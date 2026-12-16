@@ -3,6 +3,7 @@ export type ProgressReference = {
 	taskId: number
 	date: string
 	commentIds: number[]
+	sourceMissing?: boolean
 	html: string
 }
 
@@ -23,15 +24,27 @@ function metadata(value: unknown): Omit<ProgressReference, 'html'> | null {
 	if (!value || typeof value !== 'object') return null
 	const candidate = value as Partial<ProgressReference>
 	if (typeof candidate.id !== 'string' || !/^r[a-f0-9]{32}$/.test(candidate.id) || !positiveId(candidate.taskId) || !validDate(candidate.date)) return null
+	// A shared snapshot can outlive every source comment on this computer.
+	// Never infer that state from an empty or malformed ID list alone.
+	if (candidate.sourceMissing === true) {
+		if (!Array.isArray(candidate.commentIds) || candidate.commentIds.length) return null
+		return {id: candidate.id, taskId: candidate.taskId, date: candidate.date, commentIds: [], sourceMissing: true}
+	}
+	if (candidate.sourceMissing !== undefined && candidate.sourceMissing !== false) return null
 	const commentIds = validIds(candidate.commentIds)
 	return commentIds ? {id: candidate.id, taskId: candidate.taskId, date: candidate.date, commentIds} : null
 }
 function wrapper(element: Element) {
 	if (element.tagName !== 'BLOCKQUOTE' || element.getAttribute('data-tasktrace-reference') !== '1') return null
 	const taskId = element.getAttribute('data-task-id') || ''
-	const ids = element.getAttribute('data-comment-ids') || ''
-	if (!/^[1-9]\d*$/.test(taskId) || !/^[1-9]\d*(?:,[1-9]\d*)*$/.test(ids)) return null
-	const data = metadata({id: element.getAttribute('data-reference-id'), taskId: Number(taskId), date: element.getAttribute('data-date'), commentIds: ids.split(',').map(Number)})
+	const ids = element.getAttribute('data-comment-ids')
+	const missing = element.getAttribute('data-tasktrace-source-missing')
+	if (!/^[1-9]\d*$/.test(taskId) || ids === null || (missing !== null && missing !== '1')) return null
+	if (ids !== '' && !/^[1-9]\d*(?:,[1-9]\d*)*$/.test(ids)) return null
+	const data = metadata({
+		id: element.getAttribute('data-reference-id'), taskId: Number(taskId), date: element.getAttribute('data-date'),
+		commentIds: ids ? ids.split(',').map(Number) : [], sourceMissing: missing === '1',
+	})
 	const children = Array.from(element.children)
 	if (children.length !== 2 || children[0].tagName !== 'P' || Array.from(element.childNodes).some(node => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) return null
 	const content = children.filter(child => child.tagName === 'DIV' && child.getAttribute('data-tasktrace-reference-content') === '1')
@@ -101,7 +114,13 @@ export function splitProgressReferences(html: string): {html: string, references
 }
 
 export function serializeProgressReferences(refs: ProgressReference[]): string {
-	return normalizeProgressReferences(refs).map(ref => `<blockquote data-tasktrace-reference="1" data-reference-id="${ref.id}" data-task-id="${ref.taskId}" data-date="${ref.date}" data-comment-ids="${ref.commentIds.join(',')}"><p><strong>引用 ${ref.date} 的进展</strong> <a href="/tasks/${ref.taskId}#comment-${ref.commentIds[ref.commentIds.length - 1]}">查看原记录</a></p><div data-tasktrace-reference-content="1">${ref.html}</div></blockquote>`).join('')
+	return normalizeProgressReferences(refs).map(ref => {
+		const missing = ref.sourceMissing ? ' data-tasktrace-source-missing="1"' : ''
+		const source = ref.sourceMissing
+			? '<span>原记录已不可用</span>'
+			: `<a href="/tasks/${ref.taskId}#comment-${ref.commentIds[ref.commentIds.length - 1]}">查看原记录</a>`
+		return `<blockquote data-tasktrace-reference="1" data-reference-id="${ref.id}" data-task-id="${ref.taskId}" data-date="${ref.date}" data-comment-ids="${ref.commentIds.join(',')}"${missing}><p><strong>引用 ${ref.date} 的进展</strong> ${source}</p><div data-tasktrace-reference-content="1">${ref.html}</div></blockquote>`
+	}).join('')
 }
 
 export function createProgressReference(taskId: number, sourceDate: string, currentDate: string, day: ReferenceDay): ProgressReference | null {

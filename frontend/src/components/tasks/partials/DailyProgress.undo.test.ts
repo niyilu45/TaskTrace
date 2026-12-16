@@ -479,6 +479,27 @@ describe('daily progress editor isolation', () => {
 		expect(editor.element.value).toContain('work in progress')
 	})
 
+	it('keeps missing-source quotes visible and separate from the editor through a shared save', async () => {
+		const teamStore = useTasktraceTeamStore()
+		teamStore.status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 81, date: '2026-11-30', commentIds: [], sourceMissing: true, html: '<p>历史快照</p><p><img src="/api/v2/tasks/81/attachments/4"></p>'}])
+		const marker = serializeTeamCommentMarker({id: 'old-team-id', author: 'current'})
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([{id: 5, comment: '<h3>每日进展 · 2026-12-01</h3><p>更正</p>' + quote + marker}])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		await wrapper.get('.reference-toggle').trigger('click')
+		expect(wrapper.get('.reference-heading').text()).toContain('原记录已不可用')
+		expect(wrapper.find('.reference-heading a').exists()).toBe(false)
+		expect(wrapper.get('.progress-reference').text()).toContain('历史快照')
+		const editor = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		expect(editor.element.value).toBe('<p>更正</p>')
+		await editor.setValue('<p>再次更正</p>')
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await flushPromises()
+		expect(vi.mocked(taskCommentsCreate).mock.calls[0][0].body?.comment).toContain('<p>再次更正</p>' + quote)
+	})
+
 	it('submits a new revision with exactly one fresh marker when only a reference is removed', async () => {
 		const teamStore = useTasktraceTeamStore()
 		teamStore.status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]

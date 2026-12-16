@@ -15,9 +15,10 @@ internal sealed partial class FloatingWindow {
     sealed class ProgressReference {
         public string Id, Date, Html;
         public long TaskId;
+        public bool SourceMissing;
         public List<long> CommentIds = new List<long>();
-        public ProgressReference Copy() { return new ProgressReference {Id=Id,Date=Date,Html=Html,TaskId=TaskId,CommentIds=new List<long>(CommentIds)}; }
-        public override string ToString() { string text=Plain(Html).Replace("\r\n"," "); return Date+" · "+(text.Length>65?text.Substring(0,65)+"…":text)+(Regex.IsMatch(Html??"",@"<img\b",RegexOptions.IgnoreCase)?" [图片]":""); }
+        public ProgressReference Copy() { return new ProgressReference {Id=Id,Date=Date,Html=Html,TaskId=TaskId,SourceMissing=SourceMissing,CommentIds=new List<long>(CommentIds)}; }
+        public override string ToString() { string text=Plain(Html).Replace("\r\n"," "); return Date+(SourceMissing?" · 原记录已不可用":"")+" · "+(text.Length>65?text.Substring(0,65)+"…":text)+(Regex.IsMatch(Html??"",@"<img\b",RegexOptions.IgnoreCase)?" [图片]":""); }
     }
     sealed class ProgressParts { public string Body; public List<ProgressReference> References = new List<ProgressReference>(); }
     sealed class HtmlRange { public int Start, InnerStart, InnerEnd, End; public string Tag; public bool InsideReference; }
@@ -43,9 +44,22 @@ internal sealed partial class FloatingWindow {
             string marker=ReferenceAttribute(range.Tag,"data-tasktrace-reference");if(marker==null)continue;
             outerReferenceEnd=range.End;if(marker!="1")continue;
             string id=ReferenceAttribute(range.Tag,"data-reference-id"),date=ReferenceAttribute(range.Tag,"data-date"),rawIds=ReferenceAttribute(range.Tag,"data-comment-ids");
+            // An empty list has exactly one valid meaning: the shared source
+            // was removed. Other malformed wrappers stay in the editable body.
+            bool missing=ReferenceAttribute(range.Tag,"data-tasktrace-source-missing")=="1";
+            bool marked=Regex.IsMatch(range.Tag,@"\sdata-tasktrace-source-missing(?=[\s=>/])",RegexOptions.IgnoreCase);
+            if(missing!=marked || (missing?rawIds!="":!Regex.IsMatch(rawIds??"",@"^[1-9][0-9]*(?:,[1-9][0-9]*)*$")))continue;
             long sourceTask;DateTime parsedDate;
-            if(String.IsNullOrWhiteSpace(id) || !Regex.IsMatch(id,@"^r[a-f0-9]{32}$") || !Regex.IsMatch(ReferenceAttribute(range.Tag,"data-task-id")??"",@"^[1-9][0-9]*$") || !Int64.TryParse(ReferenceAttribute(range.Tag,"data-task-id"),out sourceTask) || sourceTask<=0 || sourceTask>9007199254740991L || (taskId>0 && sourceTask!=taskId) || !DateTime.TryParseExact(date,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out parsedDate) || String.IsNullOrEmpty(rawIds) || !Regex.IsMatch(rawIds,@"^[1-9][0-9]*(?:,[1-9][0-9]*)*$"))continue;
-            var ids=new List<long>();bool valid=true;foreach(string value in rawIds.Split(',')){long noteId;if(!Int64.TryParse(value,out noteId)||noteId<=0||noteId>9007199254740991L){valid=false;break;}ids.Add(noteId);}if(!valid || ids.Count==0)continue;
+            if(String.IsNullOrWhiteSpace(id) || !Regex.IsMatch(id,@"^r[a-f0-9]{32}$") || !Regex.IsMatch(ReferenceAttribute(range.Tag,"data-task-id")??"",@"^[1-9][0-9]*$") || !Int64.TryParse(ReferenceAttribute(range.Tag,"data-task-id"),out sourceTask) || sourceTask<=0 || sourceTask>9007199254740991L || (taskId>0 && sourceTask!=taskId) || !DateTime.TryParseExact(date,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out parsedDate))continue;
+            var ids=new List<long>();
+            if(!missing) {
+                foreach(string value in rawIds.Split(',')) {
+                    long noteId;
+                    if(!Int64.TryParse(value,out noteId) || noteId<=0 || noteId>9007199254740991L){ids.Clear();break;}
+                    ids.Add(noteId);
+                }
+                if(ids.Count==0)continue;
+            }
             string inner=html.Substring(range.InnerStart,range.InnerEnd-range.InnerStart);
             var content=ProgressElementRanges(inner,"div").Where(value=>ReferenceAttribute(value.Tag,"data-tasktrace-reference-content")=="1").ToList();
             if(content.Count!=1)continue;
@@ -53,16 +67,23 @@ internal sealed partial class FloatingWindow {
             // A damaged wrapper remains ordinary body, including text added outside its snapshot.
             if(heading==null || heading.End>snapshot.Start || inner.Substring(0,heading.Start).Trim()!="" || inner.Substring(heading.End,snapshot.Start-heading.End).Trim()!="" || inner.Substring(snapshot.End).Trim()!="")continue;
             body.Append(html.Substring(cursor,range.Start-cursor));cursor=range.End;
-            if(seen.Add(id))result.References.Add(new ProgressReference {Id=id,TaskId=sourceTask,Date=date,CommentIds=ids.Distinct().OrderBy(value=>value).ToList(),Html=inner.Substring(snapshot.InnerStart,snapshot.InnerEnd-snapshot.InnerStart)});
+            if(seen.Add(id))result.References.Add(new ProgressReference {Id=id,TaskId=sourceTask,Date=date,SourceMissing=missing,CommentIds=ids.Distinct().OrderBy(value=>value).ToList(),Html=inner.Substring(snapshot.InnerStart,snapshot.InnerEnd-snapshot.InnerStart)});
         }
         body.Append(html.Substring(cursor));result.Body=body.ToString();return result;
     }
     static string SerializeProgressReferences(IEnumerable<ProgressReference> references) {
         var seen=new HashSet<string>();var html=new StringBuilder();
         foreach(var item in references??Enumerable.Empty<ProgressReference>()) {
-            if(!seen.Add(item.Id))continue;
+            if(item.CommentIds==null || (item.CommentIds.Count==0)!=item.SourceMissing || !seen.Add(item.Id))continue;
             string ids=String.Join(",",item.CommentIds.Distinct().OrderBy(value=>value));
-            html.Append("<blockquote data-tasktrace-reference=\"1\" data-reference-id=\"").Append(WebUtility.HtmlEncode(item.Id)).Append("\" data-task-id=\"").Append(item.TaskId).Append("\" data-date=\"").Append(WebUtility.HtmlEncode(item.Date)).Append("\" data-comment-ids=\"").Append(ids).Append("\"><p><strong>引用 ").Append(WebUtility.HtmlEncode(item.Date)).Append(" 的进展</strong> <a href=\"/tasks/").Append(item.TaskId).Append("#comment-").Append(item.CommentIds.Max()).Append("\">查看原记录</a></p><div data-tasktrace-reference-content=\"1\">").Append(item.Html).Append("</div></blockquote>");
+            html.Append("<blockquote data-tasktrace-reference=\"1\" data-reference-id=\"").Append(WebUtility.HtmlEncode(item.Id))
+                .Append("\" data-task-id=\"").Append(item.TaskId).Append("\" data-date=\"").Append(WebUtility.HtmlEncode(item.Date))
+                .Append("\" data-comment-ids=\"").Append(ids).Append('"');
+            if(item.SourceMissing)html.Append(" data-tasktrace-source-missing=\"1\"");
+            html.Append("><p><strong>引用 ").Append(WebUtility.HtmlEncode(item.Date)).Append(" 的进展</strong> ");
+            if(item.SourceMissing)html.Append("<span>原记录已不可用</span>");
+            else html.Append("<a href=\"/tasks/").Append(item.TaskId).Append("#comment-").Append(item.CommentIds.Max()).Append("\">查看原记录</a>");
+            html.Append("</p><div data-tasktrace-reference-content=\"1\">").Append(item.Html).Append("</div></blockquote>");
         }
         return html.ToString();
     }
@@ -118,7 +139,7 @@ internal sealed partial class FloatingWindow {
         var result=new List<ProgressCitation>();var seen=new HashSet<long>();
         foreach(var note in daily) {
             long id=Convert.ToInt64(note["id"]);var parts=SplitProgressReferences((string)note["comment"],taskId);
-            if(parts.References.Any(reference=>reference.CommentIds.Any(sourceIds.Contains)) && seen.Add(id))result.Add(new ProgressCitation {Id=id,Date=DayOf(note),Html=ProgressDisplayBody(parts.Body)});
+            if(parts.References.Any(reference=>!reference.SourceMissing && reference.CommentIds.Any(sourceIds.Contains)) && seen.Add(id))result.Add(new ProgressCitation {Id=id,Date=DayOf(note),Html=ProgressDisplayBody(parts.Body)});
         }
         return result.OrderByDescending(item=>item.Date).ThenByDescending(item=>item.Id).ToList();
     }
@@ -183,7 +204,7 @@ internal sealed partial class FloatingWindow {
                 if(!String.IsNullOrWhiteSpace(text))summaries.Add(text);
             }
             var references=ordered.SelectMany(note=>SplitProgressReferences((string)note["comment"],taskId).References).GroupBy(item=>item.Id).Select(items=>items.First()).ToList();
-            if(references.Count>0)summaries.Add("引用历史进展：\r\n"+String.Join("\r\n",references.Select(item=>item.Date+"："+Plain(item.Html).Replace("\r\n"," ").Replace("\n"," "))));
+            if(references.Count>0)summaries.Add("引用历史进展：\r\n"+String.Join("\r\n",references.Select(item=>item.Date+(item.SourceMissing?"（原记录已不可用）":"")+"："+Plain(item.Html).Replace("\r\n"," ").Replace("\n"," "))));
             var images=new List<GalleryImage>();CollectImages(images,html.ToString(),"");
             return new ProgressHistoryRow{Date=group.Key,Html=html.ToString(),Text=group.Key+"："+(summaries.Count==0?"（仅包含图片或引用）":String.Join("\r\n\r\n",summaries)),ImageCount=images.Count};
         }).ToList();
@@ -312,7 +333,7 @@ internal sealed partial class FloatingWindow {
         using(var dialog=DpiDialog(new Form {Text="引用快照 · "+reference.Date,Size=new Size(520,410),MinimumSize=new Size(390,280),Font=Font,TopMost=TopMost,StartPosition=FormStartPosition.CenterParent,ShowInTaskbar=false})) {
             var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=3};
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute,46));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));layout.RowStyles.Add(new RowStyle(SizeType.Absolute,38));
-            layout.Controls.Add(new Label{Text="引用内容快照 · "+reference.Date+"；添加引用时固定，后续更正不会改写原记录。",Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft});
+            layout.Controls.Add(new Label{Text="引用内容快照 · "+reference.Date+(reference.SourceMissing?"，原记录已不可用。":"，后续更正不会改写原记录。"),Dock=DockStyle.Fill,TextAlign=ContentAlignment.BottomLeft});
             layout.Controls.Add(new TextBox {Text=Plain(reference.Html),Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Dock=DockStyle.Fill,AccessibleName="引用内容快照",AccessibleDescription="引用内容快照"});
             var images=new Button {Text="查看快照图片",Dock=DockStyle.Fill,Enabled=Regex.IsMatch(reference.Html??"",@"<img\b",RegexOptions.IgnoreCase)};
             images.Click+=async delegate{await ShowImageGallery(reference.TaskId,reference.Html,dialog,"引用快照 · "+reference.Date);};layout.Controls.Add(images);dialog.Controls.Add(layout);

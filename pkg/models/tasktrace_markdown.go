@@ -249,13 +249,10 @@ func taskTraceMarkdownDaily(comments []*TaskComment) []taskTraceMarkdownDay {
 		seen[key] = true
 		if e.team {
 			if heads := index.branches(live[key]); len(heads) > 1 {
-				bodies := make([]string, 0, len(heads))
-				for _, id := range heads {
-					e = byKey[revisionKey{id, true}]
-					bodies = append(bodies, e.body)
-				}
-				base := byKey[revisionKey{index.mergeBase(heads), true}]
-				e.body = taskTraceMarkdownBranchBody(base.body, bodies)
+				body := func(id string) string { return byKey[revisionKey{id, true}].body }
+				e = byKey[revisionKey{heads[len(heads)-1], true}]
+				merge := taskTraceDailyMerge{index: index, body: body}
+				e.body = merge.render(heads, 0)
 			}
 			e.author = " · " + e.author
 		} else {

@@ -1639,6 +1639,280 @@ def test_referenced_again(server):
               "revived an unreferenced attachment")
 
 
+def test_shared_progress_references(server):
+    """A progress quote must follow stable shared revisions, never another device's local IDs."""
+    with clients(server, "bob", "carol") as peers:
+        owner, editor, reader = peers
+        image = pixel((71, 103, 92))
+        for peer in (editor, reader):
+            # Comment 1 and attachment 1 already belong to unrelated local content.
+            peer.post(progress(peer.name, "Unrelated " + peer.name))
+            peer.task_id = peer.task("Private image")
+            peer.upload(pixel((31, 10, 19)))
+            peer.task_id = node_id(peer, "root")
+        reader.post("<p>Another local entry</p>")
+        photo = owner.upload(image)
+
+        def save(peer, key, date, text, parent="", previous=""):
+            meta = dict(id=key, author=owner.name, editor=peer.name)
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parent}">每日进展 · {date}</h3>'
+            peer.request("POST", peer.comments, {"comment": heading + text + f"<!--tasktrace-team:{tag}-->"},
+                         previous=previous, status=201)
+
+        def find(peer, label):
+            row, = [row for row in peer.rows() if f"</h3><p>{label}</p>" in row["comment"]]
+            return row
+
+        day = "2026-12-12"
+        save(owner, "old", day, "<p>Original</p>")
+        old = find(owner, "Original")
+        save(owner, "new", day, f"<p>Corrected</p><p>{photo}</p>", "old", old["comment"])
+        latest = find(owner, "Corrected")
+        check(old["id"] == find(editor, "Unrelated bob")["id"], "fixture requires colliding comment IDs")
+        quote = (f'<blockquote data-tasktrace-reference="1" data-reference-id="r{"e" * 32}" '
+                 f'data-task-id="{owner.task_id}" data-date="{day}" data-comment-ids="{old["id"]},{latest["id"]}">'
+                 f'<p><strong>引用 {day} 的进展</strong> <a href="/tasks/{owner.task_id}#comment-{latest["id"]}">'
+                 f'查看原记录</a></p><div data-tasktrace-reference-content="1"><p>Corrected</p><p>{photo}</p></div></blockquote>')
+        save(owner, "quote", "2026-12-13", "<p>Review</p>" + quote)
+        exchange(*peers)
+
+        def verify(peer, label):
+            ids = sorted(find(peer, key)["id"] for key in ("Original", "Corrected"))
+            row = find(peer, label)
+            body = row["comment"]
+            attrs = (f'data-task-id="{peer.task_id}"', f'data-comment-ids="{ids[0]},{ids[1]}"',
+                     f'href="/tasks/{peer.task_id}#comment-{ids[-1]}"')
+            check(all(attr in body for attr in attrs), f"{peer.name}: expected {attrs} in {body}")
+            check(body.count('data-tasktrace-reference="1"') == 1 and body.count("Corrected") == 1,
+                  f"{peer.name}: missing or duplicated snapshot")
+            peer.check_image(body, image)
+            file, = peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]
+            check(peer.request("GET", f'/tasks/{peer.task_id}/attachments/{file["id"]}') == image,
+                  f"{peer.name}: imported an unrelated attachment")
+            return body
+
+        for peer in peers:
+            verify(peer, "Review")
+        prior = verify(editor, "Review")
+        snapshot, = re.findall(r"<blockquote .*?</blockquote>", prior, re.S)
+        save(editor, "again", "2026-12-13", "<p>Follow-up</p>" + snapshot, "quote", prior)
+        exchange(editor, reader, owner)
+        before = [{r["id"]: (r["comment"], r["updated"]) for r in peer.rows()} for peer in peers]
+        for peer in peers:
+            peer.stop()
+            peer.start()
+        exchange(*reversed(peers))
+        exchange(*peers)
+        for peer, saved in zip(peers, before):
+            verify(peer, "Review")
+            verify(peer, "Follow-up")
+            check(saved == {r["id"]: (r["comment"], r["updated"]) for r in peer.rows()},
+                  f"{peer.name}: repeated reference translation changed a comment")
+
+
+def test_shared_progress_deleted_reference(server):
+    """A peer first connecting after deletion must retain the quote without linking to a decoy."""
+    with clients(server, "bob", "carol") as peers:
+        owner, early, late = peers
+        png = pixel((10, 175, 80))
+        for peer in (early, late):
+            peer.post(progress(peer.name, "Unrelated local record"))
+        picture = owner.upload(png)
+        owner.post(progress(owner.name, "Source photo" + picture))
+        source, = owner.rows()
+        key = source["id"]
+        check(late.rows()[0]["id"] == key, "fixture must reuse the source ID")
+        ref = (f'<blockquote data-tasktrace-reference="1" data-reference-id="r{"f" * 32}" '
+               f'data-task-id="{owner.task_id}" data-date="2026-12-10" data-comment-ids="{key}">'
+               f'<p><strong>引用 2026-12-10 的进展</strong> <a href="/tasks/{owner.task_id}#comment-{key}">'
+               f'查看原记录</a></p><div data-tasktrace-reference-content="1"><p>Source photo</p><p>{picture}</p></div></blockquote>')
+        current = progress(owner.name, "Follow-up").replace("2026-12-10", "2026-12-11")
+        owner.post(current.replace("<!--tasktrace-team:", ref + "<!--tasktrace-team:"))
+        owner.sync()
+        early.sync()
+        owner.request("DELETE", f'{owner.comments}/{key}', previous=source["comment"], undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        owner.sync()
+        late.sync()
+        exchange(*peers)
+        late.stop()
+        late.start()
+        exchange(*reversed(peers))
+        for peer in peers:
+            rows = peer.rows()
+            row, = [row for row in rows if "Follow-up" in row["comment"]]
+            body = row["comment"]
+            check(not any("</h3><p>Source photo" in r["comment"] for r in rows), "deleted source resurrected")
+            check(body.count("Source photo") == 1, "quoted text lost after deletion")
+            peer.check_image(body, png)
+            md = peer.request("GET", f"/tasks/{peer.task_id}/markdown")
+            check(not md["warnings"] and md["markdown"].count(base64.b64encode(png).decode()) == 1,
+                  "export no longer contains the frozen image")
+            check('data-tasktrace-source-missing="1"' in body and 'data-comment-ids=""' in body,
+                  f"{peer.name}: missing source was not marked")
+            if peer is late:
+                live = {r["id"] for r in rows}
+                ids = {int(i) for values in re.findall('data-comment-ids="([0-9,]+)"', body) for i in values.split(",")}
+                check(not live.intersection(ids), "the reference points to unrelated local comments")
+                check(not re.search(r'href="/tasks/\d+#comment-\d+"', body), "missing source still has a clickable link")
+
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        exchange(*reversed(peers))
+        for peer in peers:
+            rows = peer.rows()
+            restored, = [r for r in rows if "</h3><p>Source photo" in r["comment"]]
+            follow, = [r for r in rows if "Follow-up" in r["comment"]]
+            link = f'/tasks/{peer.task_id}#comment-{restored["id"]}'
+            check(f'href="{link}"' in follow["comment"] and 'data-tasktrace-source-missing' not in follow["comment"],
+                  f"{peer.name}: undo did not restore the local reference")
+            peer.check_image(follow["comment"], png)
+
+
+def test_progress_multiple_removed_bases(server):
+    """Two offline contributors started from different subsequently removed versions."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, editor = peers
+
+        def find(peer, key):
+            row, = [r for r in peer.rows() if f"<p>{key}</p>" in r["comment"]]
+            return row["comment"]
+
+        def post(peer, day, key, parents="", previous="", status=201):
+            meta = {"id": key, "author": writer.name, "editor": peer.name}
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            attr = f' data-tasktrace-team-merged="{parents}"' if parents else ""
+            html = f"<h3{attr}>每日进展 · 2026-12-{day}</h3><p>{key}</p><!--tasktrace-team:{tag}-->"
+            before = find(peer, previous) if previous else previous
+            peer.request("POST", peer.comments, {"comment": html}, previous=before, status=status)
+
+        def remove(key):
+            row, = [r for r in owner.rows() if f"<p>{key}</p>" in r["comment"]]
+            owner.request("DELETE", f'{owner.comments}/{row["id"]}', previous=row["comment"])
+
+        def verify(expected):
+            for peer in peers:
+                text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+                visible = sorted(re.findall(r"rev-[a-z]+-\d+", text))
+                check(visible == sorted(expected), f"{peer.name}: missing or stale contribution {visible}")
+                rows = peer.rows()
+                archived = sorted(re.search(r"<p>(rev-[a-z]+-\d+)</p>", row["comment"])[1]
+                                  for row in rows if row.get("progress_archived"))
+                check(archived == ["rev-base-12", "rev-left-12", "rev-right-12"],
+                      f"{peer.name}: missing or incorrectly archived history {archived}")
+
+        # Older saves do not carry an empty-day origin. Carol now goes offline.
+        for day in (10, 11, 12):
+            post(writer, day, f"rev-base-{day}", previous=None)
+        exchange(*peers)
+        for day in (10, 11):
+            remove(f"rev-base-{day}")
+            post(owner, day, f"rev-next-{day}", previous=None)
+        post(owner, 12, "rev-left-12", "rev-base-12", "rev-base-12")
+        post(writer, 12, "rev-right-12", "rev-base-12", "rev-base-12")
+        exchange(owner, writer)
+        post(owner, 12, "rev-merged-12", "rev-base-12,rev-left-12,rev-right-12", "rev-right-12")
+        exchange(owner, writer)
+
+        # Bob also disconnects. Alice removes both versions and starts fresh on two days.
+        for key in ("rev-next-10", "rev-next-11", "rev-merged-12"):
+            remove(key)
+        for day in (11, 12):
+            post(owner, day, f"rev-fresh-{day}")
+        owner.sync()
+        for day in (10, 11):
+            post(writer, day, f"rev-writer-{day}", f"rev-next-{day}", f"rev-next-{day}")
+        for day in (10, 11, 12):
+            post(editor, day, f"rev-zeditor-{day}", f"rev-base-{day}", f"rev-base-{day}")
+        writer.sync()
+        editor.sync()
+        active = {
+            10: ["rev-writer-10", "rev-zeditor-10"],
+            11: ["rev-fresh-11", "rev-writer-11", "rev-zeditor-11"],
+            12: ["rev-fresh-12", "rev-zeditor-12"],
+        }
+        for order in (peers, tuple(reversed(peers))):
+            exchange(*order)
+            verify([key for heads in active.values() for key in heads])
+            editor.stop()
+            editor.start()
+
+        for day, heads in active.items():
+            primary = heads[-1]
+            incomplete = ",".join(key for key in heads if not key.startswith("rev-writer-") and key != "rev-fresh-12")
+            post(owner, day, f"rev-stale-{day}", incomplete, primary, 409)
+            post(writer, day, f"rev-complete-{day}", ",".join(heads), primary)
+        post(editor, 11, "rev-other-11", ",".join(active[11]), "rev-zeditor-11")
+        exchange(*reversed(peers))
+        verify(["rev-complete-10", "rev-complete-11", "rev-other-11", "rev-complete-12"])
+        post(owner, 11, "rev-incomplete-11", "rev-other-11", "rev-other-11", 409)
+        post(owner, 11, "rev-final-11", "rev-complete-11,rev-other-11", "rev-other-11")
+        for order in (peers, tuple(reversed(peers))):
+            exchange(*order)
+            verify(["rev-complete-10", "rev-final-11", "rev-complete-12"])
+
+
+def test_repeated_daily_edits(server):
+    """A second simultaneous edit starts from what both readers actually saw last time."""
+    with clients(server, "bob", "carol", "dave") as peers:
+        owner, writer, reviewer, observer = peers
+
+        def key(row):
+            tag = re.search(r"<!--tasktrace-team:([A-Za-z0-9_-]+)-->", row["comment"])[1]
+            return json.loads(base64.urlsafe_b64decode(tag + "==="))["id"]
+
+        def post(peer, label, words, parents=(), status=201):
+            rows = [row for row in peer.rows() if key(row) in parents]
+
+            def order(row):
+                return datetime.fromisoformat(row["created"].replace("Z", "+00:00")).timestamp(), key(row)
+
+            previous = max(rows, key=order)["comment"] if rows else ""
+            meta = {"id": label, "author": writer.name, "editor": peer.name}
+            marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{",".join(parents)}">每日进展 · 2026-12-16</h3>'
+            content = "".join(f"<p>{word}</p>" for word in words)
+            body = f"{heading}{content}<!--tasktrace-team:{marker}-->"
+            return peer.request("POST", peer.comments, {"comment": body}, previous=previous, status=status)
+
+        version = ["ALPHA0", "BRAVO0", "CHARLIE0"]
+        post(writer, "original", version)
+        exchange(*peers)
+        parents = ["original"]
+        for number in range(1, 4):
+            jobs = []
+            updated = []
+            for column, peer in enumerate((owner, writer, reviewer)):
+                words = version.copy()
+                words[column] = version[column][:-1] + str(number)
+                updated.append(words[column])
+                jobs.append((peer, f"round-{number}-{column}", words))
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                writes = [pool.submit(post, peer, label, words, parents) for peer, label, words in jobs]
+                for future in writes:
+                    future.result()
+            for peer in peers[number:] + peers[:number]:
+                peer.sync()
+            exchange(*reversed(peers))
+            observer.stop()
+            observer.start()
+            exchange(*peers)
+            version = updated
+            for peer in peers:
+                text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+                display = re.findall(r"(?:ALPHA|BRAVO|CHARLIE)\d+", text)
+                check(display == version, f"{peer.name}: round {number} duplicated previous edits {display}")
+                check(len(peer.rows()) == 1 + 3 * number, f"{peer.name}: history changed in round {number}")
+            parents = [job[1] for job in jobs]
+        post(reviewer, "reviewed", ["FINAL"], parents)
+        exchange(*peers)
+        for peer in peers:
+            text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            check(text.count("FINAL") == 1 and "ALPHA" not in text and "BRAVO" not in text and "CHARLIE" not in text,
+                  f"{peer.name}: a previous edit returned after review")
+
+
 def test_concurrent_daily_revisions(server):
     """Both editors started from one shared daily update before seeing each other."""
     with clients(server, "bob", "carol") as peers:
@@ -4643,6 +4917,10 @@ def main():
         test_item_multiple_decisions_while_offline,
         test_reattached_image,
         test_referenced_again,
+        test_shared_progress_references,
+        test_shared_progress_deleted_reference,
+        test_progress_multiple_removed_bases,
+        test_repeated_daily_edits,
         test_concurrent_daily_revisions,
         test_parallel_daily_paragraphs,
         test_overlapping_daily_edits,

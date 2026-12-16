@@ -123,7 +123,9 @@
 				>
 					<div class="reference-heading">
 						<strong>引用 {{ reference.date }} 的进展</strong>
+						<span v-if="reference.sourceMissing">原记录已不可用</span>
 						<a
+							v-else
 							:href="`/tasks/${reference.taskId}#comment-${Math.max(...reference.commentIds)}`"
 							target="_blank"
 							rel="noopener noreferrer"

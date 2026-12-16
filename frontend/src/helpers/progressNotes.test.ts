@@ -372,6 +372,174 @@ describe('offline revisions of the same shared progress', () => {
 
 	const paragraphs = (...lines: string[]) => lines.map(line => `<p>${line}</p>`).join('')
 
+	it.each([2, 3])('reconstructs a shared three-person baseline in round %s', rounds => {
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>old quote</p>'}])
+		const notes = [revision(1, 'base', paragraphs('A0', 'B0', 'C0'), '')]
+		const parents = ['base']
+		for (let round = 1; round <= rounds; round++) {
+			const keys = ['A', 'B', 'C'].map(letter => letter + round)
+			for (const [i, key] of keys.entries()) {
+				const lines = ['A', 'B', 'C'].map((letter, j) => letter + (i === j ? round : round - 1))
+				const body = paragraphs(...lines) + (round === 1 ? quote : '')
+				notes.push(revision(notes.length + 1, key, body, parents.join(',')))
+			}
+			parents.push(...keys)
+		}
+		const expected = paragraphs('A' + rounds, 'B' + rounds, 'C' + rounds)
+		const edit = mergedDay(notes.reverse(), day, 'alice')
+		expect(edit.html).toBe(expected)
+		expect(edit.teamId).toBe('C' + rounds)
+		expect(edit.siblings).toEqual(['A' + rounds, 'B' + rounds])
+		expect(edit.references).toEqual([])
+		expect(finalProgressNotes(notes).map(note => note.progress)).toEqual([expected])
+	})
+
+	it('rebuilds concurrent first saves in creation order before merging later edits', () => {
+		const origin = 'tasktrace-empty-day-v1'
+		const notes = [
+			revision(1, 'Z', paragraphs('A', 'B'), origin, '00.100'),
+			revision(2, 'A', paragraphs('C'), origin, '00.200'),
+			revision(3, 'left', paragraphs('X', 'B', 'C'), 'A,Z,' + origin),
+			revision(4, 'right', paragraphs('A', 'B', 'Y'), 'Z,A,' + origin),
+		]
+		const expected = paragraphs('X', 'B', 'Y')
+		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+	})
+
+	it('merges a newer group before applying the edit of an older offline device', () => {
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>live quote</p>'}])
+		const notes = [
+			revision(1, 'base', paragraphs('A0', 'B0', 'C0'), ''),
+			revision(2, 'L', paragraphs('A1', 'B0', 'C0')),
+			revision(3, 'R', paragraphs('A0', 'B1', 'C0')),
+			revision(4, 'U', paragraphs('A2', 'B1', 'C0'), 'base,L,R', '02.100'),
+			revision(5, 'W', paragraphs('A0', 'B0', 'C1'), 'base', '02.200'),
+			revision(6, 'V', paragraphs('A1', 'B2', 'C0') + quote, 'R,L', '02.300'),
+		]
+		const expected = paragraphs('A2', 'B2', 'C1')
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(expected)
+		expect(edit.teamId).toBe('V')
+		expect(edit.siblings).toEqual(['U', 'W'])
+		expect(edit.references).toHaveLength(1)
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected + quote)
+
+		const parents = 'base,L,R,U,W,V'
+		notes.push(revision(7, 'X', paragraphs('A3', 'B2', 'C1'), parents, '03.000'),
+			revision(8, 'Y', paragraphs('A2', 'B3', 'C1'), parents, '04.000'))
+		const next = paragraphs('A3', 'B3', 'C1')
+		expect(mergedDay(notes, day, 'alice')).toMatchObject({html: next, siblings: ['X'], references: []})
+		expect(finalProgressNotes(notes.reverse()).map(note => note.progress)).toEqual([next])
+	})
+
+	it.each(['removed1', 'removed2', 'tasktrace-empty-day-v1'])('reconstructs the visible pair despite a missing earlier origin %s', other => {
+		const notes = [
+			revision(1, 'A', paragraphs('A1'), 'removed1'),
+			revision(2, 'B', paragraphs('B1'), other),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs('A1', 'B1'))
+		const parents = [...new Set(['A', 'B', 'removed1', other])].join(',')
+		notes.push(revision(3, 'X', paragraphs('A2', 'B1'), parents),
+			revision(4, 'Y', paragraphs('A1', 'B2'), parents))
+		const expected = paragraphs('A2', 'B2')
+		expect(mergedDay(notes.reverse(), day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes).map(note => note.progress)).toEqual([expected])
+	})
+
+	it('reconstructs a connected pair when only some of its older parents survived', () => {
+		const notes = [
+			revision(1, 'base', paragraphs('stale'), ''),
+			revision(2, 'A', paragraphs('A1'), 'base,removed'),
+			revision(3, 'B', paragraphs('B1'), 'base,removed'),
+			revision(4, 'X', paragraphs('A2', 'B1'), 'A,B,base,removed'),
+			revision(5, 'Y', paragraphs('A1', 'B2'), 'A,B,base,removed'),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs('A2', 'B2'))
+	})
+
+	it('bounds repeated offline grouping across shared layers and keeps both live versions on exhaustion', () => {
+		const original = paragraphs('A', 'B', 'C')
+		const notes = [revision(1, 'base', original, '')]
+		let parents = 'base', subset = 'base'
+		// Each round shares two parents and a subgroup also saw the third.
+		for (let i = 0; i < 12; i++) {
+			notes.push(revision(3 * i + 2, 'a' + i, original, parents),
+				revision(3 * i + 3, 'b' + i, original, parents),
+				revision(3 * i + 4, 'c' + i, original, subset))
+			subset = 'a' + i + ',b' + i
+			parents = subset + ',c' + i
+		}
+		const left = paragraphs('X', 'B', 'C'), right = paragraphs('A', 'B', 'Y')
+		notes.push(revision(90, 'left', left, parents), revision(91, 'right', right, parents))
+		expect(mergedDay(notes, day, 'alice').html).toBe(left + right)
+	})
+
+	it('keeps current references when independent older groups have no remaining body text', () => {
+		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>live quote</p>'}])
+		const notes = [
+			revision(1, 'base', paragraphs('initial'), ''),
+			revision(2, 'newer', paragraphs('updated')),
+			revision(3, 'a', quote), revision(4, 'b', quote),
+			revision(5, 'c', quote, 'newer'), revision(6, 'd', quote, 'newer'),
+		]
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe('')
+		expect(edit.siblings).toEqual(['a', 'b', 'c'])
+		expect(edit.references).toHaveLength(1)
+		expect(finalProgressNotes(notes)[0].progress).toBe(quote)
+	})
+
+	it('keeps heads connected through a third writer, even when the bridge is visited last', () => {
+		const notes = [
+			revision(1, 'one', paragraphs('first'), ''),
+			revision(2, 'two', paragraphs('second'), ''),
+			revision(3, 'bridge', paragraphs('both'), 'one,two', '01.000'),
+			revision(4, 'left', paragraphs('left'), 'one', '02.000'),
+			revision(5, 'right', paragraphs('right'), 'two', '03.000'),
+			revision(6, 'legacy', paragraphs('old'), '', '00.000'),
+		]
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(paragraphs('both', 'left', 'right'))
+		expect(edit.siblings).toEqual(['bridge', 'left'])
+		expect(finalProgressNotes(notes)[0].progress).toBe(edit.html)
+	})
+
+	it('keeps independent edits of different deleted parents without borrowing an archived comparison body', () => {
+		const notes = [
+			{...revision(1, 'old', paragraphs('A', 'B'), ''), progress_archived: true},
+			revision(2, 'a', paragraphs('X', 'B'), 'removed-1'),
+			revision(3, 'b', paragraphs('A', 'Y'), 'removed-2'),
+			revision(4, 'c', paragraphs('archived edit'), 'old'),
+			revision(5, 'd', paragraphs('fresh'), 'tasktrace-empty-day-v1'),
+		]
+		const expected = paragraphs('X', 'B', 'A', 'Y', 'archived edit', 'fresh')
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(expected)
+		expect(edit.siblings).toEqual(['a', 'b', 'c'])
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+		expect(mergedDay(notes.slice(0, 3), day, 'alice').html).toBe(paragraphs('X', 'B', 'A', 'Y'))
+		expect(mergedDay([notes[0], notes[3], notes[4]], day, 'alice').html).toBe(paragraphs('archived edit', 'fresh'))
+	})
+
+	it.each(['cycle', 'too many layers', 'missing ancestor'])('falls back to whole versions for %s', scenario => {
+		const original = paragraphs('A', 'B', 'C')
+		const notes = [revision(1, 'base', original, scenario === 'cycle' ? 'loop' : '')]
+		let parents = 'base'
+		if (scenario === 'cycle') notes.push(revision(2, 'loop', original, 'loop2'), revision(3, 'loop2', original, 'loop'))
+		if (scenario === 'missing ancestor') parents = 'base,missing'
+		if (scenario === 'too many layers') {
+			for (let i = 0; i < 33; i++) {
+				notes.push(revision(2 * i + 2, 'a' + i, original, parents), revision(2 * i + 3, 'b' + i, original, parents))
+				parents = 'a' + i + ',b' + i
+			}
+		}
+		const left = paragraphs('X', 'B', 'C'), right = paragraphs('A', 'B', 'Y')
+		notes.push(revision(90, 'left', left, parents), revision(91, 'right', right, parents))
+		expect(mergedDay(notes, day, 'alice').html).toBe(left + right)
+		expect(finalProgressNotes(notes)[0].progress).toBe(left + right)
+	})
+
 	it.each([true, false])('retains an offline edit of a deleted parent alongside a fresh save, fresh latest = %s', freshLatest => {
 		const notes = [
 			revision(1, 'fresh', '<p>FIRST</p>', 'tasktrace-empty-day-v1', freshLatest ? '02.000' : '01.000'),

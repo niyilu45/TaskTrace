@@ -81,13 +81,14 @@ type TaskTraceTeamManifest struct {
 }
 
 type TaskTraceTeamComment struct {
-	Edits   taskTraceDiscussionEdits `json:"edits,omitempty"`
-	ID      string                   `json:"id"`
-	Body    string                   `json:"body"`
-	Author  string                   `json:"author"`
-	Created time.Time                `json:"created"`
-	Updated time.Time                `json:"updated"`
-	Deleted bool                     `json:"deleted,omitempty"`
+	References taskTraceReferenceTargets `json:"reference_targets,omitempty"`
+	Edits      taskTraceDiscussionEdits  `json:"edits,omitempty"`
+	ID         string                    `json:"id"`
+	Body       string                    `json:"body"`
+	Author     string                    `json:"author"`
+	Created    time.Time                 `json:"created"`
+	Updated    time.Time                 `json:"updated"`
+	Deleted    bool                      `json:"deleted,omitempty"`
 }
 
 type TaskTraceTeamAttachment struct {
@@ -1197,6 +1198,7 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 		}
 		shared := TaskTraceTeamTask{NodeID: node, ParentNode: parentNode, Title: task.Title, Description: task.Description, Owner: owner, Assignees: assignees, Done: task.Done, Status: task.Status, PercentDone: taskTraceCompletionPointer(task.PercentDone), Updated: task.Updated, Comments: []TaskTraceTeamComment{}, Attachments: attachments}
 		var outstandingID int64
+		localIDs := make([]int64, 0, len(comments))
 		for _, comment := range comments {
 			// Personal priority changes are local history, never team content.
 			if taskTraceOutstandingLocalActivity(comment.Comment) {
@@ -1218,8 +1220,10 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 				}
 				continue
 			}
+			localIDs = append(localIDs, comment.ID)
 			shared.Comments = append(shared.Comments, TaskTraceTeamComment{ID: id, Body: taskTraceTeamAddMarker(comment.Comment, id, author), Author: author, Created: comment.Created, Updated: comment.Updated})
 		}
+		taskTraceExportReferences(task.ID, shared.Comments, localIDs)
 		snapshot.Tasks = append(snapshot.Tasks, shared)
 	}
 	if err := taskTraceCollectItemRemovals(s, &snapshot); err != nil {
@@ -1555,6 +1559,13 @@ func taskTraceTeamCommentEventSupersedes(candidate, current TaskTraceTeamComment
 	if candidate.Deleted != current.Deleted {
 		return candidate.Deleted
 	}
+	// Prefer a mapped publication over its legacy copy at the same clock.
+	if mapped := candidate.References.mapped(); mapped != current.References.mapped() {
+		return mapped
+	}
+	if (len(candidate.References) > 0) != (len(current.References) > 0) {
+		return len(candidate.References) > 0
+	}
 	// Snapshot files are discovered through filesystem iteration, whose order is
 	// not a synchronization contract. Use a stable tie-breaker so two edits with
 	// SQLite's same-second timestamp cannot alternate between sync runs.
@@ -1602,6 +1613,7 @@ func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapsho
 			index, stillPresent := currentByID[old.ID]
 			if stillPresent {
 				task.Comments[index].Edits = old.Edits
+				task.Comments[index].keepReferenceTargets(old)
 			}
 			if old.Deleted {
 				if !stillPresent {
@@ -1634,6 +1646,7 @@ func taskTraceTeamReconcileCommentEvents(current, previous *TaskTraceTeamSnapsho
 				old.Edits = old.Edits.next(current.DeviceID)
 			}
 			old.Body = ""
+			old.References = nil
 			old.Deleted = true
 			old.Updated = taskTraceNextCommentTime(old.Updated, now)
 			task.Comments = append(task.Comments, old)
@@ -2426,6 +2439,7 @@ func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceT
 		}
 		body := taskTraceTeamAddMarker(shared.Body, shared.ID, shared.Author)
 		if existing := byID[shared.ID]; existing != nil {
+			body = shared.References.localBody(body, taskID, byID)
 			marker, marked := taskTraceTeamReadMarker(existing.Comment)
 			author := actor
 			if marked {
@@ -2437,6 +2451,7 @@ func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceT
 			if len(projection.replacements) > 0 {
 				current.Body = taskTraceTeamReplaceAttachments(current.Body, projection.replacements)
 			}
+			current.References = shared.References
 			candidate := shared
 			candidate.Body = body
 			if taskTraceTeamCommentEventSupersedes(candidate, current) {
@@ -2473,7 +2488,7 @@ func taskTraceTeamMergeComments(s *xorm.Session, a web.Auth, binding *TaskTraceT
 		}
 		byID[shared.ID] = comment
 	}
-	return nil
+	return taskTraceFinishReferenceLinks(s, taskID, byID, remote)
 }
 
 func taskTraceTeamTaskOrderKey(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask) string {
