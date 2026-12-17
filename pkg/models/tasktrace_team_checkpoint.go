@@ -46,6 +46,7 @@ type taskTraceNewChild struct {
 }
 
 type taskTraceTeamSyncJournal struct {
+	DeliveredNotices map[string]bool                   `json:"delivered_notices,omitempty"`
 	Introduced       []taskTraceNewChild               `json:"introduced,omitempty"`
 	PublishedHash    string                            `json:"published_hash,omitempty"`
 	ReconnectDeleted map[string][]TaskTraceTeamComment `json:"reconnect_deleted,omitempty"`
@@ -176,7 +177,13 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 		}
 	}
 	checkpoint := &TaskTraceTeamSyncCheckpoint{ID: id, Generation: uuid.NewString()}
-	journal = taskTraceTeamSyncJournal{ID: id, Generation: checkpoint.Generation, Before: *binding, Previous: previous}
+	// Outbox writes are independent of the SQLite transaction. Keep only
+	// an interrupted generation's receipts until its retry has committed.
+	var delivered map[string]bool
+	if recovered {
+		delivered = journal.DeliveredNotices
+	}
+	journal = taskTraceTeamSyncJournal{ID: id, Generation: checkpoint.Generation, Before: *binding, Previous: previous, DeliveredNotices: delivered}
 	journal.Before.PendingRootUID = ""
 	taskTraceDropPrunedCheckpointRows(pruned, &journal)
 	if err := taskTraceTeamWriteJSON(path, &journal); err != nil {
@@ -209,17 +216,13 @@ func (j *taskTraceTeamSyncJournal) verifyLegacyPublication(binding *TaskTraceTea
 	}
 }
 
-func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, final TaskTraceTeamSnapshot, excluded map[string]bool) error {
+func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, final TaskTraceTeamSnapshot, excluded map[string]bool, journal *taskTraceTeamSyncJournal) error {
 	generation, err := taskTraceTeamCheckpointGeneration(binding)
 	if err != nil {
 		return err
 	}
 	checkpoint.Generation = generation
 	path := taskTraceTeamJournalPath(checkpoint.ID)
-	var journal taskTraceTeamSyncJournal
-	if err := taskTraceTeamReadJSON(path, &journal); err != nil {
-		return err
-	}
 	journal.Generation = checkpoint.Generation
 	journal.PublishedHash = binding.LastSnapshotHash
 	journal.ReconnectDeleted = taskTraceReconnectDeleted(final, excluded)
@@ -228,7 +231,7 @@ func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheck
 			delete(journal.ReconnectDeleted, node)
 		}
 	}
-	if err := taskTraceTeamWriteJSON(path, &journal); err != nil {
+	if err := taskTraceTeamWriteJSON(path, journal); err != nil {
 		return err
 	}
 	var committed TaskTraceTeamSyncCheckpoint

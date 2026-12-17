@@ -125,7 +125,7 @@ describe('independent choices for an outstanding item', () => {
 		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务乙')
 	})
 
-	it('stays on the item but drops choices if an original image changes behind the same preview', async () => {
+	it('drops the changed field even if the original image changes behind the same preview', async () => {
 		await choose('content', 1)
 		await choose('note', 2)
 		mocks.store.refresh.mockImplementationOnce(async () => {
@@ -135,7 +135,9 @@ describe('independent choices for an outstanding item', () => {
 		})
 		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
 		expect(wrapper!.get('.conflict-context h3').text()).toContain('审核')
-		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('[data-field="content"] input:checked').attributes('value')).toBe('1')
+		expect(wrapper!.find('[data-field="note"] input:checked').exists()).toBe(false)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
 		expect(wrapper!.text()).toContain('重新')
 		expect(mocks.store.resolve).not.toHaveBeenCalled()
 	})
@@ -149,6 +151,40 @@ describe('independent choices for an outstanding item', () => {
 		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
 		expect(mocks.store.resolve).not.toHaveBeenCalled()
 		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+	})
+
+	it('keeps only the unchanged field after a 409 and submits the newly reviewed version once', async () => {
+		await choose('content', 0)
+		await choose('note', 2)
+		const next = updatedProgress()
+		next.options[1].value = next.options[1].value!.replace('attachment:b', 'attachment:c')
+		next.options[1].preview = next.options[1].preview!.replace('attachments/2', 'attachments/3')
+		mocks.store.resolve.mockRejectedValueOnce({response: {status: 409}})
+		mocks.store.sync.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [second, next]
+			return {}
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledOnce()
+		expect(wrapper!.get('[data-field="content"] input:checked').attributes('value')).toBe('0')
+		expect(wrapper!.get('[data-field="note"]').html()).toContain('/attachments/3')
+		expect(wrapper!.find('[data-field="note"] input:checked').exists()).toBe(false)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+		await choose('note', 1)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledTimes(2)
+		expect(mocks.store.resolve).toHaveBeenLastCalledWith('share', [{conflict_id: 'updated', value: '', item_choices: {content: 0, note: 1}}])
+	})
+
+	it('does not guess a field index after an author reorder', async () => {
+		await choose('content', 1)
+		await choose('note', 2)
+		const next = updatedProgress()
+		next.options.reverse()
+		mocks.store.status.conflicts = [second, next]
+		await nextTick()
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
 	})
 
 	it('discards all selections after a 409, even if sync returns the same id', async () => {
@@ -200,6 +236,31 @@ describe('resolve one conflict at a time', () => {
 		expect(mocks.store.resolve).not.toHaveBeenCalled()
 		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务乙')
 	})
+	it.each(['refresh', '409'])('follows an updated title through a list reorder on %s without reusing the old option', async source => {
+		const title = {...first, node_id: 'alpha', task_id: 5}
+		const revised = {...title, id: 'new-id', options: [{author: 'Alice', value: '成员再次更新的任务名'}]}
+		mocks.store.status.conflicts = [title, second]
+		await nextTick()
+		await choose('whole', 1)
+		if (source === '409') {
+			mocks.store.resolve.mockRejectedValueOnce({status: 409, code: 4099})
+			mocks.store.sync.mockImplementationOnce(async () => {
+				mocks.store.status.conflicts = [second, revised]
+				return {}
+			})
+			await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+			expect(mocks.store.resolve).toHaveBeenCalledOnce()
+		} else {
+			mocks.store.status.conflicts = [second, revised]
+			await nextTick()
+			expect(mocks.store.resolve).not.toHaveBeenCalled()
+		}
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务甲')
+		expect(wrapper!.get('.conflict-review').text()).toContain('成员再次更新的任务名')
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
 	it('syncs after a remote change and never submits the old selection twice', async () => {
 		mocks.store.resolve.mockRejectedValueOnce({status: 409, code: 4099})
 		mocks.store.sync.mockImplementationOnce(async () => {

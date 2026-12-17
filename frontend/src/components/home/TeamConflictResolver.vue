@@ -185,7 +185,7 @@
 </template>
 
 <script setup lang="ts">
-import {computed, ref, watch} from 'vue'
+import {computed, nextTick, ref, watch} from 'vue'
 import equal from 'fast-deep-equal'
 import Modal from '@/components/misc/Modal.vue'
 import XButton from '@/components/input/Button.vue'
@@ -193,7 +193,8 @@ import ReadonlyRichText from '@/components/tasks/partials/ReadonlyRichText.vue'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import {getErrorText} from '@/message'
 import {taskSaveStatus} from '@/helpers/taskSave'
-import {changedText, conflictFieldLabel, conflictChoices, conflictItemKey, conflictReview, type ConflictDetail} from '@/helpers/teamConflictDiff'
+import type {TaskTraceTeamConflict} from '@/client/generated'
+import {changedText, conflictFieldLabel, conflictChoices, conflictReview, type ConflictDetail} from '@/helpers/teamConflictDiff'
 
 defineEmits<{close: []}>()
 const teamStore = useTasktraceTeamStore()
@@ -217,19 +218,48 @@ const saving = ref(false)
 const saveError = ref('')
 const resultMessage = ref('')
 const resolvedCount = ref(0)
-watch(() => conflicts.value.map(item => ({id: item.id, key: conflictItemKey(item)})), (items, previous) => {
+
+// A conflict ID includes the options and can change on every edit. Track the
+// same field across refreshes, even for whole versions that must be reselected.
+function targetKey(item: TaskTraceTeamConflict) {
+	if (!item.share_id || !item.node_id || !item.task_id || !item.field) return
+	return JSON.stringify([item.share_id, item.node_id, item.task_id, item.field])
+}
+
+watch(() => conflicts.value.map(item => ({id: item.id, key: targetKey(item)})), (items, previous) => {
 	if (items.some(item => item.id === activeId.value)) return
 	const index = Math.max(0, previous?.findIndex(item => item.id === activeId.value) ?? 0)
 	const key = previous?.[index]?.key
-	const matches = key ? items.filter(item => item.key === key) : []
+	const matches = key && previous?.filter(item => item.key === key).length === 1 ? items.filter(item => item.key === key) : []
 	activeId.value = (matches.length === 1 ? matches[0] : items[Math.min(index, items.length - 1)])?.id || ''
 }, {immediate: true})
+
+type Review = ReturnType<typeof conflictReview>
+function unchangedChoices(previous: Review, current: Review, selections: Record<string, number>) {
+	const {fields, values} = current
+	const before = previous.values
+	// Only a unique, multi-field item has a key and canonical field values.
+	// Keep an index only if its entire column, including the base and author
+	// order, is unchanged. A 409 without a visible difference needs a fresh review.
+	if (!current.key || current.key !== previous.key || !fields || !values || !before ||
+		!equal(fields, previous.fields) || !equal(current.authors, previous.authors) || equal(values, before)) return {}
+
+	const retained: Record<string, number> = {}
+	for (const [fieldIndex, field] of fields.entries()) {
+		const choice = selections[field]
+		if (choice !== undefined && values.every((row, i) => equal(row?.[fieldIndex], before[i]?.[fieldIndex]))) {
+			retained[field] = choice
+		}
+	}
+	return retained
+}
+
 const review = computed(() => conflictReview(active.value, conflicts.value))
 watch(review, (current, previous) => {
 	if (equal(current, previous)) return
 	const sameItem = (current.key && current.key === previous.key) || (current.id && current.id === previous.id)
 	if (sameItem && Object.keys(selected.value).length) resultMessage.value = '版本内容已变化，请重新核对并选择。'
-	selected.value = {}
+	selected.value = unchangedChoices(previous, current, selected.value)
 	saveError.value = ''
 })
 function displayAuthors(names: string) {
@@ -250,10 +280,11 @@ function skip() {
 async function save() {
 	const conflict = active.value, version = resolution.value
 	if (!conflict?.id || !conflict.share_id || !version || saving.value) return
+	const reviewed = review.value
+	const submitted = {...selected.value}
 	saving.value = true
 	saveError.value = ''
 	try {
-		const reviewed = review.value
 		await teamStore.refresh(true)
 		const current = active.value
 		if (!current?.id || !equal(reviewed, review.value) || !equal(version, resolution.value)) {
@@ -280,6 +311,8 @@ async function save() {
 				resultMessage.value = ''
 				saveError.value = '未提交原选择，请重新同步。' + failure
 			} else {
+				await nextTick()
+				selected.value = unchangedChoices(reviewed, review.value, submitted)
 				resultMessage.value = '协作内容已更新，未提交原选择。请核对剩余冲突。'
 			}
 		} catch (syncError) {

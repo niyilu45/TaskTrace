@@ -56,6 +56,39 @@ func TestTaskTraceDailyPartialOverlaps(t *testing.T) {
 		[]string{strings.Replace(spaced, "A", "X", 1), strings.Replace(spaced, "C", "Y", 1)}))
 }
 
+func TestTaskTraceDailyInlineBoundaries(t *testing.T) {
+	const pic = `<img src="/api/v2/tasks/4/attachments/18"/>`
+	const other = `<img src="/api/v2/tasks/4/attachments/19"/>`
+	for _, test := range []struct {
+		name, base, first, second, want string
+	}{
+		{"lines", "A<br/>B", "X<br/>B", "A<br/>Y", "X<br/>Y"},
+		{"blank and escaping", "A<br/><br/>B", " X &amp; Y <br/><br/>B", "A<br/><br/>Z", " X &amp; Y <br/><br/>Z"},
+		{"caption and deletion", "A" + pic, "X" + pic, "A", "X"},
+		{"two sides", "A" + pic + "B", "X" + pic + "B", "A" + pic + "Y", "X" + pic + "Y"},
+		{"append photo", "A" + pic, "X" + pic, "A" + pic + other, "X" + pic + other},
+		{"competing line", "A<br/>B", "X<br/>B", "Y<br/>B", ""},
+		{"competing image", "A" + pic, "A" + other, "A", ""},
+		{"moved line", "A<br/>B", "B<br/>A", "X<br/>B", ""},
+		{"moved photo", pic + other + "A", other + "A" + pic, pic + other + "X", ""},
+		{"changed structure", "A<br/>B", "X<br/>B", "A<br/>B<br/>C", ""},
+		{"formatting", "A<br/>B", "<em>X</em><br/>B", "A<br/>Y", ""},
+		{"clear both", "A<br/>B", "<br/>B", "A<br/>", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := func(s string) string { return "<p>" + s + "</p>" }
+			for _, pair := range [][]string{{p(test.first), p(test.second)}, {p(test.second), p(test.first)}} {
+				want := p(test.want)
+				if test.want == "" {
+					want = pair[0] + pair[1]
+				}
+				require.Equal(t, taskTraceMarkdownDistinctImages(want), taskTraceMarkdownBranchBody(p(test.base), pair))
+				require.Equal(t, want, taskTraceCombineDiscussion(p(test.base), pair))
+			}
+		})
+	}
+}
+
 func TestTaskTraceDailyInlinePictures(t *testing.T) {
 	const first = `<img src="/api/v2/tasks/4/attachments/18"/>`
 	const second = `<img src="/api/v2/tasks/4/attachments/19"/>`

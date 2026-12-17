@@ -3369,9 +3369,6 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if deferredNodes > 0 {
 		binding.LastError += fmt.Sprintf("有 %d 个子任务在本机超过 %d 层，暂未导入。请调整父任务位置后重新同步。", deferredNodes, MaxTaskHierarchyDepth) //nolint:gosmopolitan // Local sync status.
 	}
-	if localChanged || len(binding.PendingNotices) != 0 {
-		taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, actor, previousLocal, local, suspended)
-	}
 	// Rebuild after merging. The next sync must compare against the state the user
 	// now sees, otherwise a collaborator's imported change is reported as our own.
 	final, err := taskTraceTeamBuildSnapshot(s, binding, actor, state.DeviceID)
@@ -3398,14 +3395,27 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := taskTraceTeamWriteSnapshot(binding, final); err != nil {
 		return err
 	}
-	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(final)
 	if err := removed.prunePublished(s, state, binding, final, retainPending); err != nil {
 		return err
 	}
 	if err := taskTraceFinishItemMoves(s, moves, excluded); err != nil {
 		return err
 	}
-	return taskTraceTeamFinishSync(s, checkpoint, binding, final, excluded)
+	// Publish only after all task and attachment writes succeeded, immediately
+	// before persisting delivery receipts in the existing recovery journal.
+	var journal taskTraceTeamSyncJournal
+	if err := taskTraceTeamReadJSON(taskTraceTeamJournalPath(checkpoint.ID), &journal); err != nil {
+		return err
+	}
+	if localChanged || len(binding.PendingNotices) != 0 {
+		journal.DeliveredNotices = taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, actor, previousLocal, local, suspended, journal.DeliveredNotices)
+		// A recovered child is already part of the published baseline. Its
+		// first comments will not appear in the diff again, so retain the
+		// actual failed recipients independently of the database rollback.
+		journal.Before.PendingNotices = binding.PendingNotices
+	}
+	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(final)
+	return taskTraceTeamFinishSync(s, checkpoint, binding, final, excluded, &journal)
 }
 
 func taskTraceTeamUpdateMembersLocked(s *xorm.Session, a web.Auth, state taskTraceTeamState, binding *TaskTraceTeamBinding, requested []string, actor string) (*TaskTraceTeamStatus, error) {
@@ -4022,7 +4032,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceTeamWriteSnapshot(binding, snapshot); err != nil {
 		return nil, err
 	}
-	taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, previous, snapshot, nil)
+	taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, previous, snapshot, nil, nil)
 	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(snapshot)
 	if err := taskTraceTeamSaveState(state); err != nil {
 		return nil, err

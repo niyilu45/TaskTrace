@@ -157,6 +157,14 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 		if !slices.Contains(fields, name) {
 			continue
 		}
+		if part == itemNote {
+			note, ok := taskTraceReapplyNoteChoice(before, after, selected.fields[part])
+			if !ok {
+				return "", false
+			}
+			merged.fields[part] = note
+			continue
+		}
 		for i, version := range before {
 			if version.fields[part] != after[i].fields[part] || (part == itemCompletion && version.completedAt != after[i].completedAt) {
 				return "", false
@@ -165,4 +173,31 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 		merged.copyField(part, selected)
 	}
 	return merged.render(), true
+}
+
+// An independent picture or caption can change every alternative while
+// the reviewer is deciding. Require exactly the same edit to apply in both
+// directions to every version. A withdrawn, replaced or ambiguous choice
+// must still be reviewed. Always return the current, authorized version.
+func taskTraceReapplyNoteChoice(before, after []teamItemParts, selected string) (string, bool) {
+	oldBase, newBase := before[0].fields[itemNote], after[0].fields[itemNote]
+	replays := func(from, to, current, want string) bool {
+		if from == to {
+			return current == want
+		}
+		plan, ok := taskTracePlanItemNote(current, []taskTraceParagraphEdit{{from, to}})
+		return ok && !plan.disputed && plan.base == want
+	}
+	var revised string
+	found := false
+	for i, version := range before {
+		old, fresh := version.fields[itemNote], after[i].fields[itemNote]
+		if i != 0 && (!replays(oldBase, newBase, old, fresh) || !replays(newBase, oldBase, fresh, old)) {
+			return "", false
+		}
+		if old == selected {
+			revised, found = fresh, true
+		}
+	}
+	return revised, found
 }

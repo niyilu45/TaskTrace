@@ -231,7 +231,11 @@ func taskTraceNotePictureChoice(layout map[string][]string, shared string, chang
 		independent = append(independent, taskTraceParagraphEdit{before, after})
 	}
 	if !paired {
-		return taskTraceMergeNoteRun(layout[shared][slot], independent)
+		gallery, ok := taskTraceMergeNoteRun(layout[shared][slot], independent)
+		if !ok && len(independent) > 1 {
+			taskTraceProjectNoteRun(layout, shared, changes, slot)
+		}
+		return gallery, ok
 	}
 	if len(independent) == 0 {
 		return "", false
@@ -241,7 +245,7 @@ func taskTraceNotePictureChoice(layout map[string][]string, shared string, chang
 	// change cannot be applied everywhere, leave the original choices intact.
 	updated := make(map[string]string, len(layout))
 	for body, slots := range layout {
-		pictures, ok := taskTraceMergeGallery(slots[slot], independent)
+		pictures, ok := taskTraceMergeNoteRun(slots[slot], independent)
 		if !ok {
 			return "", false
 		}
@@ -253,27 +257,48 @@ func taskTraceNotePictureChoice(layout map[string][]string, shared string, chang
 	return "", false
 }
 
-// When the last image was removed, the surrounding paragraph still exists.
-// Anchor the gallery to its left edge so the block merger can distinguish an
-// appended picture from a competing replacement of the deleted one.
+// Plan around a stable left edge so removing the last picture still
+// leaves a paragraph. The original edits may be replayed on several choices.
+const taskTraceNoteAnchor = "<p></p>"
+
 func taskTraceMergeNoteRun(shared string, edits []taskTraceParagraphEdit) (string, bool) {
 	if gallery, ok := taskTraceMergeGallery(shared, edits); ok {
 		return gallery, true
 	}
-	const left = "<p></p>"
-	missing := shared == ""
+	anchored := make([]taskTraceParagraphEdit, len(edits))
 	for i, edit := range edits {
-		missing = missing || edit.after == ""
-		edits[i] = taskTraceParagraphEdit{left + edit.before, left + edit.after}
+		anchored[i] = taskTraceParagraphEdit{taskTraceNoteAnchor + edit.before, taskTraceNoteAnchor + edit.after}
 	}
-	if !missing {
-		return "", false
-	}
-	joined, ok := taskTraceMergeParagraphs(left+shared, edits)
+	joined, ok := taskTraceMergeParagraphs(taskTraceNoteAnchor+shared, anchored)
 	if !ok {
 		return "", false
 	}
-	return strings.CutPrefix(joined, left)
+	return strings.CutPrefix(joined, taskTraceNoteAnchor)
+}
+
+// A conflict over one picture is not a conflict over its neighbors.
+// Project independent additions/removals onto both replacements. Leave
+// ambiguous positions and competing edits to the same picture for review.
+func taskTraceProjectNoteRun(layout map[string][]string, shared string, changes []taskTraceParagraphEdit, slot int) {
+	edits := make([]taskTraceParagraphEdit, len(changes))
+	for i, change := range changes {
+		before, after := layout[change.before][slot], layout[change.after][slot]
+		edits[i] = taskTraceParagraphEdit{taskTraceNoteAnchor + before, taskTraceNoteAnchor + after}
+	}
+	plan, ok := taskTracePlanParagraphs(taskTraceNoteAnchor+layout[shared][slot], edits)
+	if !ok || !plan.disputed {
+		return
+	}
+	updated := map[string]string{shared: plan.base}
+	for i, change := range changes {
+		if published, exists := updated[change.after]; exists && published != plan.choices[i] {
+			return
+		}
+		updated[change.after] = plan.choices[i]
+	}
+	for body, pictures := range updated {
+		layout[body][slot] = strings.TrimPrefix(pictures, taskTraceNoteAnchor)
+	}
 }
 
 // A late writer may see a single published caption with pictures from
@@ -306,7 +331,7 @@ func taskTraceNoteHistory(snapshots []TaskTraceTeamSnapshot, node, item string) 
 // Reconstruct an independent addition only when the originating edits
 // explain every published picture. Never copy HTML from history: the live
 // paragraph determines the pictures, their attributes and their order.
-func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before string, shared []string) string {
+func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before string, shared []string) (string, bool) {
 	const (
 		separate = 1
 		paired   = 2
@@ -338,7 +363,7 @@ func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before s
 	hasPair := false
 	blocks, ok := taskTraceDiscussionBlocks(shared[1])
 	if !ok {
-		return ""
+		return "", false
 	}
 	for _, block := range blocks {
 		switch sources[taskTracePictureSource(block)] {
@@ -347,13 +372,10 @@ func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before s
 		case paired:
 			hasPair = true
 		default:
-			return "" // Unknown or reused in two different revisions.
+			return "", false // Unknown or reused in two different revisions.
 		}
 	}
-	if !hasPair {
-		return ""
-	}
-	return extra.String()
+	return extra.String(), hasPair
 }
 
 func taskTraceSamePictureEdge(parts, shared []string) bool {
@@ -361,7 +383,7 @@ func taskTraceSamePictureEdge(parts, shared []string) bool {
 }
 
 func taskTraceKeepPublishedPictures(plan *taskTraceParagraphPlan, snapshots []TaskTraceTeamSnapshot, node, field string, changes []taskTraceParagraphEdit) {
-	if !plan.disputed || len(changes) == 0 || strings.Count(plan.base, "<img ") < 2 {
+	if !plan.disputed || len(changes) == 0 || len(plan.choices) != len(changes) || !strings.Contains(plan.base, "<img ") {
 		return
 	}
 	shared := taskTraceNoteSlots(plan.base)
@@ -369,19 +391,36 @@ func taskTraceKeepPublishedPictures(plan *taskTraceParagraphPlan, snapshots []Ta
 	if len(shared) != 3 || len(before) != 1 || (shared[0] != "" && shared[2] != "") || shared[0]+shared[2] == before[0] {
 		return
 	}
-	for _, change := range changes {
+	competingPictures := false
+	captionOnly := make([]bool, len(changes))
+	for i, change := range changes {
 		if change.before != changes[0].before {
 			return // No common original caption.
 		}
+		parts := taskTraceNoteSlots(change.after)
+		captionOnly[i] = len(parts) == 1
+		if taskTraceSamePictureEdge(parts, shared) && parts[1] != shared[1] {
+			caption := parts[0] + parts[2]
+			competingPictures = competingPictures || (caption != before[0] && caption != shared[0]+shared[2])
+		}
+	}
+	if !competingPictures && strings.Count(plan.base, "<img ") < 2 {
+		return
 	}
 	events := taskTraceNoteHistory(snapshots, node, strings.TrimPrefix(field, "outstanding:"))
-	extra := taskTracePublishedPictures(events, before[0], shared)
-	if extra == "" {
+	extra, known := taskTracePublishedPictures(events, before[0], shared)
+	if !known {
 		return
 	}
 	for i, choice := range plan.choices {
 		parts := taskTraceNoteSlots(choice)
 		if !taskTraceSamePictureEdge(parts, shared) {
+			continue
+		}
+		// A late caption-only alternative must not silently inherit the
+		// picture bound to the published caption. Keep stand-alone additions.
+		if competingPictures && parts[1] == shared[1] && captionOnly[i] {
+			plan.choices[i] = "<p>" + parts[0] + extra + parts[2] + "</p>"
 			continue
 		}
 		if pictures, ok := taskTraceMergeGallery(parts[1], []taskTraceParagraphEdit{{after: extra}}); ok {

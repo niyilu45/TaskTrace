@@ -4377,6 +4377,277 @@ def test_notice_concurrent_actions(server):
             member.request("POST", actions + "read", {"ids": [late]})
 
 
+def test_concurrent_daily_inline_changes(server):
+    """Edit the same author's paragraph from two PCs before either sees the other."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, _ = peers
+        original = pixel((27, 16, 97))
+        added = pixel((131, 67, 244))
+        first = writer.upload(original)
+        cases = [
+            ("Head<br>First<br>Last<br>Tail", "First", "Open", "Last", "Close", "Head  \nOpen  \nClose  \nTail"),
+            ("A<br><br>B", "A", "Left", "B", "Right", "Left\n\nRight"),
+            ("Title@pic", "Title", "New title", "@pic", "", "New title"),
+            ("Start@picEnd", "Start", "Begin", "End", "Finish", "Begin@picFinish"),
+            ("Caption@pic", "Caption", "Corrected", "@pic", "@pic@extra", "Corrected@pic@extra"),
+        ]
+
+        def save(peer, day, body, key, parent="", previous=""):
+            meta = {"id": key, "author": writer.name, "editor": peer.name}
+            marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            text = (f'<h3 data-tasktrace-team-merged="{parent}">每日进展 · 2026-12-{day:02}</h3>'
+                    f'<p>{body}</p><!--tasktrace-team:{marker}-->')
+            peer.request("POST", peer.comments, {"comment": text}, previous=previous)
+
+        for day, (base, *_) in enumerate(cases, 1):
+            save(writer, day, base.replace("@pic", first), f"base-{day}")
+        exchange(*peers)
+        for peer, field in ((owner, 1), (writer, 3)):
+            originals = peer.history()
+            image = re.search("<img[^>]+>", "".join(originals))[0]
+            extra = writer.upload(added) if peer is writer else ""
+            for day, case in enumerate(cases, 1):
+                body = case[0].replace(case[field], case[field + 1]).replace("@pic", image).replace("@extra", extra)
+                previous, = [text for text in originals if f"2026-12-{day:02}" in text]
+                save(peer, day, body, f"edit-{field}-{day}", f"base-{day}", previous)
+
+        def verify():
+            for peer in peers:
+                check(len(peer.rows()) == len(cases) * 3, f"{peer.name}: branch history changed")
+                md = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+                for raw, tag in ((original, "@pic"), (added, "@extra")):
+                    md = md.replace("![](data:image/png;base64," + base64.b64encode(raw).decode() + ")", tag)
+                for day, case in enumerate(cases, 1):
+                    heading = f"2026-12-{day:02} · {writer.name}**"
+                    check(md.count(heading) == 1, f"{peer.name}: duplicate or missing progress on day {day}")
+                    section = md.split(heading)[1].split("**2026-12-")[0].split("## Child")[0].strip()
+                    check(section == case[-1], f"{peer.name}: day {day} merged incorrectly: {section[:120]!r}")
+
+        exchange(*peers)
+        verify()
+        owner.stop()
+        owner.start()
+        exchange(*reversed(peers))
+        verify()
+
+
+def test_note_changes_during_review(server):
+    """Keep late, independent edits while deciding between competing pictures."""
+    images = {k: pixel((30 + i * 25, 145, 86)) for i, k in enumerate("ABCZX")}
+    hashes = {hashlib.sha256(v).hexdigest(): k for k, v in images.items()}
+    # Initial, Alice, Bob, Carol (after review starts), result choosing Bob.
+    cases = {
+        "paired-delete": ("MemoZ", "LeftZA", "RightZB", "Memo", "RightB"),
+        "other-delete": ("MemoZX", "MemoAX", "MemoBX", "MemoZ", "MemoB"),
+        "other-add": ("MemoZ", "MemoA", "MemoB", "MemoZC", "MemoBC"),
+        "caption": ("MemoZ", "MemoA", "MemoB", "NewZ", "NewB"),
+        "paired-add": ("Memo", "LeftA", "RightB", "MemoC", "RightBC"),
+    }
+
+    def draft(tags, version):
+        def render(text):
+            return "".join(tags.get(ch, ch) for ch in text)
+        rows = [item(key, key, render(versions[version])) for key, versions in cases.items()]
+        # C is already downloaded on every device and does not require a sync before resolving.
+        return checklist(*rows, item("keep", "Keep" + tags["C"]))
+
+    with clients(server, "bob", "carol", "eve") as peers:
+        owner, writer, late, reviewer = peers
+        owner.post(draft({k: owner.upload(images[k]) for k in "ZXC"}, 0))
+        exchange(*peers)
+        for index, member in enumerate((owner, writer, late), 1):
+            original = member.current_list()["comment"]
+            tags = {}
+            for tag in re.findall(r"<img\b[^>]*>", original):
+                path = re.search(r"/api/v[12](/tasks/\d+/attachments/\d+)", tag)[1]
+                tags[hashes[hashlib.sha256(member.request("GET", path)).hexdigest()]] = tag
+            if index < 3:
+                key = "AB"[index - 1]
+                tags[key] = member.upload(images[key])
+            else:
+                conflicts = reviewer.sync(conflicts=len(cases))["conflicts"]
+            member.replace_list(original, draft(tags, index))
+            member.sync(conflicts=0 if index == 1 else len(cases))
+        choices = []
+        for conflict in conflicts:
+            selected, = [o["value"] for o in conflict["options"] if o["author"] == writer.name]
+            choices.append(dict(conflict_id=conflict["id"], value=selected))
+        result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+        check(not result["conflicts"], "independent edits created another dispute")
+        reviewer.stop()
+        reviewer.start()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                for key, versions in cases.items():
+                    note, = re.findall(f'<li [^>]*data-id="{key}"[^>]*>.*?<aside[^>]*><p>(.*?)</p></aside>', html)
+                    paths = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", note)
+                    actual = re.sub(r"<[^>]*>", "", note)
+                    for path in paths:
+                        actual += hashes[hashlib.sha256(peer.request("GET", path)).hexdigest()]
+                    check(actual == versions[-1], f"{peer.name}: {key} expected {versions[-1]}, got {actual}")
+
+
+def test_note_changed_dispute(server):
+    """A third replacement or deletion must remain its own unmixed alternative."""
+    images = {k: pixel((30 + i * 25, 145, 86)) for i, k in enumerate("ABCZX")}
+    with clients(server, "bob", "carol", "eve") as peers:
+        owner, writer, late, reviewer = peers
+        owner.post(checklist(item("replace", "replace", "Memo" + owner.upload(images["Z"])),
+                             item("paired", "paired", "Memo")))
+        exchange(*peers)
+        for peer, caption, photo in ((owner, "Left", "A"), (writer, "Right", "B"), (late, "Third", None)):
+            if peer is late:
+                choices = []
+                for conflict in reviewer.sync(conflicts=2)["conflicts"]:
+                    option, = [o for o in conflict["options"] if o["author"] == writer.name]
+                    choices.append(dict(conflict_id=conflict["id"], value=option["value"]))
+            original = peer.current_list()["comment"]
+            image = peer.upload(images[photo]) if photo else ""
+            peer.replace_list(original, checklist(item("replace", "replace", "Memo" + image),
+                                                  item("paired", "paired", caption + image)))
+            peer.sync(conflicts=0 if peer is owner else 2)
+        for choice in choices:
+            stale = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]), status=409)
+            check(stale["code"] == 4099, "changed dispute must be reviewed")
+        for conflict in reviewer.sync(conflicts=2)["conflicts"]:
+            options = conflict["options"]
+            check(len(options) == 3, "third writer must be an explicit choice")
+            late_option, = [o for o in options if o["author"] == late.name]
+            check("<img " not in late_option["value"], "a rejected picture appeared on the third choice")
+
+
+def test_notice_interrupted_delivery(server):
+    """A writer rollback cannot redeliver cleared messages to another copy of the recipient."""
+    with clients(server, "bob", "carol") as (owner, first, writer):
+        other = Peer(server, first.root / "second-device", first.name)
+        try:
+            other.start()
+            other.project = other.request("POST", "/projects", {"title": "Second"})["id"]
+            other.import_from(owner)
+            other.sync()
+            check(first.state["device_id"] != other.state["device_id"], "test needs independent receivers")
+            inbox = owner.folder / "notifications"
+            blocked = inbox / owner.name
+            blocked.parent.mkdir(parents=True, exist_ok=True)
+            blocked.write_text("temporary outage at just one recipient", encoding="utf8")
+            writer.post("<p>Initial discussion</p>")
+            writer.post(progress(writer.name, "Initial report"))
+            child = writer.task("New child", writer.task_id)
+            writer.request("POST", f"/tasks/{child}/comments", {"comment": progress(writer.name, "First child report")})
+            # Windows permits reading the old state but prevents replacing its file.
+            with (writer.data / "team-sync.json").open("rb"):
+                writer.request("POST", SYNC, status=500)
+            delivered = {n["id"] for n in first.sync()["notifications"]}
+            check(len(delivered) == 3 and delivered == {n["id"] for n in other.sync()["notifications"]},
+                  "initial publication did not reach both devices")
+            first.request("POST", "/tasktrace/team/notifications/delete", {"ids": list(delivered)})
+            check(not other.sync()["notifications"], "the second receiver still sees the cleared messages")
+            other.stop()
+            writer.stop()
+            blocked.unlink()
+            writer.start()
+            # The retry must reach the previously unavailable inbox only.
+            with (writer.data / "team-sync.json").open("rb"):
+                writer.request("POST", SYNC, status=500)
+            writer.stop()
+            writer.start()
+            writer.sync()
+            other.start()
+            exchange(owner, first, other, writer)
+            check({n["id"] for n in owner.sync()["notifications"]} == delivered, "failed inbox did not recover")
+            check(not other.sync()["notifications"], "a writer retry replayed cleared messages on the second device")
+            check(not list((inbox / first.name).glob("*.json")), "cleared inbox files were recreated")
+            archived = first.request("GET", "/tasktrace/notifications/history")
+            check(len(archived) == 3 and {r["team"]["id"] for r in archived} == delivered, "history changed")
+            # Another save and a correction of the same discussion are independent events.
+            row, = [r for r in writer.rows() if "Initial discussion" in r["comment"]]
+            writer.request("PUT", f'{writer.comments}/{row["id"]}', {"comment": "<p>Corrected discussion</p>"},
+                           previous=row["comment"])
+            writer.post(progress(writer.name, "Another report"))
+            exchange(owner, writer, first, other)
+            for peer in (first, other):
+                fresh = peer.sync()["notifications"]
+                check(len(fresh) == 2 and not delivered.intersection(n["id"] for n in fresh), "lost a later save")
+                targets = {r["id"]: r["comment"] for r in peer.rows()}
+                bodies = [targets[n["comment_id"]] for n in fresh]
+                for label in ("Corrected discussion", "Another report"):
+                    check(sum(label in body for body in bodies) == 1, "wrong notification target")
+            writer.sync()
+            for path in (writer.data / "team-sync-recovery").glob("*.json"):
+                check(not read_json(path).get("delivered_notices"), "old delivery receipts were never retired")
+        finally:
+            other.stop()
+
+
+def test_notice_same_account_edits(server):
+    """Two devices edit the same day and discussion. Notifications point at the reader's own rows."""
+    with clients(server, "bob", "carol") as (owner, first, reader):
+        second = Peer(server, first.root / "second-device", first.name)
+        try:
+            second.start()
+            second.project = second.request("POST", "/projects", {"title": "Second"})["id"]
+            second.import_from(owner)
+            second.sync()
+            peers = (owner, first, second, reader)
+
+            def key(row):
+                raw = re.search(r"<!--tasktrace-team:([A-Za-z0-9_-]+)-->", row["comment"])[1]
+                return json.loads(base64.urlsafe_b64decode(raw + "==="))["id"]
+
+            def save(peer, label, a, b, previous=""):
+                tag = base64.urlsafe_b64encode(json.dumps({"id": label, "author": first.name}).encode()).decode()
+                merged = ' data-tasktrace-team-merged="start"' if previous else ""
+                body = f'<h3{merged}>每日进展 · 2026-12-16</h3><p>{a}</p><p>{b}</p><!--tasktrace-team:{tag.rstrip("=")}-->'
+                peer.request("POST", peer.comments, {"comment": body}, previous=previous)
+
+            save(first, "start", "ALPHA0", "BRAVO0")
+            first.post("<p>Left-0</p><p>Right-0</p>")
+            exchange(*peers)
+            reader.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+
+            def revise(peer):
+                base, = [r for r in peer.rows() if key(r) == "start"]
+                row, = [r for r in peer.rows() if "Left-0" in r["comment"]]
+                if peer is first:
+                    save(peer, "left", "ALPHA1", "BRAVO0", base["comment"])
+                    html = "<p>Left-1</p><p>Right-0</p>"
+                else:
+                    save(peer, "right", "ALPHA0", "BRAVO1", base["comment"])
+                    html = "<p>Left-0</p><p>Right-1</p>"
+                peer.request("PUT", f'{peer.comments}/{row["id"]}', {"comment": html}, previous=row["comment"])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(revise, (first, second)))
+            exchange(*peers)
+            rows = {r["id"]: r for r in reader.rows()}
+            notices = reader.sync()["notifications"]
+            check(len(notices) == len({n["id"] for n in notices}) == 4, "duplicated or lost a device edit")
+            labels = []
+            for notice in notices:
+                row = rows[notice["comment_id"]]
+                label = key(row)
+                check(notice["actor"] == first.name and notice["task_id"] == reader.task_id
+                      and notice["shared_comment_id"] == label, "notice pointed to another edit")
+                if label in ("left", "right"):
+                    labels.append(label)
+                else:
+                    check("<p>Left-1</p><p>Right-1</p>" in row["comment"], "wrong merged discussion")
+            check(sorted(labels) == ["left", "right"], "both reports targeted the same revision")
+            text = reader.request("GET", f"/tasks/{reader.task_id}/markdown")["markdown"]
+            check(re.findall(r"(?:ALPHA|BRAVO)\d+", text) == ["ALPHA1", "BRAVO1"], "incorrect final daily view")
+            reader.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+            second.stop()
+            second.start()
+            exchange(*peers)
+            check(not reader.sync()["notifications"], "restart replayed a cleared edit")
+            check(len(reader.request("GET", "/tasktrace/notifications/history")) == 6, "history changed")
+            check(not first.sync()["notifications"] and not second.sync()["notifications"], "notified own device")
+        finally:
+            second.stop()
+
+
 def test_parallel_reorder_undo(server):
     """Two disjoint drags and a third writer's edit survive either publication order."""
     def reorder(peer, key, before, undo=False):
@@ -6448,6 +6719,11 @@ def main():
         test_notice_live_history_access,
         test_notice_legacy_bulk_scope,
         test_notice_concurrent_actions,
+        test_concurrent_daily_inline_changes,
+        test_note_changes_during_review,
+        test_note_changed_dispute,
+        test_notice_interrupted_delivery,
+        test_notice_same_account_edits,
         test_parallel_reorder_undo,
         test_undo_unpublished_transfer_after_edit,
         test_undo_transfer_after_sync,

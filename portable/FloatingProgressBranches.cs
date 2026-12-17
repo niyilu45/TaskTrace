@@ -402,8 +402,8 @@ internal sealed partial class FloatingWindow {
     }
 
     // Images added only before or after the same plain text can be composed
-    // with one text correction. Embedded images, styling and competing text
-    // require the original alternatives to remain visible for review.
+    // with one text correction. Paragraphs with existing images or line
+    // breaks are handled separately by MergeProgressLines.
     static string MergeProgressEdgeImages(string original,List<List<string>> choices) {
         if(!CompleteProgressParagraph(original))return null;
         var opening=ProgressTags.Match(original);
@@ -439,6 +439,77 @@ internal sealed partial class FloatingWindow {
         if(before.Length+after.Length==0)return null;
         return opening.Value+before+updated+after+original.Substring(original.Length-4);
     }
+    static string BranchImageKey(string tag) {
+        string src=ReferenceAttribute(tag,"data-tasktrace-src");
+        if(String.IsNullOrEmpty(src))src=ReferenceAttribute(tag,"data-src");
+        if(String.IsNullOrEmpty(src))src=ReferenceAttribute(tag,"src")??"";
+        var match=Regex.Match(src,@"/api/v[12]/tasks/(\d+)/attachments/(\d+)",RegexOptions.IgnoreCase);
+        return match.Success?match.Groups[1].Value+":"+match.Groups[2].Value:src;
+    }
+    // Each line starts and ends with a run of pictures (even slots), alternating
+    // with text. Blank and picture-only lines still have three slots. A bare
+    // line break is kept verbatim between lines, also at an odd index.
+    static List<string> ProgressLineSlots(string block,string opening,Dictionary<string,int> positions) {
+        if(!CompleteProgressParagraph(block) || !block.StartsWith(opening,StringComparison.Ordinal))return null;
+        var slots=new List<string>();
+        int cursor=opening.Length,images=cursor,lineStart=0;
+        foreach(Match tag in ProgressTags.Matches(block,cursor)) {
+            if(tag.Index>cursor) {
+                string text=block.Substring(cursor,tag.Index-cursor);
+                if(text.Contains("<"))return null;
+                slots.Add(block.Substring(images,cursor-images));
+                slots.Add(text);
+                images=tag.Index;
+            }
+            cursor=tag.Index+tag.Length;
+            if(Regex.IsMatch(tag.Value,@"^<img(?=[ \t\n\f\r/>])",RegexOptions.IgnoreCase)) {
+                string key=BranchImageKey(tag.Value);
+                int at;
+                if(key=="" || (positions.TryGetValue(key,out at) && at!=slots.Count))return null;
+                positions[key]=slots.Count;
+                continue;
+            }
+            bool closing=cursor==block.Length && tag.Value.Equals("</p>",StringComparison.OrdinalIgnoreCase);
+            if(!closing && !Regex.IsMatch(tag.Value,@"^<br[ \t\n\f\r]*/?>$",RegexOptions.IgnoreCase))return null;
+            slots.Add(block.Substring(images,tag.Index-images));
+            if(slots.Count==lineStart+1) {slots.Add("");slots.Add("");}
+            if(closing)return slots;
+            slots.Add(tag.Value);
+            images=cursor;
+            lineStart=slots.Count;
+        }
+        return null;
+    }
+    static string MergeProgressLines(string original,List<List<string>> choices) {
+        if(!CompleteProgressParagraph(original))return null;
+        var opening=ProgressTags.Match(original);
+        if(!opening.Success || original.IndexOf('<',opening.Length)>=original.Length-4)return null;
+        var positions=new Dictionary<string,int>(StringComparer.Ordinal);
+        var prior=ProgressLineSlots(original,opening.Value,positions);
+        if(prior==null)return null;
+        var from=new HashSet<string>(prior,StringComparer.Ordinal);
+        var merged=prior.ToArray();
+        foreach(var option in choices) {
+            if(option.Count!=1)return null;
+            var next=ProgressLineSlots(option[0],opening.Value,positions);
+            if(next==null || next.Count!=prior.Count)return null;
+            for(int i=0;i<prior.Count;i++) {
+                string value=next[i];
+                if(value==prior[i] || value==merged[i])continue;
+                // Reject changes to break positions, moved values and competing edits.
+                if(i%2==1 && (value.StartsWith("<",StringComparison.Ordinal) || prior[i].StartsWith("<",StringComparison.Ordinal)))return null;
+                if((value.Length!=0 && from.Contains(value)) || merged[i]!=prior[i])return null;
+                merged[i]=value;
+            }
+        }
+        for(int i=0;i<merged.Length;i++) {
+            string value=merged[i];
+            if(value.Length==0)continue;
+            if(i%2==0 || (!value.StartsWith("<",StringComparison.Ordinal) && !String.IsNullOrWhiteSpace(WebUtility.HtmlDecode(value))))
+                return opening.Value+String.Join("",merged)+original.Substring(original.Length-4);
+        }
+        return null;
+    }
     static string CompetingProgressEdits(List<string> original,List<List<string>> groups,List<ProgressEdit> edits,int start,int end) {
         var choices=new List<List<string>>();
         var seen=new HashSet<string>(StringComparer.Ordinal);
@@ -454,7 +525,7 @@ internal sealed partial class FloatingWindow {
             if(seen.Add(String.Join("",blocks)))choices.Add(blocks);
         }
         if(end==start+1) {
-            string combined=MergeProgressEdgeImages(original[start],choices);
+            string combined=MergeProgressEdgeImages(original[start],choices)??MergeProgressLines(original[start],choices);
             if(combined!=null)return combined;
         }
         return JoinProgressAlternatives(choices);
@@ -494,9 +565,7 @@ internal sealed partial class FloatingWindow {
         var images=new HashSet<string>(StringComparer.Ordinal);
         return ProgressTags.Replace(body,delegate(Match token) {
             if(!Regex.IsMatch(token.Value,@"^<img\b",RegexOptions.IgnoreCase))return token.Value;
-            string src=ReferenceAttribute(token.Value,"data-tasktrace-src")??ReferenceAttribute(token.Value,"data-src")??ReferenceAttribute(token.Value,"src")??"";
-            var match=Regex.Match(src,@"/api/v[12]/tasks/(\d+)/attachments/(\d+)",RegexOptions.IgnoreCase);
-            string key=match.Success?match.Groups[1].Value+":"+match.Groups[2].Value:src;
+            string key=BranchImageKey(token.Value);
             return key!="" && images.Add(key)?token.Value:"";
         });
     }

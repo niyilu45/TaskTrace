@@ -106,6 +106,56 @@ internal sealed partial class FloatingWindow {
             throw new Exception("Styled ancestor should keep separate alternatives");
         Console.WriteLine("PASS inline progress images, text corrections, author order and ambiguous fallback.");
     }
+    static void TestProgressLines() {
+        string a="<img src=\"/api/v1/tasks/9/attachments/1\">",b="<img src=\"/api/v1/tasks/9/attachments/2\">",
+            c="<img src=\"/api/v1/tasks/9/attachments/3\">";
+        string opening="<p style=\"margin-left: 12px\">";
+        Action<string,string,string,string> verify=delegate(string prior,string left,string right,string expected) {
+            string original=opening+prior+"</p>",one=opening+left+"</p>",two=opening+right+"</p>";
+            foreach(var pair in new[]{new[]{one,two},new[]{two,one}}) {
+                string merged=MergeBranchBodies(pair,original);
+                if(merged!=opening+expected+"</p>")throw new Exception("Misaligned progress for "+prior+": "+merged);
+            }
+        };
+        verify("HEAD<br>A<br>B<br>TAIL","HEAD<br>X<br>B<br>TAIL","HEAD<br>A<br>Y<br>TAIL","HEAD<br>X<br>Y<br>TAIL");
+        verify("A<br><br>B","X<br><br>B","A<br><br>Y","X<br><br>Y");
+        verify("A<br/>B<br />C","X<br/>B<br />Z","A<br/>Y<br />Z","X<br/>Y<br />Z");
+        verify("A<br>B","X<br>B","A<br>Y","X<br>Y");
+        verify("caption"+a,"revised"+a,"caption","revised");
+        verify("A"+a+"B","X"+a+"B","A"+a+"Y","X"+a+"Y");
+        verify("A"+a+"B","X"+a+"B","A"+b+"B","X"+b+"B");
+        string fallback=a.Replace("<img ","<img data-tasktrace-src=\"\" ");
+        verify("A"+fallback+"B","X"+fallback+"B","A"+fallback+"Y","X"+fallback+"Y");
+        verify("caption"+a,"updated"+a,"caption"+a+b,"updated"+a+b);
+        verify(a+"<br>B",a+b+"<br>B",a+"<br>Y",a+b+"<br>Y");
+        verify(a+"A<br>B","A<br>B",a+"A<br>B"+b,"A<br>B"+b);
+        verify("A&amp;B<br><br>C","X&amp;Y<br><br>C","A&amp;B<br>中间<br>C","X&amp;Y<br>中间<br>C");
+
+        Action<string,string,string> separate=delegate(string prior,string left,string right) {
+            string original="<p>"+prior+"</p>",one="<p>"+left+"</p>",two="<p>"+right+"</p>";
+            foreach(var pair in new[]{new[]{one,two},new[]{two,one}}) {
+                if(MergeBranchBodies(pair,original)!=MergeBranchBodies(pair))
+                    throw new Exception("Ambiguous lines or moved pictures were combined: "+prior+" vs "+left+" / "+right);
+            }
+        };
+        separate("A<br>B","X<br>B","Y<br>B");
+        separate("A<br>B","B<br>A","A<br>Y");
+        separate("A<br>B","<br>B","A<br>");
+        separate("A<br>B","X<br>B","A<br><br>Y");
+        separate("A<br>B","X<br>B","A<br/>Y");
+        separate("A<br>B","&nbsp;<br>B","A<br>");
+        separate("A<br>B","<em>A</em><br>B","A<br>Y");
+        separate("A<br>B","X<br class=\"break\">B","A<br>Y");
+        separate("A"+a+"B","A"+b+"B","A"+c+"B");
+        separate("A"+a+"B","AB","X"+a+"B");
+        separate("A<br>B",a+"A<br>B","A<br>B"+a.Replace("/v1/","/v2/"));
+        separate("A"+a+"B<br>C","A<br>B"+a+"C","A"+a+"B<br>D");
+        separate(a+b+"A<br>B",b+"A<br>B"+a.Replace("/v1/","/v2/"),a+b+"A<br>Y");
+        string styled="<p class=\"new\">X<br>B</p>",other="<p>A<br>Y</p>";
+        if(MergeBranchBodies(new[]{styled,other},"<p>A<br>B</p>")!=styled+other)
+            throw new Exception("Changed paragraph attributes were lost");
+        Console.WriteLine("PASS separate progress lines, blank lines, adjacent images, image moves and competing edits.");
+    }
     static void TestOfflineAfterDeletion(string day) {
         const string early="2026-10-13T10:00:00Z",late="2026-10-13T11:00:00Z";
         foreach(bool reverse in new[]{false,true}) {
@@ -306,6 +356,7 @@ internal sealed partial class FloatingWindow {
         TestProgressAncestryBounds(day);
         TestAdjacentProgressEdits();
         TestProgressEdgeImages();
+        TestProgressLines();
         TestOfflineAfterDeletion(day);
         TestParallelParagraphs(day);
         const string time="2026-10-13T10:00:00.123Z";

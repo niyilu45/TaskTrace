@@ -707,6 +707,31 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs(...expected))
 	})
 
+	const photoA = '<img src="/api/v2/tasks/4/attachments/18">'
+	const photoB = '<img src="/api/v2/tasks/4/attachments/19">'
+	it.each([
+		['A<br>B', 'X<br>B', 'A<br>Y', 'X<br>Y'],
+		['A<br><br>B', ' X &amp; Y <br><br>B', 'A<br><br>Z', ' X &amp; Y <br><br>Z'],
+		['A' + photoA, 'X' + photoA, 'A', 'X'],
+		['A' + photoA + 'B', 'X' + photoA + 'B', 'A' + photoA + 'Y', 'X' + photoA + 'Y'],
+		['A' + photoA, 'X' + photoA, 'A' + photoA + photoB, 'X' + photoA + photoB],
+		['A<br>B', 'X<br>B', 'Y<br>B', ''],
+		['A<br>B', 'B<br>A', 'X<br>B', ''],
+		['A<br>B', 'X<br>B', 'A<br>B<br>C', ''],
+		['A<br>B', '<em>X</em><br>B', 'A<br>Y', ''],
+		['A<br>B', '<br>B', 'A<br>', ''],
+		['A' + photoA, 'A' + photoB, 'A', ''],
+	])('aligns only independent inline changes in %s from %s and %s', (base, left, right, merged) => {
+		const notes = [
+			revision(1, 'base', paragraphs(base), ''),
+			revision(2, 'a', paragraphs(left)),
+			revision(3, 'b', paragraphs(right)),
+		].reverse()
+		const expected = merged ? paragraphs(merged) : paragraphs(left, right)
+		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+	})
+
 	it('uses branch order inside an overlapping range and applies edits outside the range once', () => {
 		const notes = [
 			revision(1, 'base', paragraphs('A', 'B', 'C', 'D', 'E', 'F'), ''),

@@ -73,6 +73,17 @@ func TestTaskTraceNoteHistoryNeverRestoresDeletedPhotos(t *testing.T) {
 	}
 	pair := event("1", "entry", "Left"+a)
 	add := event("2", "entry", "Memo"+c)
+	for _, tc := range []struct{ published, want string }{
+		{a, ""},
+		{a + c, c},
+	} {
+		plan := taskTraceParagraphPlan{disputed: true, base: "<p>Left" + tc.published + "</p>", choices: []string{"<p>Right" + b + "</p>", "<p>Third" + tc.published + "</p>"}}
+		task := TaskTraceTeamTask{NodeID: "root", Comments: []TaskTraceTeamComment{pair, add}}
+		snapshots := []TaskTraceTeamSnapshot{{Tasks: []TaskTraceTeamTask{task}}}
+		changes := []taskTraceParagraphEdit{{"<p>Memo</p>", plan.choices[0]}, {"<p>Memo</p>", "<p>Third</p>"}}
+		taskTraceKeepPublishedPictures(&plan, snapshots, "root", "outstanding:entry", changes)
+		require.Equal(t, []string{"<p>Right" + b + tc.want + "</p>", "<p>Third" + tc.want + "</p>"}, plan.choices)
+	}
 	for _, tc := range []struct {
 		name, published, want string
 		events                []TaskTraceTeamComment
@@ -153,5 +164,41 @@ func TestTaskTraceTeamItemNoteImages(t *testing.T) {
 	} {
 		plan, ok := taskTracePlanItemNote(tc.left, []taskTraceParagraphEdit{{tc.before, tc.right}})
 		require.False(t, ok && !plan.disputed, "ambiguous change from %s", tc.before)
+	}
+}
+
+func TestTaskTraceNotePictureReviewKeepsIndependentChanges(t *testing.T) {
+	img := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c, old, keep := img("a"), img("b"), img("c"), img("d"), img("e")
+	p := func(text string) string { return "<p>" + text + "</p>" }
+	for _, tc := range []struct {
+		name, before, left, right, extra, wantLeft, wantRight string
+	}{
+		{"paired additions and deletion", "Memo" + old, "Left" + old + a, "Right" + old + b, "Memo", "Left" + a, "Right" + b},
+		{"other picture deleted", "Memo" + old + keep, "Memo" + a + keep, "Memo" + b + keep, "Memo" + old, "Memo" + a, "Memo" + b},
+		{"other picture added", "Memo" + old, "Memo" + a, "Memo" + b, "Memo" + old + c, "Memo" + a + c, "Memo" + b + c},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := taskTraceParagraphEdit{p(tc.before), p(tc.right)}
+			two := taskTraceParagraphEdit{p(tc.before), p(tc.extra)}
+			for _, changes := range [][]taskTraceParagraphEdit{{one, two}, {two, one}} {
+				plan, ok := taskTracePlanItemNote(p(tc.left), changes)
+				require.True(t, ok && plan.disputed && plan.sharedChoice)
+				require.Equal(t, p(tc.wantLeft), plan.base)
+				require.ElementsMatch(t, []string{p(tc.wantRight), plan.base}, plan.choices)
+			}
+		})
+	}
+	for _, tc := range []struct{ before, left, right string }{
+		{"Memo" + old, "Memo" + a, "Memo"},
+		{"Memo" + old + keep, "Memo" + keep + old, "Memo" + keep},
+		{"Memo" + old + keep, "Memo" + keep + old, "Memo" + old},
+	} {
+		for _, pair := range [][2]string{{tc.left, tc.right}, {tc.right, tc.left}} {
+			plan, ok := taskTracePlanItemNote(p(pair[0]), []taskTraceParagraphEdit{{p(tc.before), p(pair[1])}})
+			require.False(t, ok && !plan.disputed, "a deletion competed with a move or replacement")
+		}
 	}
 }

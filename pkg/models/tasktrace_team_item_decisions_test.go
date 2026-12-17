@@ -17,6 +17,7 @@
 package models
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -82,5 +83,49 @@ func TestTaskTraceTeamWholeItemChoices(t *testing.T) {
 		result, err := conflict.resolveValue(TaskTraceTeamResolution{Value: choice})
 		require.NoError(t, err)
 		require.Equal(t, choice, result)
+	}
+}
+
+func TestTaskTraceReapplyNoteDecision(t *testing.T) {
+	img := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c := img("a"), img("b"), img("c")
+	conflict := func(left, right string) TaskTraceTeamConflict {
+		version := func(note string) string {
+			entry := teamItemParts{}
+			entry.fields[itemBody] = "Heading"
+			entry.fields[itemNote] = "<p>" + note + "</p>"
+			return entry.render()
+		}
+		return TaskTraceTeamConflict{Field: "outstanding:entry", Base: version(left), Options: []TaskTraceTeamConflictOption{
+			{Author: "first", Value: version(left)},
+			{Author: "second", Value: version(right)},
+		}}
+	}
+	for _, tc := range []struct {
+		name, left, right, newLeft, newRight string
+		want                                 bool
+	}{
+		{"caption", "Memo" + a, "Memo" + b, "New" + a, "New" + b, true},
+		{"separate paragraph", "Left</p><p>Old", "Right</p><p>Old", "Left</p><p>Updated", "Right</p><p>Updated", true},
+		{"last picture removed", "Left" + c, "Right" + c, "Left", "Right", true},
+		{"picture appended", "Left" + a, "Right" + b, "Left" + a + c, "Right" + b + c, true},
+		{"picture removed", "Left" + c + a, "Right" + c + b, "Left" + a, "Right" + b, true},
+		{"new caption", "Left" + a, "Right" + b, "Revised" + a, "Right" + b, false},
+		{"new picture", "Memo" + a, "Memo" + b, "Memo" + c, "Memo" + b, false},
+		{"one alternative changed", "Left" + a, "Right" + b, "Left" + a, "Right" + b + c, false},
+		{"replaced both captions", "Left", "Right", "First", "Second", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original, fresh := conflict(tc.left, tc.right), conflict(tc.newLeft, tc.newRight)
+			for i, choice := range original.Options {
+				got, ok := original.reapplyItemChoice(fresh, choice.Value)
+				require.Equal(t, tc.want, ok)
+				if ok {
+					require.Equal(t, parseTeamItemParts(fresh.Options[i].Value), parseTeamItemParts(got))
+				}
+			}
+		})
 	}
 }

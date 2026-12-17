@@ -2,7 +2,7 @@ import type {TaskComment} from '@/client/generated'
 import {splitProgressReferences, normalizeProgressReferences, serializeProgressReferences} from './progressReferences'
 import {readTeamCommentMarker, stripTeamCommentMarkers} from './tasktraceTeam'
 import {teamMemberKey} from './tasktraceTeamMembers'
-import {deduplicateHtmlImages} from './tasktraceImages'
+import {attachmentImageKey, deduplicateHtmlImages} from './tasktraceImages'
 import {isOutstandingComment, isOutstandingActivity} from './tasktraceCommentTypes'
 
 // A history is consumed by progress, backlinks, filters and summaries. Reuse
@@ -385,6 +385,72 @@ function combineEdgeImages(base: string, options: string[][]) {
 	return source.shell.outerHTML
 }
 
+// Mirror the desktop and Markdown merge. A line has image runs at
+// both edges (possibly empty) and between text nodes. Keep the actual
+// DOM nodes so that escaped words never become markup.
+function inlineSlots(block: string, imagePositions: Map<string, number>) {
+	const {body} = new DOMParser().parseFromString(block, 'text/html')
+	const p = body.firstElementChild
+	if (p?.tagName !== 'P' || body.childNodes.length !== 1) return
+	const slots: {key: string, nodes: Node[]}[] = []
+	let images: Element[] = []
+	let lineStart = true
+	function flushImages() {
+		slots.push({key: images.map(image => image.outerHTML).join(''), nodes: images})
+		images = []
+	}
+	function endLine() {
+		flushImages()
+		if (lineStart) {
+			slots.push({key: '', nodes: []})
+			flushImages()
+		}
+		lineStart = true
+	}
+	for (const node of p.childNodes) {
+		if (node.nodeType === Node.TEXT_NODE) {
+			flushImages()
+			slots.push({key: 'text:' + node.textContent, nodes: [node]})
+			lineStart = false
+		} else if (node.nodeName === 'BR' && !(node as Element).hasAttributes()) {
+			endLine()
+			slots.push({key: '<br>', nodes: [node]})
+		} else if (node.nodeName === 'IMG') {
+			const image = node as Element
+			const key = attachmentImageKey(image.getAttribute('data-tasktrace-src') || image.getAttribute('data-src') || image.getAttribute('src') || '')
+			if (!key || (imagePositions.has(key) && imagePositions.get(key) !== slots.length)) return
+			imagePositions.set(key, slots.length)
+			images.push(image)
+		} else return
+	}
+	endLine()
+	return {shell: p.cloneNode(false) as Element, slots}
+}
+
+function combineInlineSlots(base: string, options: string[][]) {
+	if (!base.includes('<br') && !base.includes('<img')) return
+	const positions = new Map<string, number>()
+	const source = inlineSlots(base, positions)
+	if (!source) return
+	const merged = [...source.slots]
+	const original = new Set(source.slots.map(slot => slot.key))
+	for (const blocks of options) {
+		if (blocks.length !== 1) return
+		const next = inlineSlots(blocks[0], positions)
+		if (!next || next.shell.outerHTML !== source.shell.outerHTML || next.slots.length !== merged.length) return
+		for (const [i, slot] of next.slots.entries()) {
+			const prior = source.slots[i].key
+			if (slot.key === prior || slot.key === merged[i].key) continue
+			if (slot.key === '<br>' || prior === '<br>' || (slot.key && original.has(slot.key)) || merged[i].key !== prior) return
+			merged[i] = slot
+		}
+	}
+	for (const {nodes} of merged) {
+		for (const node of nodes) source.shell.append(node)
+	}
+	if (source.shell.textContent?.trim() || source.shell.querySelector('img')) return source.shell.outerHTML
+}
+
 // One broad edit can overlap several smaller changes from another branch.
 // Rebuild each branch once across the whole overlap in its original order.
 function competingChanges(base: string[], start: number, end: number, group: BlockChange[]) {
@@ -405,7 +471,7 @@ function competingChanges(base: string[], start: number, end: number, group: Blo
 	}
 	const variants = [...options.values()]
 	if (end === start + 1) {
-		const merged = combineEdgeImages(base[start], variants)
+		const merged = combineEdgeImages(base[start], variants) || combineInlineSlots(base[start], variants)
 		if (merged) return merged
 	}
 	return mergeAlternatives(variants)

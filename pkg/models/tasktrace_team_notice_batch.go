@@ -32,11 +32,11 @@ type taskTracePendingNotice struct {
 	Members []string                  `json:"members"`
 }
 
-func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, device, actor string, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, suspended map[string]bool) {
+func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, device, actor string, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, suspended, delivered map[string]bool) map[string]bool {
 	pending := binding.PendingNotices
 	binding.PendingNotices = nil
 	if !binding.Notify || binding.LastSnapshotHash == "" {
-		return
+		return nil
 	}
 	for _, change := range taskTraceTeamProgressChanges(previous, current, actor) {
 		if suspended[change.NodeID] {
@@ -64,8 +64,12 @@ func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding,
 		})
 	}
 	if len(pending) == 0 {
-		return
+		return nil
 	}
+	// Record only this batch's successful deliveries. A recipient can
+	// clear the inbox before a sender retries a rolled-back sync, so a
+	// missing file is not evidence that the notification was never sent.
+	receipts := make(map[string]bool)
 	seen := make(map[string]bool)
 	for _, entry := range pending {
 		n := entry.Notice
@@ -80,18 +84,24 @@ func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding,
 				(n.OutstandingID != "" && !taskTraceTeamCan(manifest, n.NodeID, n.OutstandingID, member, false)) {
 				continue
 			}
-			path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "notifications", strings.ToLower(member), n.ID+".json")
-			if seen[path] {
+			key := n.ID + "/" + strings.ToLower(member)
+			if seen[key] {
 				continue
 			}
-			seen[path] = true
-			if err := taskTraceTeamWriteJSON(path, &n); err != nil {
-				failed = append(failed, member)
+			seen[key] = true
+			if !delivered[key] {
+				path := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "notifications", strings.ToLower(member), n.ID+".json")
+				if err := taskTraceTeamWriteJSON(path, &n); err != nil {
+					failed = append(failed, member)
+					continue
+				}
 			}
+			receipts[key] = true
 		}
 		if len(failed) != 0 {
 			entry.Members = failed
 			binding.PendingNotices = append(binding.PendingNotices, entry)
 		}
 	}
+	return receipts
 }

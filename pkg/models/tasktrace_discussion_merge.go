@@ -420,6 +420,120 @@ func taskTraceMergeEdgeImages(original string, choices [][]string) string {
 	return base.open + before.String() + text + after.String() + "</p>"
 }
 
+// Align only simple paragraphs with the same line and image boundaries.
+// Even slots hold an uninterrupted run of images, odd slots hold text or
+// a hard break. Empty edge slots allow adding/removing an image without
+// treating the adjacent caption as a competing edit.
+func taskTraceInlineSlots(block string, imagePositions map[string]int) (open string, slots []string) {
+	z := html.NewTokenizer(strings.NewReader(block))
+	if z.Next() != html.StartTagToken {
+		return "", nil
+	}
+	open = string(z.Raw())
+	if z.Token().Data != "p" {
+		return "", nil
+	}
+	var images strings.Builder
+	lineStart := true
+	for {
+		switch z.Next() {
+		case html.TextToken:
+			slots = append(slots, images.String(), string(z.Raw()))
+			images.Reset()
+			lineStart = false
+		case html.StartTagToken, html.SelfClosingTagToken:
+			raw := string(z.Raw())
+			tag := z.Token()
+			switch {
+			case tag.Data == "img":
+				key := taskTraceInlineImageKey(tag)
+				if pos, ok := imagePositions[key]; key == "" || (ok && pos != len(slots)) {
+					return "", nil
+				}
+				imagePositions[key] = len(slots)
+				images.WriteString(raw)
+			case tag.Data == "br" && len(tag.Attr) == 0:
+				if lineStart {
+					slots = append(slots, images.String(), "")
+					images.Reset()
+				}
+				slots = append(slots, images.String(), raw)
+				images.Reset()
+				lineStart = true
+			default:
+				return "", nil
+			}
+		case html.EndTagToken:
+			if z.Token().Data != "p" || z.Next() != html.ErrorToken {
+				return "", nil
+			}
+			if lineStart {
+				slots = append(slots, images.String(), "")
+				images.Reset()
+			}
+			return open, append(slots, images.String())
+		case html.ErrorToken, html.CommentToken, html.DoctypeToken:
+			return "", nil
+		}
+	}
+}
+
+func taskTraceInlineImageKey(tag html.Token) string {
+	for _, name := range []string{"data-tasktrace-src", "data-src", "src"} {
+		for _, attr := range tag.Attr {
+			if attr.Key == name && attr.Val != "" {
+				if match := taskTraceMarkdownImage.FindStringSubmatch(attr.Val); len(match) == 3 {
+					return match[1] + ":" + match[2]
+				}
+				return attr.Val
+			}
+		}
+	}
+	return ""
+}
+
+func taskTraceMergeInlineSlots(original string, choices [][]string) string {
+	if !strings.Contains(original, "<br") && !strings.Contains(original, "<img") {
+		return ""
+	}
+	imagePositions := map[string]int{}
+	open, base := taskTraceInlineSlots(original, imagePositions)
+	if base == nil {
+		return ""
+	}
+	merged := slices.Clone(base)
+	positions := taskTraceUniquePositions(base)
+	for _, option := range choices {
+		if len(option) != 1 {
+			return ""
+		}
+		tag, next := taskTraceInlineSlots(option[0], imagePositions)
+		if tag != open || len(next) != len(base) {
+			return ""
+		}
+		for i, value := range next {
+			if value == base[i] || value == merged[i] {
+				continue
+			}
+			if strings.HasPrefix(value, "<br") || strings.HasPrefix(base[i], "<br") {
+				return ""
+			}
+			// A move or two different edits at the same position have
+			// no safe winner. Retain both complete alternatives.
+			if _, moved := positions[value]; (value != "" && moved) || merged[i] != base[i] {
+				return ""
+			}
+			merged[i] = value
+		}
+	}
+	for _, value := range merged {
+		if !strings.HasPrefix(value, "<br") && strings.TrimSpace(html.UnescapeString(value)) != "" {
+			return open + strings.Join(merged, "") + "</p>"
+		}
+	}
+	return ""
+}
+
 // A wide replacement may overlap multiple distinct edits by the same
 // person. Reconstruct one alternative per writer, in stable revision order.
 func taskTraceCompetingBlocks(base []string, group []taskTraceDiscussionChange, start, end int) string {
@@ -444,6 +558,9 @@ func taskTraceCompetingBlocks(base []string, group []taskTraceDiscussionChange, 
 	}
 	if end == start+1 {
 		if merged := taskTraceMergeEdgeImages(base[start], choices); merged != "" {
+			return merged
+		}
+		if merged := taskTraceMergeInlineSlots(base[start], choices); merged != "" {
 			return merged
 		}
 	}
