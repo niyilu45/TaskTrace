@@ -6,8 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"code.vikunja.io/api/pkg/user"
 	"code.vikunja.io/api/pkg/web"
 	"github.com/google/uuid"
 	"xorm.io/xorm"
@@ -40,10 +40,34 @@ func taskTraceTeamLoadNotificationReads(binding *TaskTraceTeamBinding, username 
 	return read, nil
 }
 
+// Serialize inbox actions separately from synchronization. The state and
+// manifests below are atomic snapshots; the only writes are to notifications.
+var taskTraceTeamNoticeMu sync.Mutex
+
+type taskTraceTeamNoticeSelection map[string]bool
+
+func taskTraceTeamSelectNotifications(ids []string) (taskTraceTeamNoticeSelection, error) {
+	selected := taskTraceTeamNoticeSelection{}
+	for _, id := range ids {
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return nil, errors.New("invalid team notification ID")
+		}
+		selected[parsed.String()] = true
+	}
+	return selected, nil
+}
+
+// Always match against the visible inbox, including an explicit list from
+// an older browser tab. An empty list means all currently visible notices.
+func (selected taskTraceTeamNoticeSelection) matches(notice TaskTraceTeamNotification) bool {
+	return len(selected) == 0 || selected[notice.ID]
+}
+
 func TaskTraceTeamNotificationsRead(s *xorm.Session, a web.Auth, request TaskTraceTeamNotificationsReadRequest) (*TaskTraceTeamStatus, error) {
-	taskTraceTeamMu.Lock()
-	defer taskTraceTeamMu.Unlock()
-	u, err := user.GetFromAuth(a)
+	taskTraceTeamNoticeMu.Lock()
+	defer taskTraceTeamNoticeMu.Unlock()
+	selected, err := taskTraceTeamSelectNotifications(request.IDs)
 	if err != nil {
 		return nil, err
 	}
@@ -51,51 +75,42 @@ func TaskTraceTeamNotificationsRead(s *xorm.Session, a web.Auth, request TaskTra
 	if err != nil {
 		return nil, err
 	}
-	selected := map[string]bool{}
-	for _, id := range request.IDs {
-		parsed, parseErr := uuid.Parse(id)
-		if parseErr != nil {
-			return nil, errors.New("invalid team notification ID")
-		}
-		selected[parsed.String()] = true
-	}
-	events := map[string]bool{}
-	for i := range state.Bindings {
-		binding := &state.Bindings[i]
-		dir := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "notifications", strings.ToLower(u.Username))
-		entries, readErr := os.ReadDir(dir)
-		if os.IsNotExist(readErr) {
-			continue
-		}
-		if readErr != nil {
-			return nil, readErr
-		}
-		read, readErr := taskTraceTeamLoadNotificationReads(binding, u.Username)
-		if readErr != nil {
-			return nil, readErr
-		}
-		changed := false
-		for _, entry := range entries {
-			id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") || (len(selected) > 0 && !selected[id]) || read[id] {
-				continue
-			}
-			if taskTraceTeamEventNotice(id) {
-				events[id] = true
-				continue
-			}
-			read[id] = true
-			changed = true
-		}
-		if changed {
-			if err := taskTraceTeamWriteJSON(taskTraceTeamNotificationReadPath(binding, u.Username), read); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := taskTraceTeamMarkEventsRead(u.Username, events); err != nil {
+	status, err := taskTraceTeamStatusLockedFast(s, a, state)
+	if err != nil {
 		return nil, err
 	}
-	status, err := taskTraceTeamStatusLockedFast(s, a, state)
-	return &status, err
+	events := map[string]bool{}
+	legacy := map[string][]string{}
+	for i := range status.Notifications {
+		n := &status.Notifications[i]
+		if n.Read || !selected.matches(*n) {
+			continue
+		}
+		n.Read = true
+		if taskTraceTeamEventNotice(n.ID) {
+			events[n.ID] = true
+		} else {
+			legacy[n.ShareID] = append(legacy[n.ShareID], n.ID)
+		}
+	}
+	for share, ids := range legacy {
+		binding := taskTraceTeamFindBinding(&state, share)
+		if binding == nil {
+			return nil, errors.New("missing team notification binding")
+		}
+		read, err := taskTraceTeamLoadNotificationReads(binding, status.Username)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			read[id] = true
+		}
+		if err := taskTraceTeamWriteJSON(taskTraceTeamNotificationReadPath(binding, status.Username), read); err != nil {
+			return nil, err
+		}
+	}
+	if err := taskTraceTeamMarkEventsRead(status.Username, events); err != nil {
+		return nil, err
+	}
+	return &status, nil
 }

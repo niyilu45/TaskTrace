@@ -256,11 +256,82 @@ describe('team notification read receipts', () => {
 		expect(mocks.team.markNotificationsRead).toHaveBeenCalledWith(['first'])
 		expect(mocks.team.status.notifications).toHaveLength(2)
 	})
+	function markAllButton() {
+		return wrapper!.findAllComponents({name: 'XButton'}).find(item => item.attributes('class')?.includes('mbs-2'))
+	}
+	it('keeps pending team notices unread before the click and while receipts are in flight', async () => {
+		prepare()
+		mocks.team.status.notifications.push({id: 'old', read: true})
+		let finish!: () => void
+		mocks.team.markNotificationsRead.mockImplementationOnce((ids: string[]) => new Promise<void>(resolve => {
+			finish = () => {
+				mocks.team.status.notifications = mocks.team.status.notifications.map(n => ids.includes(n.id) ? {...n, read: true} : n)
+				resolve()
+			}
+		}))
+		start(); await flushPromises(); await show()
+		// 'second' is no longer accessible, 'before' has not yet been shown.
+		mocks.team.status.notifications = [{id: 'before'}, ...mocks.team.status.notifications.filter(n => n.id !== 'second')]
+		await nextTick()
+		markAllButton()!.vm.$emit('click')
+		markAllButton()!.vm.$emit('click')
+		expect(mocks.team.markNotificationsRead).toHaveBeenCalledExactlyOnceWith(['first'])
+		mocks.team.status.notifications.unshift({id: 'during'})
+		await wrapper!.get('.reading-status button').trigger('click')
+		finish(); await flushPromises()
+		expect(wrapper!.findAll('.team-notification-row .read-indicator:not(.read)')).toHaveLength(2)
+		expect(mocks.team.unreadNotificationCount).toBe(2)
+		expect(wrapper!.find('.unread-indicator').exists()).toBe(true)
+	})
+	it('does not issue a wildcard read for a pending-only team update', async () => {
+		mocks.read.mockResolvedValue([])
+		start(); await flushPromises(); await show()
+		mocks.team.status.notifications = [{id: 'new'}]
+		await nextTick()
+		expect(markAllButton()).toBeUndefined()
+		expect(mocks.team.markNotificationsRead).not.toHaveBeenCalled()
+		await wrapper!.get('.reading-status button').trigger('click')
+		expect(markAllButton()).toBeDefined()
+	})
+	it('limits ordinary writes to the displayed rows and does not hide a new websocket notice', async () => {
+		mocks.read.mockResolvedValue([notice(1), notice(2)])
+		let finish!: () => void
+		const read = (id: number) => Object.assign(notice(id), {readAt: new Date(), read: true})
+		mocks.update.mockImplementationOnce(() => new Promise(resolve => {finish = () => resolve(read(1))}))
+			.mockResolvedValueOnce(read(2))
+		start(); await flushPromises(); await show()
+		mocks.team.status.notifications = [{id: 'unseen'}]
+		mocks.subscriber({event: 'notification.created', data: notice(3)})
+		await nextTick()
+		markAllButton()!.vm.$emit('click')
+		await flushPromises()
+		expect(mocks.update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({id: 1, read: true}))
+		mocks.subscriber({event: 'notification.created', data: notice(4)})
+		await wrapper!.get('.reading-status button').trigger('click')
+		finish(); await flushPromises()
+		expect(mocks.update.mock.calls.map(([n]) => n.id)).toEqual([1, 2])
+		expect(mocks.markAllRead).not.toHaveBeenCalled()
+		expect(mocks.team.markNotificationsRead).not.toHaveBeenCalled()
+		expect(wrapper!.findAll('.read-indicator:not(.read)')).toHaveLength(3)
+		expect(wrapper!.find('.unread-indicator').exists()).toBe(true)
+	})
+	it('keeps a failed ordinary receipt unread without rolling back successful team receipts', async () => {
+		prepare()
+		const failure = new Error('receipt rejected')
+		mocks.read.mockResolvedValue([notice(1)])
+		mocks.update.mockRejectedValueOnce(failure)
+		start(); await flushPromises(); await show()
+		markAllButton()!.vm.$emit('click'); await flushPromises()
+		expect(showError).toHaveBeenCalledWith(failure)
+		expect(wrapper!.findAll('.team-notification-row .read-indicator.read')).toHaveLength(2)
+		expect(wrapper!.findAll('.read-indicator:not(.read)')).toHaveLength(1)
+		expect(markAllButton()).toBeDefined()
+	})
 	it('mark all read preserves rows and clears the unread badge', async () => {
 		prepare(); start(); await flushPromises(); await show()
-		const button = wrapper!.findAllComponents({name: 'XButton'}).find(item => item.attributes('class')?.includes('mbs-2'))
+		const button = markAllButton()
 		expect(button).toBeDefined(); button!.vm.$emit('click'); await flushPromises()
-		expect(mocks.team.markNotificationsRead).toHaveBeenCalledWith()
+		expect(mocks.team.markNotificationsRead).toHaveBeenCalledWith(['first', 'second'])
 		expect(mocks.team.dismissNotifications).not.toHaveBeenCalled()
 		expect(wrapper!.findAll('.team-notification-row')).toHaveLength(2)
 		expect(wrapper!.findAll('.team-notification-row .read-indicator.read')).toHaveLength(2)

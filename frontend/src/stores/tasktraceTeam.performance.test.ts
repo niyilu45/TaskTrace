@@ -221,6 +221,19 @@ describe('collaboration refresh work', () => {
 
 
 describe('team notification read counts', () => {
+	it('never sends an empty wildcard and snapshots IDs before queued writes', async () => {
+		const store = useTasktraceTeamStore()
+		await store.markNotificationsRead([])
+		await store.markNotificationsRead([' '])
+		expect(tasktraceTeamNotificationsRead).not.toHaveBeenCalled()
+		vi.mocked(tasktraceTeamNotificationsRead).mockResolvedValue({data: snapshot()} as never)
+		const ids = ['shown']
+		const saving = store.markNotificationsRead(ids)
+		ids.push('later')
+		await saving
+		expect(tasktraceTeamNotificationsRead).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({body: {ids: ['shown']}}))
+	})
+
 	it('keeps read history out of the unread count and uses a separate delete action', async () => {
 		const store = useTasktraceTeamStore()
 		const history = {...snapshot(), notifications: [{id: 'one', read: false}, {id: 'two', read: false}]}

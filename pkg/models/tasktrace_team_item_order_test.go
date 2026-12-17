@@ -126,3 +126,58 @@ func TestTaskTraceUndoTransferLegacyItems(t *testing.T) {
 	require.NoError(t, snap.checkLegacyTransfer(state("new", "keep"), 2))
 	require.Error(t, snap.checkLegacyTransfer(state("new", "replaced"), 2))
 }
+
+func TestTaskTraceOrderGrantPermutations(t *testing.T) {
+	// One block of three pending rows can be released in six different
+	// orders. In each step only the newly writable row may be published.
+	for _, tc := range []struct{ grant, side, anchor, want string }{
+		{"cba", "a", "d", "dabcef"},
+		{"fed", "b", "a", "fedabc"},
+	} {
+		for _, grant := range []string{"012", "021", "102", "120", "201", "210"} {
+			g := taskTraceOrderGrants{keys: map[string]string{}, held: map[string]bool{}}
+			order := strings.Split("abcdef", "")
+			for _, id := range order {
+				digest := taskTraceTeamVersion(id)
+				g.keys[digest[:24]], g.keys[digest[:19]] = id, id
+			}
+			for _, id := range strings.Split(tc.grant, "") {
+				g.held[id] = true
+				g.parked = append(g.parked, TaskTraceTeamSyncCheckpoint{
+					ID:         taskTraceTeamVersion(id)[:24],
+					Generation: strings.Repeat("0", 16) + tc.side + taskTraceTeamVersion(tc.anchor)[:19],
+				})
+			}
+			for i := range len(grant) {
+				id := string(tc.grant[grant[i]-'0'])
+				delete(g.held, id)
+				g.split()
+				g.parked = slices.DeleteFunc(g.parked, func(row TaskTraceTeamSyncCheckpoint) bool {
+					if g.item(row) != id {
+						return false
+					}
+					order = taskTraceResumeOrder(order, id, g.keys[row.Generation[17:]], row.Generation[16] == 'a')
+					return true
+				})
+			}
+			require.Equal(t, tc.want, strings.Join(order, ""), "grant order %s", grant)
+		}
+	}
+}
+
+func TestTaskTracePendingOrderNeighbors(t *testing.T) {
+	before := strings.Split("abcdef", "")
+	n := taskTraceOrderNeighbors(before, map[string]bool{"b": true, "e": true})
+	for _, tc := range []struct{ id, after, before string }{
+		{"a", "bb", "bb"},
+		{"c", "ab", "be"},
+		{"d", "ab", "be"},
+		{"f", "ae", "ae"},
+	} {
+		key := taskTraceTeamVersion(tc.id)[:19]
+		for side, expected := range map[string]string{"a": tc.after, "b": tc.before} {
+			require.Equal(t, expected[:1]+taskTraceTeamVersion(expected[1:])[:19], n[side+key])
+		}
+	}
+	require.Empty(t, taskTraceOrderNeighbors(before, nil))
+}

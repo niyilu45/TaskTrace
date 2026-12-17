@@ -198,14 +198,13 @@ func TaskTraceNotificationHistory(s *xorm.Session, a web.Auth) ([]TaskTraceNotif
 	if err != nil {
 		return nil, err
 	}
-	// Never hold the history lock while acquiring the collaboration lock: clearing
-	// a team notification already holds the collaboration lock before archiving.
-	taskTraceTeamMu.Lock()
-	defer taskTraceTeamMu.Unlock()
+	// Read the same atomic snapshot as ordinary team status. Do not hold
+	// the collaboration lock while checking network shares or comments.
 	team, err := taskTraceTeamLoadState()
 	if err != nil {
 		return nil, err
 	}
+	view := newTaskTraceTeamHistoryView(u.Username)
 	result := make([]TaskTraceNotificationHistoryEntry, 0, len(state.Entries))
 	for _, record := range state.Entries {
 		entry := record.TaskTraceNotificationHistoryEntry
@@ -220,14 +219,9 @@ func TaskTraceNotificationHistory(s *xorm.Session, a web.Auth) ([]TaskTraceNotif
 			}
 		}
 		if entry.Team != nil {
-			if taskTraceTeamEventNotice(entry.Team.ID) {
-				entry.Team = taskTraceTeamResolveArchivedNotice(s, &team, &record)
+			if entry.Team.ShareID != "" {
+				entry.Team = view.resolve(s, &team, &record)
 				if entry.Team == nil {
-					continue
-				}
-			} else if binding := taskTraceTeamFindBinding(&team, entry.Team.ShareID); binding != nil {
-				taskTraceTeamResolveNotificationTarget(s, binding, entry.Team)
-				if !taskTraceTeamNoticeVisible(binding, entry.Team) {
 					continue
 				}
 			}

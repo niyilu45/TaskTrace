@@ -230,11 +230,11 @@ type TaskTraceTeamConfigureRequest struct {
 }
 
 type TaskTraceTeamNotificationsReadRequest struct {
-	IDs []string `json:"ids" doc:"Notification IDs to mark as read. An empty list marks all existing notifications read without deleting them."`
+	IDs []string `json:"ids" doc:"Notification IDs to mark as read. An empty list marks all currently visible notifications read without deleting them."`
 }
 
 type TaskTraceTeamNotificationsDeleteRequest struct {
-	IDs []string `json:"ids" doc:"Notification IDs to delete. An empty list deletes all existing notifications for the current user."`
+	IDs []string `json:"ids" doc:"Notification IDs to delete. An empty list clears all currently visible notifications for the current user."`
 }
 
 type TaskTraceTeamResolution struct {
@@ -4032,9 +4032,9 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 }
 
 func TaskTraceTeamNotificationsDelete(s *xorm.Session, a web.Auth, request TaskTraceTeamNotificationsDeleteRequest) (*TaskTraceTeamStatus, error) {
-	taskTraceTeamMu.Lock()
-	defer taskTraceTeamMu.Unlock()
-	u, err := user.GetFromAuth(a)
+	taskTraceTeamNoticeMu.Lock()
+	defer taskTraceTeamNoticeMu.Unlock()
+	selected, err := taskTraceTeamSelectNotifications(request.IDs)
 	if err != nil {
 		return nil, err
 	}
@@ -4042,53 +4042,46 @@ func TaskTraceTeamNotificationsDelete(s *xorm.Session, a web.Auth, request TaskT
 	if err != nil {
 		return nil, err
 	}
-	selected := map[string]bool{}
-	deleteAll := len(request.IDs) == 0
-	for _, id := range request.IDs {
-		if parsed, parseErr := uuid.Parse(id); parseErr == nil {
-			selected[parsed.String()] = true
-		} else {
-			return nil, errors.New("invalid team notification ID")
-		}
-	}
+	// Use the exact snapshot returned to the caller. Collect each visible
+	// route before deduplication, never rescan a directory for new arrivals.
 	archived := []taskTraceNotificationHistoryRecord{}
-	targets := taskTraceTeamNoticeIndex{}
 	paths := []string{}
-	for i := range state.Bindings {
-		dir := filepath.Join(taskTraceTeamShareDir(state.Bindings[i].Repository, state.Bindings[i].ShareID), "notifications", strings.ToLower(u.Username))
-		entries, readErr := os.ReadDir(dir)
-		if os.IsNotExist(readErr) {
-			continue
+	alternates := map[string][]taskTraceTeamNoticeTarget{}
+	status, err := taskTraceTeamStatusLockedWithAccessScan(s, a, state, false, func(notice TaskTraceTeamNotification, path string, visible bool) {
+		if !selected.matches(notice) {
+			return
 		}
-		if readErr != nil {
-			return nil, readErr
-		}
-		for _, entry := range entries {
-			id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") || (!deleteAll && !selected[id]) {
-				continue
+		if !visible {
+			// Keep only the route to an overlapping event. Never archive
+			// hidden content or remove the hidden inbox file.
+			if taskTraceTeamEventNotice(notice.ID) {
+				alternates[notice.ID] = append(alternates[notice.ID], taskTraceTeamNoticeTarget{ShareID: notice.ShareID, NodeID: notice.NodeID})
 			}
-			path := filepath.Join(dir, entry.Name())
-			var notice TaskTraceTeamNotification
-			if err := taskTraceTeamReadJSON(path, &notice); err != nil {
-				return nil, err
-			}
-			notice.ID, notice.ShareID = id, state.Bindings[i].ShareID
-			targets.resolve(s, &state.Bindings[i], &notice)
-			archived = append(archived, taskTraceNotificationHistoryRecord{TaskTraceNotificationHistoryEntry: TaskTraceNotificationHistoryEntry{ID: taskTraceTeamNotificationHistoryKey(notice.ShareID, id), Team: &notice}})
-			paths = append(paths, path)
+			return
 		}
+		key := taskTraceTeamNotificationHistoryKey(notice.ShareID, notice.ID)
+		archived = append(archived, taskTraceNotificationHistoryRecord{
+			TaskTraceNotificationHistoryEntry: TaskTraceNotificationHistoryEntry{ID: key, Team: &notice},
+		})
+		paths = append(paths, path)
+	})
+	if err != nil {
+		return nil, err
 	}
 	// Persist history before removing any shared notification. Personal receipts
 	// also let read-only members clear their own inbox and suppress old replays.
-	if err := taskTraceArchiveNotifications(u.Username, taskTraceTeamGroupArchived(archived)); err != nil {
+	archived = taskTraceTeamGroupArchived(archived)
+	for i := range archived {
+		archived[i].Alternates = append(archived[i].Alternates, alternates[archived[i].Team.ID]...)
+	}
+	if err := taskTraceArchiveNotifications(status.Username, archived); err != nil {
 		return nil, err
 	}
 	for _, path := range paths {
 		_ = os.Remove(path)
 	}
-	status, err := taskTraceTeamStatusLockedFast(s, a, state)
-	return &status, err
+	status.Notifications = slices.DeleteFunc(status.Notifications, selected.matches)
+	return &status, nil
 }
 
 type taskTraceTeamNoticeComment struct {
@@ -4149,11 +4142,13 @@ func (index taskTraceTeamNoticeIndex) resolve(s *xorm.Session, binding *TaskTrac
 	}
 }
 
-func taskTraceTeamResolveNotificationTarget(s *xorm.Session, binding *TaskTraceTeamBinding, notice *TaskTraceTeamNotification) {
-	taskTraceTeamNoticeIndex{}.resolve(s, binding, notice)
+func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, username string) []TaskTraceTeamNotification {
+	return taskTraceTeamScanNotices(s, binding, username, nil, nil)
 }
 
-func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, username string) []TaskTraceTeamNotification {
+type taskTraceTeamNoticeVisitor func(notice TaskTraceTeamNotification, path string, visible bool)
+
+func taskTraceTeamScanNotices(s *xorm.Session, binding *TaskTraceTeamBinding, username string, manifest *TaskTraceTeamManifest, visit taskTraceTeamNoticeVisitor) []TaskTraceTeamNotification {
 	dir := filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "notifications", strings.ToLower(username))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -4168,14 +4163,20 @@ func taskTraceTeamNotifications(s *xorm.Session, binding *TaskTraceTeamBinding, 
 			continue
 		}
 		var notice TaskTraceTeamNotification
-		if taskTraceTeamReadJSON(filepath.Join(dir, entry.Name()), &notice) == nil {
+		path := filepath.Join(dir, entry.Name())
+		if taskTraceTeamReadJSON(path, &notice) == nil {
 			if history.Dismissed[taskTraceTeamNotificationHistoryKey(binding.ShareID, notice.ID)] {
 				continue
 			}
+			notice.ShareID = binding.ShareID
 			notice.Read = read[notice.ID] || history.ReadEvents[notice.ID]
 			notice.Avatar = taskTraceTeamSafeAvatar(notice.Avatar)
 			targets.resolve(s, binding, &notice)
-			if taskTraceTeamNoticeVisible(binding, &notice) {
+			visible := taskTraceTeamNoticeVisible(binding, &notice) && (manifest == nil || taskTraceTeamCanReadNotice(manifest, username, &notice))
+			if visit != nil {
+				visit(notice, path, visible)
+			}
+			if visible {
 				result = append(result, notice)
 			}
 		}
@@ -4252,14 +4253,46 @@ func taskTraceTeamMergeProfile(current, incoming TaskTraceTeamMemberProfile) Tas
 }
 
 func taskTraceTeamStatusLocked(s *xorm.Session, a web.Auth, state taskTraceTeamState) (TaskTraceTeamStatus, error) {
-	return taskTraceTeamStatusLockedWithAccessScan(s, a, state, true)
+	return taskTraceTeamStatusLockedWithAccessScan(s, a, state, true, nil)
 }
 
 func taskTraceTeamStatusLockedFast(s *xorm.Session, a web.Auth, state taskTraceTeamState) (TaskTraceTeamStatus, error) {
-	return taskTraceTeamStatusLockedWithAccessScan(s, a, state, false)
+	return taskTraceTeamStatusLockedWithAccessScan(s, a, state, false, nil)
 }
 
-func taskTraceTeamStatusLockedWithAccessScan(s *xorm.Session, a web.Auth, state taskTraceTeamState, scanAccess bool) (TaskTraceTeamStatus, error) {
+// Current and archived notices must use the same live rights. When the
+// share is offline, keep the last applied membership and restrictions.
+func taskTraceTeamStatusManifest(binding *TaskTraceTeamBinding, username string) (TaskTraceTeamManifest, error) {
+	manifest := TaskTraceTeamManifest{Owner: binding.Owner, Members: binding.Members}
+	manifestErr := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json"), &manifest)
+	if manifestErr != nil {
+		manifest = TaskTraceTeamManifest{Owner: binding.Owner, Members: binding.Members}
+	}
+	if manifestErr == nil && !taskTraceTeamContainsMember(manifest.Members, username) && !taskTraceTeamMembersEqual(binding.Owner, username) {
+		return TaskTraceTeamManifest{}, errTaskTraceMembershipRemoved
+	}
+	if len(binding.DeniedRead) > 0 {
+		if manifest.Permissions == nil {
+			manifest.Permissions = map[string][]TaskTraceTeamMemberPermission{}
+		}
+		// Status remains at most as permissive as the last applied view,
+		// including when a network error prevents reading the manifest.
+		for key := range binding.DeniedRead {
+			if manifestErr != nil || !strings.Contains(key, taskTraceTeamOutstandingPermissionSeparator) {
+				manifest.Permissions[key] = []TaskTraceTeamMemberPermission{{Username: username}}
+			}
+		}
+	}
+	manifest.Members = taskTraceTeamNormalizeMembers(manifest.Members, manifest.Owner)
+	return manifest, manifestErr
+}
+
+func taskTraceTeamCanReadNotice(manifest *TaskTraceTeamManifest, username string, notice *TaskTraceTeamNotification) bool {
+	return notice.NodeID == "" || (taskTraceTeamCan(manifest, notice.NodeID, "", username, false) &&
+		taskTraceTeamCan(manifest, notice.NodeID, notice.OutstandingID, username, false))
+}
+
+func taskTraceTeamStatusLockedWithAccessScan(s *xorm.Session, a web.Auth, state taskTraceTeamState, scanAccess bool, visit taskTraceTeamNoticeVisitor) (TaskTraceTeamStatus, error) {
 	u, err := user.GetFromAuth(a)
 	if err != nil {
 		return TaskTraceTeamStatus{}, err
@@ -4276,27 +4309,10 @@ func taskTraceTeamStatusLockedWithAccessScan(s *xorm.Session, a web.Auth, state 
 		taskTraceTeamProfileKey(u.Username): {Username: u.Username, DisplayName: u.Name, Email: u.Email, Avatar: taskTraceTeamAvatarDataURI(s, u.Username)},
 	}
 	for _, binding := range state.Bindings {
-		manifest := TaskTraceTeamManifest{Owner: binding.Owner, Members: binding.Members}
-		manifestErr := taskTraceTeamReadManifest(filepath.Join(taskTraceTeamShareDir(binding.Repository, binding.ShareID), "manifest.json"), &manifest)
-		if manifestErr != nil {
-			manifest = TaskTraceTeamManifest{Owner: binding.Owner, Members: binding.Members}
-		}
-		if manifestErr == nil && !taskTraceTeamContainsMember(manifest.Members, u.Username) && !taskTraceTeamMembersEqual(binding.Owner, u.Username) {
+		manifest, manifestErr := taskTraceTeamStatusManifest(&binding, u.Username)
+		if errors.Is(manifestErr, errTaskTraceMembershipRemoved) {
 			continue
 		}
-		if len(binding.DeniedRead) > 0 {
-			if manifest.Permissions == nil {
-				manifest.Permissions = map[string][]TaskTraceTeamMemberPermission{}
-			}
-			// Status remains at most as permissive as the last applied view,
-			// including when a network error prevents reading the manifest.
-			for key := range binding.DeniedRead {
-				if manifestErr != nil || !strings.Contains(key, taskTraceTeamOutstandingPermissionSeparator) {
-					manifest.Permissions[key] = []TaskTraceTeamMemberPermission{{Username: u.Username}}
-				}
-			}
-		}
-		manifest.Members = taskTraceTeamNormalizeMembers(manifest.Members, manifest.Owner)
 		if manifestErr == nil {
 			// Names remain visible while a share is offline, but an unreadable
 			// manifest cannot authorize adding Windows access for those names.
@@ -4341,12 +4357,8 @@ func taskTraceTeamStatusLockedWithAccessScan(s *xorm.Session, a web.Auth, state 
 		}
 		status.Bindings = append(status.Bindings, row)
 		status.Conflicts = append(status.Conflicts, conflicts...)
-		for _, notice := range taskTraceTeamNotifications(s, &binding, u.Username) {
-			if notice.NodeID == "" || (taskTraceTeamCan(&manifest, notice.NodeID, "", u.Username, false) &&
-				taskTraceTeamCan(&manifest, notice.NodeID, notice.OutstandingID, u.Username, false)) {
-				status.Notifications = append(status.Notifications, notice)
-			}
-		}
+		notices := taskTraceTeamScanNotices(s, &binding, u.Username, &manifest, visit)
+		status.Notifications = append(status.Notifications, notices...)
 		for _, profile := range taskTraceTeamProfiles(&binding) {
 			key := taskTraceTeamProfileKey(profile.Username)
 			profiles[key] = taskTraceTeamMergeProfile(profiles[key], profile)

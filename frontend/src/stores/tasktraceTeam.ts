@@ -218,8 +218,11 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 		return run(signal => tasktraceTeamNotificationsDelete({body: {ids}, signal}))
 	}
 
-	async function markNotificationsRead(ids: string[] = []) {
-		return run(signal => tasktraceTeamNotificationsRead({body: {ids}, signal}))
+	async function markNotificationsRead(ids: string[]) {
+		// An empty list is a wildcard to the server. Snapshot before entering the write queue.
+		const selected = ids.filter(id => id.trim())
+		if (!selected.length) return status.value
+		return run(signal => tasktraceTeamNotificationsRead({body: {ids: selected}, signal}))
 	}
 
 	async function searchMembers(query: string, signal?: AbortSignal, quick = false): Promise<TaskTraceTeamMemberCandidate[]> {

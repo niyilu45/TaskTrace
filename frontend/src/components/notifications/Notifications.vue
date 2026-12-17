@@ -218,6 +218,8 @@
 						v-if="markableUnread > 0"
 						variant="tertiary"
 						class="mbs-2 is-fullwidth"
+						:loading="markingAllRead"
+						:disabled="markingAllRead"
 						@click="markAllRead"
 					>
 						{{ $t('notification.markAllRead') }}
@@ -288,6 +290,7 @@ import {scrollAndHighlightComment} from '@/components/tasks/partials/commentRepl
 import TeamMemberIdentity from '@/components/tasks/partials/TeamMemberIdentity.vue'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {exportNotificationPath} from '@/helpers/exportNotification'
+import {runWrites} from '@/helpers/runWrites'
 import {tasktraceExportReveal, notificationsDelete, tasktraceNotificationHistoryList, type TaskTraceTeamNotification} from '@/client/generated'
 
 const {subscribe, connected: wsConnected} = useWebSocket()
@@ -302,6 +305,7 @@ const allNotifications = ref<INotification[]>([])
 const showNotifications = ref(false)
 const showHistory = ref(false)
 const clearingAll = ref(false)
+const markingAllRead = ref(false)
 const showUpdateDetails = ref(false)
 const popup = ref<HTMLElement | null>(null)
 const readingNotifications = ref<INotification[]>([])
@@ -379,7 +383,17 @@ async function loadMoreNotifications() {
 const unreadNotifications = computed(() => {
 	return allNotifications.value.filter(n => n.name !== '' && n.readAt === null).length + (updateStore.shouldNotify ? 1 : 0) + (isLocalBuild ? teamStore.activityCount : 0)
 })
-const markableUnread = computed(() => notifications.value.filter(n => n.readAt === null).length + (isLocalBuild ? teamStore.unreadNotificationCount : 0))
+// The open list is frozen. Include only displayed notices still visible to this user.
+const unreadTeamIds = computed(() => {
+	const ids = new Set<string>()
+	if (!isLocalBuild) return ids
+	const current = new Set(teamStore.status.notifications?.filter(n => !n.read).map(n => n.id))
+	for (const notice of readingTeamNotifications.value) {
+		if (notice.id && !notice.read && current.has(notice.id)) ids.add(notice.id)
+	}
+	return ids
+})
+const markableUnread = computed(() => notifications.value.filter(n => n.readAt === null).length + unreadTeamIds.value.size)
 const notifications = computed(() => {
 	return (showNotifications.value ? readingNotifications.value : allNotifications.value).filter(n => n.name !== '')
 })
@@ -615,10 +629,9 @@ function notificationHasRoute(n: INotification): boolean {
 
 async function markNotificationRead(n: INotification) {
 	notificationsRevision++
-	n.read = true
 	if (allNotifications.value.some(item => item.id === n.id)) {
 		const notificationService = new NotificationService()
-		const saved = await notificationService.update(n)
+		const saved = await notificationService.update({...n, read: true})
 		notificationsRevision++
 		const current = allNotifications.value.find(item => item.id === n.id)
 		if (current) Object.assign(current, saved)
@@ -650,19 +663,34 @@ function to(n: INotification) {
 	}
 }
 
-async function markAllRead() {
-	notificationsRevision++
-	const notificationService = new NotificationService()
-	await Promise.all([
-		notifications.value.some(n => n.readAt === null) ? notificationService.markAllRead() : Promise.resolve(),
-		isLocalBuild && teamStore.unreadNotificationCount ? teamStore.markNotificationsRead() : Promise.resolve(),
-	])
-	notificationsRevision++
-	success({message: t('notification.markAllReadSuccess')})
+async function markTeamRead(ids: Set<string>) {
+	if (!ids.size) return
+	await teamStore.markNotificationsRead([...ids])
+	readingTeamNotifications.value = readingTeamNotifications.value.map(notice =>
+		notice.id && ids.has(notice.id) ? {...notice, read: true} : notice,
+	)
+}
 
-	allNotifications.value.forEach(n => n.readAt = new Date())
-	readingNotifications.value.forEach(n => n.readAt = new Date())
-	readingTeamNotifications.value = readingTeamNotifications.value.map(notice => ({...notice, read: true}))
+async function markAllRead() {
+	if (markingAllRead.value || !markableUnread.value) return
+	// Capture both lists before awaiting. A websocket update, a sync, or opening
+	// the refreshed list must not extend the user's selection.
+	const ordinary = notifications.value.filter(n => n.readAt === null)
+	const teamIds = unreadTeamIds.value
+	markingAllRead.value = true
+	try {
+		const results = await Promise.allSettled([
+			// The ordinary bulk endpoint also marks unseen rows. Use individual
+			// receipts, serialized to avoid competing writes on local SQLite.
+			runWrites(ordinary, markNotificationRead, false),
+			markTeamRead(teamIds),
+		])
+		const failures = results.filter(result => result.status === 'rejected')
+		if (failures.length) failures.forEach(result => showError(result.reason))
+		else success({message: t('notification.markAllReadSuccess')})
+	} finally {
+		markingAllRead.value = false
+	}
 }
 
 async function clearAll() {

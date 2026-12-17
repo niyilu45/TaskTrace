@@ -855,6 +855,7 @@ def test_overlapping_share_notifications(server):
         change_access(owner, member, "child", True)
         write_json(duplicate_path, duplicate)
         check(not sync(member)["notifications"], "old share replay revived a cleared event")
+        verify_notice_alternate_route(owner, member, folder, event, sync)
         # Matching text is never sufficient to combine two different reports.
         owner.request("POST", path, {"comment": progress(owner.name, "same report")})
         sync(owner)
@@ -4077,6 +4078,305 @@ def test_private_move_visibility(server):
                     reader.stop()
 
 
+def test_partial_order_grants(server):
+    """Releasing part of a delayed block must preserve its intended internal order."""
+    for moves, grant, expected, early in (
+        (("ad", "bd"), "ab", "cabdef", False),
+        (("db", "eb"), "ed", "adebcf", False),
+        (("ae", "be", "ce"), "bac", "dabcef", False),
+        (("fa", "ea", "da"), "def", "fedabc", False),
+        (("ad", "bd"), "ab", "cabdef", True),
+        (("ae", "ba"), "ba", "cdbaef", True),
+    ):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, other = peers
+            owner.post(checklist(*(item(k, "part-" + k) for k in "abcdef")))
+            exchange(*peers)
+            for key, target in moves:
+                reorder_item(writer, key, target)
+            verify_item_order(writer, expected)
+            pending = grant[1:] if early else grant
+            for key in pending:
+                change_access(owner, writer, "root/outstanding/" + key, False)
+            other.replace_list("part-c", "Independent edit")
+            other.sync()
+            writer.sync(pending=True)
+            owner.sync()
+            if not early:
+                verify_item_order(owner, "abcdef")
+            for i, key in enumerate(pending):
+                writer.stop()
+                change_access(owner, writer, "root/outstanding/" + key, True)
+                writer.start()
+                writer.sync(pending=i + 1 < len(pending))
+                owner.sync()
+                other.sync()
+                # An interim grant cannot publish any still-restricted drag.
+                held = pending[i + 1:]
+                stable = set("abcdef") - set(grant) | set(held)
+                actual = re.findall(r'data-id="([^"]+)"', owner.current_list()["comment"])
+                check([v for v in actual if v in stable] == sorted(stable), "early publication")
+            exchange(*peers)
+            for peer in peers:
+                verify_item_order(peer, expected)
+                check("Independent edit" in peer.current_list()["comment"], "order reverted another edit")
+            reorder_item(owner, "f", "b")
+            edited = owner.current_list()["comment"]
+            exchange(*peers)
+            for peer in peers:
+                verify_item_order(peer, re.findall(r'data-id="([^"]+)"', edited))
+
+
+def test_pending_order_lost_neighbor(server):
+    """Use the surviving visible neighbors when another member removes the original destination."""
+    for mode, expected in (("delete", "badef"), ("both", "baef"), ("hidden", "bacdef"), ("removed", "bcdef")):
+        with clients(server, "bob") as (owner, writer):
+            owner.post(checklist(*(item(k, "part-" + k) for k in "abcdef")))
+            exchange(owner, writer)
+            reorder_item(writer, "a", "d")
+            change_access(owner, writer, "root/outstanding/a", False)
+            writer.sync(pending=True)
+            if mode == "hidden":
+                change_access(owner, writer, "root/outstanding/c", False, readable=False)
+            else:
+                remove_item(owner, "a" if mode == "removed" else "c")
+                if mode == "both":
+                    remove_item(owner, "d")
+            owner.sync()
+            writer.sync(pending=mode != "removed")
+            writer.stop()
+            if mode != "removed":
+                change_access(owner, writer, "root/outstanding/a", True)
+            writer.start()
+            exchange(owner, writer)
+            verify_item_order(owner, expected)
+            if mode == "hidden":
+                verify_item_order(writer, "badef")
+                change_access(owner, writer, "root/outstanding/c", True)
+                exchange(owner, writer)
+            verify_item_order(writer, expected)
+
+
+def test_destination_order_during_transfer(server):
+    """An offline edit and destination reorder must survive the move, in either publication order."""
+    for move_first in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, sorter = peers
+            owner.post(checklist(item("entry", "Heading", "Before"), item("stay", "Keep")))
+            owner.task_id = node_id(owner, "child")
+            owner.post(checklist(item("a", "Neighbor"), item("b", "Other"), item("c", "Tail")))
+            owner.task_id = node_id(owner, "root")
+            exchange(*peers)
+            photo = pixel((81, 62, 19))
+            writer.replace_list("Before", "After" + writer.upload(photo))
+            writer.replace_list('data-id="entry"', 'data-done="true" data-id="entry"')
+            writer.stop()
+            transfer(owner, owner.task_id, node_id(owner, "child"))
+            sorter.task_id = node_id(sorter, "child")
+            reorder_item(sorter, "c", "a")
+            sorter.replace_list("Other", "Edited neighbor")
+            sorter.sync()
+            if move_first:
+                owner.sync()
+            writer.start()
+            writer.sync()
+            if not move_first:
+                owner.sync()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    check(not task_entries(peer, node_id(peer, "root")), "offline change recreated a source row")
+                    peer.task_id = node_id(peer, "child")
+                    entry, = task_entries(peer, peer.task_id)
+                    check("After" in entry and 'data-done="true"' in entry, "lost offline edit")
+                    peer.check_image(entry, photo)
+                    text = peer.current_list()["comment"]
+                    check(text.index("Tail") < text.index("Neighbor") < text.index("Edited neighbor"), "lost destination order")
+
+
+def test_notice_visible_bulk_actions(server):
+    """Bulk read and clear apply only to visible events, even after restoring access in stages."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, reader = peers
+        actions = "/tasktrace/team/notifications/"
+        history = "/tasktrace/notifications/history"
+        owner.post(checklist(item("x", "Hidden issue"), item("y", "Public issue")))
+        owner.post(progress(owner.name, "Parent report"))
+        child = f"/tasks/{node_id(owner, 'child')}/comments"
+        owner.request("POST", child, {"comment": progress(owner.name, "Child report")})
+        owner.request("POST", child, {"comment": "<p>Child discussion</p>"})
+        exchange(*peers)
+        original = member.sync()["notifications"]
+        hidden_item, = [n["id"] for n in original if n.get("outstanding_id") == "x"]
+        hidden_child = {n["id"] for n in original if n["node_id"] == "child"}
+        visible = {n["id"] for n in original} - hidden_child - {hidden_item}
+        check(len(hidden_child) == 2 and len(visible) == 2, "incomplete pre-revocation inbox")
+
+        for peer, action in ((member, "read"), (reader, "delete")):
+            for key in ("root/outstanding/x", "child"):
+                change_access(owner, peer, key, False, readable=False)
+            check({n["id"] for n in peer.sync()["notifications"]} == visible, "private notice exposed")
+            peer.request("POST", actions + action, {"ids": []})
+            if peer is reader:
+                # Clearing again with only hidden events must be a no-op.
+                peer.request("POST", actions + action, {"ids": []})
+            peer.stop()
+        owner.post("<p>During outage</p>")
+        owner.sync()
+        for peer in (member, reader):
+            peer.start()
+            current = peer.sync()["notifications"]
+            late, = [n["id"] for n in current if n["id"] not in visible]
+            restored = {late}
+            for key, ids in (("root/outstanding/x", {hidden_item}), ("child", hidden_child)):
+                change_access(owner, peer, key, True)
+                restored.update(ids)
+                for _ in range(2):
+                    inbox = peer.sync()["notifications"]
+                    archived = [row["team"] for row in peer.request("GET", history)]
+                    check({n["id"] for n in inbox if not n.get("read")} == restored,
+                          f"{peer.name}: bulk action affected hidden or later arrivals")
+                    check({n["id"] for n in inbox if n.get("read")} == (visible if peer is member else set()),
+                          f"{peer.name}: wrong read receipts")
+                    check({n["id"] for n in archived} == (visible if peer is reader else set()),
+                          f"{peer.name}: wrong archived events")
+                    check(len(inbox) + len(archived) == len(visible) + len(restored)
+                          and all(n.get("comment_id") for n in inbox + archived),
+                          "restored an incorrect or duplicate notification target")
+
+
+def test_notice_live_history_access(server):
+    """Read current permissions even when opening history before the next sync."""
+    with clients(server, "bob") as (owner, member):
+        actions = "/tasktrace/team/notifications/"
+        history = "/tasktrace/notifications/history"
+        owner.post(checklist(item("x", "Private"), item("y", "Public")))
+        owner.post(progress(owner.name, "Visible report"))
+        child = f"/tasks/{node_id(owner, 'child')}/comments"
+        owner.request("POST", child, {"comment": progress(owner.name, "Private report")})
+        exchange(owner, member)
+        files = {p: read_json(p) for p in (owner.folder / "notifications" / member.name).glob("*.json")}
+        before = member.sync()["notifications"]
+        visible = {n["id"] for n in before if n["node_id"] == "root" and n.get("outstanding_id") != "x"}
+        targets = ("child", "root/outstanding/x")
+        for key in targets:
+            change_access(owner, member, key, False, readable=False)
+        # Nothing has synchronized since the revocation. A stale status must not mark unseen rows read.
+        stale = [n["id"] for n in before]
+        result = member.request("POST", actions + "read", {"ids": stale})
+        check({n["id"] for n in result["notifications"] if n["read"]} == visible, "used stale task access")
+        member.request("POST", actions + "delete", {"ids": stale})
+        for key in targets:
+            change_access(owner, member, key, True)
+        inbox = member.sync()["notifications"]
+        check(len(inbox) == 2 and all(not n["read"] for n in inbox), "read hidden notifications")
+        member.request("POST", actions + "delete", {"ids": [n["id"] for n in inbox]})
+        check(len(member.request("GET", history)) == 4, "missing archived updates")
+        for key in targets:
+            change_access(owner, member, key, False, readable=False)
+        check({row["team"]["id"] for row in member.request("GET", history)} == visible,
+              "history exposed a revoked task or item before the next poll")
+        for key in targets:
+            change_access(owner, member, key, True)
+        check(len(member.request("GET", history)) == 4, "old permission cache hid restored history")
+        manifest = owner.folder / "manifest.json"
+        original = read_json(manifest)
+        write_json(manifest, dict(original, members=[owner.name]))
+        check(not member.request("GET", history), "removed member retained live history access")
+        write_json(manifest, original)
+        member.request("PUT", "/tasktrace/notifications/settings", {"max_entries": 1})
+        member.stop()
+        for path, notice in files.items():
+            write_json(path, notice)
+        member.start()
+        check(not member.sync()["notifications"] and len(member.request("GET", history)) == 1,
+              "replayed files revived cleared events after trimming history")
+
+
+def test_notice_legacy_bulk_scope(server):
+    """A legacy notice ID in two shares must not acknowledge a hidden copy in the other share."""
+    for explicit in (False, True):
+        with clients(server, "bob") as (owner, member):
+            _, received, folder = add_other_share(owner, member)
+            old = str(uuid.uuid4())
+            for container, node in ((owner.folder, "child"), (folder, "root")):
+                inbox = container / "notifications" / member.name
+                inbox.mkdir(parents=True, exist_ok=True)
+                write_json(inbox / (old + ".json"), dict(id=old, node_id=node, actor=owner.name, task_title="Legacy"))
+            actions = "/tasktrace/team/notifications/"
+            requested = [old] if explicit else []
+            for action in ("read", "delete"):
+                change_access(owner, member, "child", False, readable=False)
+                visible, = member.request("POST", SYNC)["notifications"]
+                check(visible["task_id"] == received, "wrong legacy target")
+                member.request("POST", actions + action, {"ids": requested})
+                change_access(owner, member, "child", True)
+                inbox = member.request("POST", SYNC)["notifications"]
+                child, = [n for n in inbox if n["node_id"] == "child"]
+                check(not child.get("read"), "legacy action reached hidden share")
+                check(len(inbox) == (2 if action == "read" else 1), "incorrect legacy notification count")
+            archived, = member.request("GET", "/tasktrace/notifications/history")
+            check(archived["team"]["task_id"] == received, "archived wrong legacy target")
+
+
+def verify_notice_alternate_route(owner, member, folder, event, sync):
+    """After archiving via a parent link, switching back to the child must still resolve the history."""
+    from types import SimpleNamespace
+
+    parent = SimpleNamespace(folder=folder)
+    history = "/tasktrace/notifications/history"
+    change_access(parent, member, "inner", False, readable=False)
+    check(not sync(member)["notifications"], "switching links recreated an unread event")
+    archived, = member.request("GET", history)
+    target = archived["team"]
+    check(target["share_id"] == owner.share and target["id"] == event and target.get("comment_id"),
+          "restored child link did not resolve the archived update")
+    change_access(owner, member, "child", False, readable=False)
+    check(not member.request("GET", history), "history remained visible after revoking both links")
+    change_access(owner, member, "child", True)
+    change_access(parent, member, "inner", True)
+    check(not sync(member)["notifications"], "restoring both links replayed a dismissed event")
+    check(len(member.request("GET", history)) == 1, "restoring both links duplicated history")
+
+
+def test_notice_concurrent_actions(server):
+    """A notification arriving during a stale read/clear action remains unread."""
+    with clients(server, "bob") as (owner, member):
+        actions = "/tasktrace/team/notifications/"
+        history = "/tasktrace/notifications/history"
+        for attempt in range(4):
+            owner.post(f"<p>Mark {attempt}</p>")
+            owner.post(f"<p>Archive {attempt}</p>")
+            exchange(owner, member)
+            inbox = member.sync()["notifications"]
+            first, second = [n["id"] for n in inbox if not n.get("read")]
+            owner.post(progress(owner.name, f"New report {attempt}"))
+            gate = threading.Barrier(3)
+
+            def deliver(action):
+                gate.wait(timeout=10)
+                if action == "send":
+                    owner.sync()
+                else:
+                    ids = [first] if action == "read" else [second]
+                    result = member.request("POST", actions + action, {"ids": ids})
+                    check(result["username"] == member.name and len(result["bindings"]) == 1,
+                          "action returned a partial collaboration status")
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(deliver, ("read", "delete", "send")))
+            member.stop()
+            member.start()
+            inbox = member.sync()["notifications"]
+            late, = [n["id"] for n in inbox if not n.get("read")]
+            check(late not in (first, second), "a new arrival was acknowledged by an unrelated action")
+            check(any(n["id"] == first and n["read"] for n in inbox), "lost simultaneous read")
+            saved = member.request("GET", history)
+            check(len(saved) == attempt + 1 and any(r["team"]["id"] == second for r in saved),
+                  "lost or duplicated simultaneous archive")
+            member.request("POST", actions + "read", {"ids": [late]})
+
+
 def test_parallel_reorder_undo(server):
     """Two disjoint drags and a third writer's edit survive either publication order."""
     def reorder(peer, key, before, undo=False):
@@ -6141,6 +6441,13 @@ def main():
         test_notice_task_visibility,
         test_notice_writes_during_downgrade,
         test_private_move_visibility,
+        test_partial_order_grants,
+        test_pending_order_lost_neighbor,
+        test_destination_order_during_transfer,
+        test_notice_visible_bulk_actions,
+        test_notice_live_history_access,
+        test_notice_legacy_bulk_scope,
+        test_notice_concurrent_actions,
         test_parallel_reorder_undo,
         test_undo_unpublished_transfer_after_edit,
         test_undo_transfer_after_sync,

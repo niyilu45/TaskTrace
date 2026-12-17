@@ -118,7 +118,7 @@ func taskTraceOrderBlocks(rows map[string]TaskTraceTeamSyncCheckpoint, order []s
 		for i < len(order) && rows[order[i]].ID != "" {
 			i++
 		}
-		if i-start > 1 {
+		if i > start {
 			after := i == len(order) || (start > 0 && rows[order[start]].Generation[16] == 'A')
 			if start == 0 && i == len(order) {
 				// No stationary row. Keep the first one as the pivot.
@@ -139,18 +139,62 @@ func taskTraceOrderBlocks(rows map[string]TaskTraceTeamSyncCheckpoint, order []s
 	}
 }
 
-func taskTraceParkOrders(s *xorm.Session, fresh map[string]TaskTraceTeamSyncCheckpoint, current string) error {
-	if len(fresh) > 1 {
-		_, order := taskTraceTeamOutstandingItems(current)
-		taskTraceOrderBlocks(fresh, order)
-	}
-	for _, row := range fresh {
-		row.Generation = strings.ToLower(row.Generation)
-		if _, err := s.ID(row.ID).Cols("generation").Update(&row); err != nil {
-			return err
+type taskTraceOrderGrants struct {
+	keys   map[string]string
+	held   map[string]bool
+	fresh  map[string]TaskTraceTeamSyncCheckpoint
+	parked []TaskTraceTeamSyncCheckpoint
+}
+
+func (g *taskTraceOrderGrants) item(row TaskTraceTeamSyncCheckpoint) string {
+	return g.keys[row.ID[len(row.ID)-24:]]
+}
+
+// Map each old anchor to the closest still-visible stationary row in
+// either direction, once per affected task rather than once per drag.
+// Only IDs are consulted. No hidden or deleted content can be restored.
+func taskTraceOrderNeighbors(before []string, available map[string]bool) map[string]string {
+	replacements := map[string]string{}
+	adjacent := ""
+	for _, id := range before {
+		hash := taskTraceTeamVersion(id)[:19]
+		if available[id] {
+			adjacent = "a" + hash
+		} else if adjacent != "" {
+			replacements["a"+hash], replacements["b"+hash] = adjacent, adjacent
 		}
 	}
-	return nil
+	adjacent = ""
+	for i := len(before) - 1; i >= 0; i-- {
+		id := before[i]
+		hash := taskTraceTeamVersion(id)[:19]
+		if available[id] {
+			adjacent = "b" + hash
+		} else if adjacent != "" {
+			replacements["b"+hash] = adjacent
+			if replacements["a"+hash] == "" {
+				replacements["a"+hash] = adjacent
+			}
+		}
+	}
+	return replacements
+}
+
+// A block is replayed from the outside towards its anchor. If one of
+// the closer rows has just been published, use it as the new boundary
+// for the still-pending rows beyond it, including after a restart.
+func (g *taskTraceOrderGrants) split() {
+	next := map[string]string{}
+	for i := len(g.parked) - 1; i >= 0; i-- {
+		row := &g.parked[i]
+		id := g.item(*row)
+		group := row.Generation[16:]
+		if !g.held[id] {
+			next[group] = taskTraceTeamVersion(id)[:19]
+		} else if target := next[group]; target != "" {
+			row.Generation = row.Generation[:17] + target
+		}
+	}
 }
 
 type taskTraceOrderChanges map[string][]TaskTraceTeamSyncCheckpoint
@@ -184,58 +228,116 @@ func (orders taskTraceOrderChanges) merge(s *xorm.Session, manifest *TaskTraceTe
 		}
 		return shared, false, nil
 	}
-	keys := make(map[string]string, len(items))
+	g := taskTraceOrderGrants{
+		keys:  make(map[string]string, len(items)*2),
+		held:  map[string]bool{},
+		fresh: map[string]TaskTraceTeamSyncCheckpoint{},
+	}
 	for id := range items {
 		hash := taskTraceTeamVersion(id)
-		keys[hash[:24]], keys[hash[:19]] = id, id
+		g.keys[hash[:24]], g.keys[hash[:19]] = id, id
 	}
-	held := map[string]bool{}
-	fresh := map[string]TaskTraceTeamSyncCheckpoint{}
-	var resumed []TaskTraceTeamSyncCheckpoint
 	for _, row := range receipts {
-		id := keys[row.ID[len(row.ID)-24:]]
-		neighbor := keys[row.Generation[17:]]
+		id := g.item(row)
 		if id != "" {
-			parked := row.Generation[16] == 'a' || row.Generation[16] == 'b'
+			deferred := row.Generation[16] == 'a' || row.Generation[16] == 'b'
+			if deferred {
+				g.parked = append(g.parked, row)
+			}
 			if !canWrite || !taskTraceTeamCan(manifest, node, id, actor, true) {
-				held[id] = true
-				if !parked {
-					fresh[id] = row
+				g.held[id] = true
+				if !deferred {
+					g.fresh[id] = row
 				}
 				continue
 			}
-			if parked && neighbor != "" {
-				resumed = append(resumed, row)
-			}
 		}
-		// Drop completed drags and never reinsert a deleted row or its anchor.
 		if err := taskTraceDropRemovalCheckpoint(s, row.ID); err != nil {
 			return nil, false, err
 		}
 	}
-	if err := taskTraceParkOrders(s, fresh, current); err != nil {
-		return nil, false, err
-	}
+	_, before := taskTraceTeamOutstandingItems(baseline)
+	_, after := taskTraceTeamOutstandingItems(current)
 	if canWrite {
-		_, before := taskTraceTeamOutstandingItems(baseline)
-		_, after := taskTraceTeamOutstandingItems(current)
-		after = slices.DeleteFunc(after, func(id string) bool { return held[id] })
-		shared = taskTraceApplyOrderChanges(shared, before, after)
+		visible := after
+		if len(g.held) > 0 {
+			visible = slices.DeleteFunc(slices.Clone(after), func(id string) bool { return g.held[id] })
+		}
+		shared = taskTraceApplyOrderChanges(shared, before, visible)
+	}
+	if len(g.fresh)+len(g.parked) > 0 {
+		if err := g.reconcile(s, manifest, node, actor, items, shared, before, after); err != nil {
+			return nil, false, err
+		}
+	}
+	return shared, len(g.held) > 0, nil
+}
+
+func (g *taskTraceOrderGrants) reconcile(s *xorm.Session, manifest *TaskTraceTeamManifest, node, actor string, items map[string]string, shared, before, after []string) error {
+	// The order still includes slots for removed rows and unresolved
+	// local versions. Only surviving shared rows can anchor a delayed drag.
+	readable := make(map[string]bool, len(items))
+	available := make(map[string]bool, len(items))
+	for id := range items {
+		readable[id] = taskTraceTeamCan(manifest, node, id, actor, false)
+		available[id] = !g.held[id] && readable[id]
+	}
+	var fallback map[string]string
+	rebase := func(row TaskTraceTeamSyncCheckpoint) TaskTraceTeamSyncCheckpoint {
+		if !available[g.keys[row.Generation[17:]]] {
+			if fallback == nil {
+				fallback = taskTraceOrderNeighbors(before, available)
+			}
+			if target := fallback[row.Generation[16:]]; target != "" {
+				row.Generation = row.Generation[:16] + target
+			}
+		}
+		return row
+	}
+	previous := make([]string, len(g.parked))
+	for i, row := range g.parked {
+		previous[i] = row.Generation
+		delete(available, g.item(row))
+	}
+	for i, row := range g.parked {
+		g.parked[i] = rebase(row)
+	}
+	g.split()
+	if len(g.fresh) > 0 {
+		taskTraceOrderBlocks(g.fresh, after)
+		for id, row := range g.fresh {
+			row.Generation = strings.ToLower(row.Generation)
+			g.fresh[id] = rebase(row)
+		}
+	}
+	var resumed []TaskTraceTeamSyncCheckpoint
+	for i, row := range g.parked {
+		id := g.item(row)
+		if !g.held[id] {
+			resumed = append(resumed, row)
+		} else if previous[i] != row.Generation {
+			g.fresh[id] = row
+		}
+	}
+	for _, row := range g.fresh {
+		if _, err := s.ID(row.ID).Cols("generation").Update(&row); err != nil {
+			return err
+		}
 	}
 	if len(resumed) > 0 {
-		taskTraceResumeVisibleOrders(shared, resumed, keys, manifest, node, actor)
+		taskTraceResumeVisibleOrders(shared, resumed, g.keys, readable)
 	}
-	return shared, len(held) > 0, nil
+	return nil
 }
 
 // A late grant may arrive after the list has changed. As for a live drag,
 // leave every slot the member cannot see untouched, including hidden rows
 // between the dragged row and its destination.
-func taskTraceResumeVisibleOrders(shared []string, resumed []TaskTraceTeamSyncCheckpoint, keys map[string]string, manifest *TaskTraceTeamManifest, node, actor string) {
+func taskTraceResumeVisibleOrders(shared []string, resumed []TaskTraceTeamSyncCheckpoint, keys map[string]string, readable map[string]bool) {
 	var visible []string
 	var slots []int
 	for i, id := range shared {
-		if taskTraceTeamCan(manifest, node, id, actor, false) {
+		if readable[id] {
 			visible = append(visible, id)
 			slots = append(slots, i)
 		}

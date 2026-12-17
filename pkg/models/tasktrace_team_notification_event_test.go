@@ -98,13 +98,14 @@ func TestTaskTraceTeamNoticeEventReceipts(t *testing.T) {
 	require.True(t, state.Dismissed[taskTraceTeamNotificationHistoryKey("parent", event)])
 	require.True(t, state.Dismissed[taskTraceTeamNotificationHistoryKey("child", event)])
 	team := taskTraceTeamState{Bindings: []TaskTraceTeamBinding{
-		{ShareID: "child", NodeTasks: map[string]int64{"child-node": 1}, DeniedRead: map[string]bool{"child-node": true}},
-		{ShareID: "parent", NodeTasks: map[string]int64{"parent-node": 2}},
+		{Repository: t.TempDir(), Owner: "Bob", ShareID: "child", NodeTasks: map[string]int64{"child-node": 1}, DeniedRead: map[string]bool{"child-node": true}},
+		{Repository: t.TempDir(), Owner: "Bob", ShareID: "parent", NodeTasks: map[string]int64{"parent-node": 2}},
 	}}
-	target := taskTraceTeamResolveArchivedNotice(nil, &team, &state.Entries[0])
+	view := newTaskTraceTeamHistoryView("Bob")
+	target := view.resolve(nil, &team, &state.Entries[0])
 	require.NotNil(t, target)
 	require.Equal(t, "parent", target.ShareID)
 	require.EqualValues(t, 2, target.TaskID)
 	team.Bindings[1].DeniedRead = map[string]bool{"parent-node": true}
-	require.Nil(t, taskTraceTeamResolveArchivedNotice(nil, &team, &state.Entries[0]))
+	require.Nil(t, view.resolve(nil, &team, &state.Entries[0]))
 }
