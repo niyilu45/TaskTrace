@@ -17,6 +17,7 @@
 package models
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
@@ -77,6 +78,71 @@ func taskTraceOutstandingDeletionActivity(body, id string) bool {
 	return false
 }
 
+// A delete competes with retaining an item, not separately with every edit
+// to that item. Apply the normal field merge to the surviving versions first.
+// Never infer their starting point from an arbitrary peer after a deletion.
+func taskTraceReviewItemRemoval(candidates []TaskTraceTeamSnapshot, node, field, base string, options []TaskTraceTeamConflictOption, local TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption) {
+	if len(options) < 3 {
+		return base, options
+	}
+	var removal *TaskTraceTeamConflictOption
+	var authors []string
+	for i, option := range options {
+		if option.Value == "" {
+			removal = &options[i]
+		} else {
+			authors = append(authors, strings.Split(option.Author, "、")...)
+		}
+	}
+	if removal == nil {
+		return base, options
+	}
+
+	start := base
+	var writers []TaskTraceTeamSnapshot
+	for _, snapshot := range candidates {
+		task := taskTraceTeamTaskMap(snapshot)[node]
+		current := taskTraceTeamFieldValue(task, field)
+		if current == "" {
+			continue
+		}
+		before := snapshot.Base[node]
+		previous := taskTraceTeamBaseValue(before, field)
+		if previous == "" || before.inferred || strings.Contains(previous, "data-tasktrace-removed-base") {
+			return base, options
+		}
+		if base == "" {
+			// The deletion was published first. Only active writers with
+			// the same confirmed prior row can provide a common ancestor.
+			prior := taskTraceTeamCanonicalFieldValue(task, field, previous)
+			if prior == taskTraceTeamCanonicalFieldValue(task, field, current) {
+				continue
+			}
+			if start == "" {
+				start = prior
+			} else if prior != start {
+				return base, options
+			}
+		}
+		writers = append(writers, snapshot)
+	}
+
+	merged, choices, ok := taskTraceMergeItemParts(writers, node, field, start, local)
+	if !ok || len(writers) == 0 {
+		return base, options
+	}
+	if len(choices) == 0 {
+		sort.Strings(authors)
+		choices = append(choices, TaskTraceTeamConflictOption{Author: strings.Join(slices.Compact(authors), "、"), Value: merged})
+	}
+	choices = append(choices, *removal)
+	taskTraceTeamSortConflictOptions(choices)
+	if base == "" {
+		return "", choices
+	}
+	return merged, choices
+}
+
 // taskTraceTeamFindMergeField distinguishes missing peer data from an actual
 // deletion. Old peers may omit an item, including from the shared baseline.
 // Only an authorized delete/move operation can contribute an empty version.
@@ -105,13 +171,12 @@ func taskTraceTeamFindMergeField(snapshots []TaskTraceTeamSnapshot, manifest *Ta
 			return merged, choices, len(choices) > 0
 		}
 	}
-	// An accepted removal is independent of the original author's current
-	// access. Keep the normal three-way result, including a genuine edit
-	// versus delete conflict, even if the activity comment has been cleared.
-	if base == "" && manifest != nil && manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, node, id)] == "removed" {
-		return value, options, conflict
-	}
-	if taskTraceTeamHasOutstandingRemoval(candidates, manifest, node, id, requiredResolution) {
+	// A committed removal remains valid after history cleanup or revocation.
+	removed := base == "" && manifest != nil && manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, node, id)] == "removed"
+	if removed || taskTraceTeamHasOutstandingRemoval(candidates, manifest, node, id, requiredResolution) {
+		if conflict {
+			value, options = taskTraceReviewItemRemoval(candidates, node, field, base, options, local)
+		}
 		return value, options, conflict
 	}
 	if conflict {

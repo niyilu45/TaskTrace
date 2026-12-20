@@ -778,8 +778,67 @@ type taskTraceTeamMarkerValue struct {
 	Editor string `json:"editor,omitempty"`
 }
 
+// A copied daily entry retains its hidden comment ID. Inside a checklist,
+// operation snapshot or progress reference it belongs to the quoted source,
+// never to the enclosing record. Older editors also placed a record's own
+// marker before its references, so requiring a trailing marker loses identity.
+// Remove only the exact comment bytes to keep retries and attachment URLs intact.
+func taskTraceTeamWithoutQuotedMarkers(body string) string {
+	_, rest, marked := strings.Cut(body, "<!--tasktrace-team:")
+	if !marked {
+		return body
+	}
+	if _, tail, closed := strings.Cut(rest, "-->"); !closed || strings.TrimSpace(tail) == "" {
+		return body
+	}
+
+	checklist := taskTraceTeamIsOutstanding(body)
+	reader := html.NewTokenizer(strings.NewReader(body))
+	var result strings.Builder
+	var container string
+	depth, offset, cursor := 0, 0, 0
+	for {
+		kind := reader.Next()
+		start := offset
+		offset += len(reader.Raw())
+		switch kind {
+		case html.ErrorToken:
+			if cursor == 0 {
+				return body
+			}
+			result.WriteString(body[cursor:])
+			return result.String()
+		case html.TextToken, html.SelfClosingTagToken, html.DoctypeToken:
+			continue
+		case html.StartTagToken:
+			token := reader.Token()
+			if depth > 0 {
+				if token.Data == container {
+					depth++
+				}
+				continue
+			}
+			node := &html.Node{Type: html.ElementNode, Data: token.Data, Attr: token.Attr}
+			if (checklist && (token.Data == "ul" || token.Data == "li")) || taskTraceOutstandingNoteNode(node) ||
+				taskTraceAttribute(node, "data-tasktrace-review-change") == "1" ||
+				taskTraceAttribute(node, "data-tasktrace-reference") == "1" {
+				container, depth = token.Data, 1
+			}
+		case html.EndTagToken:
+			if depth > 0 && reader.Token().Data == container {
+				depth--
+			}
+		case html.CommentToken:
+			if depth > 0 && taskTraceTeamMarker.Match(reader.Raw()) {
+				result.WriteString(body[cursor:start])
+				cursor = offset
+			}
+		}
+	}
+}
+
 func taskTraceTeamReadMarker(body string) (taskTraceTeamMarkerValue, bool) {
-	match := taskTraceTeamMarker.FindStringSubmatch(body)
+	match := taskTraceTeamMarker.FindStringSubmatch(taskTraceTeamWithoutQuotedMarkers(body))
 	if len(match) != 2 {
 		return taskTraceTeamMarkerValue{}, false
 	}
@@ -795,6 +854,7 @@ func taskTraceTeamReadMarker(body string) (taskTraceTeamMarkerValue, bool) {
 }
 
 func taskTraceTeamAddMarker(body, id, author string) string {
+	body = taskTraceTeamWithoutQuotedMarkers(body)
 	if _, ok := taskTraceTeamReadMarker(body); ok {
 		return body
 	}
@@ -3161,7 +3221,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		binding.RootTaskID = restoredRoot
 	}
 	if len(manifest.ItemRoutes) > 0 {
-		taskTraceRouteLocalPriorities(binding, &manifest, beforeProtection)
+		taskTraceRouteLocalPriorities(binding, &manifest, beforeProtection, heldItems, retainPending)
 		taskTraceRebaseReviewedMoves(&manifest, resolutions, snapshots)
 		for i := range snapshots {
 			taskTraceProjectItemRoutes(&snapshots[i], &manifest)

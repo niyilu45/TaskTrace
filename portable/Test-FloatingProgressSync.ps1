@@ -58,6 +58,24 @@ internal sealed partial class FloatingWindow {
             throw new Exception("An independent insertion disappeared");
         Console.WriteLine("PASS disjoint daily paragraphs, competing revisions, insertions, removals, primary and previous versions.");
     }
+    static void TestQuotedRecordIdentity() {
+        string source="<p>Original</p>"+FloatingTeamMarkerHtml("quoted","alice");
+        string own=FloatingTeamMarkerHtml("actual","bob");
+        foreach(string html in new[]{
+            "<ul><li data-id=\"entry\"><aside data-tasktrace-outstanding-note=\"true\">"+source+"</aside></li></ul>",
+            "<h3 data-tasktrace-comment-type=\"outstanding\">List</h3><ul><li>"+source+"</li></ul>",
+            "<h3 data-tasktrace-comment-type=\"outstanding\">List</h3><ul><li>One</li>"+source+"</ul>",
+            "<section data-tasktrace-review-change=\"1\"><div data-review-field=\"after\">"+source+"</div></section>",
+            "<blockquote data-tasktrace-reference=\"1\"><blockquote>"+source+"</blockquote></blockquote>"
+        }) {
+            if(ReadFloatingTeamMarker(html)!=null)throw new Exception("Copied content took ownership of this record.");
+            foreach(string record in new[]{html+own,"<p>Before</p>"+own+html}) {
+                var marker=ReadFloatingTeamMarker(record);
+                if(marker==null || marker.id!="actual" || marker.author!="bob")throw new Exception("Record lost its own author.");
+            }
+        }
+        Console.WriteLine("PASS copied checklist, activity and progress reference identities.");
+    }
     static void TestAdjacentProgressEdits() {
         string a="<p>A0</p>",b="<p>B0</p>",c="<p>C0</p>",d="<p>D0</p>";
         string a1="<p>A1</p>",b1="<p>B1</p>",a2="<p>A2</p>",b2="<p>B2</p>",c2="<p>C2</p>";
@@ -368,6 +386,7 @@ internal sealed partial class FloatingWindow {
         TestRepeatedProgressRounds(day);
         TestProgressConnections(day);
         TestProgressAncestryBounds(day);
+        TestQuotedRecordIdentity();
         TestAdjacentProgressEdits();
         TestProgressEdgeImages();
         TestProgressLines();

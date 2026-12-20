@@ -264,6 +264,53 @@ func TestTaskTraceTeamItemFieldMerge(t *testing.T) {
 		require.True(t, taskTraceRememberParagraphDeltas(manifest, writers, "root", field, "", canonical(memo("Left", "<p>X</p><p>Y</p>"))))
 		require.Len(t, manifest.AcceptedFields, 1, "a note receipt must not acknowledge the losing title")
 	})
+	t.Run("RemovalKeepsIndependentEdits", func(t *testing.T) {
+		manifest := &TaskTraceTeamManifest{Owner: "a", ShareID: "test"}
+		original := state(` data-progress="20"`) + body + note
+		remove := peer("a", original, original)
+		remove.Tasks[0].Outstanding = ""
+		remove.Tasks[0].RemovedItems = []string{"one"}
+		rename := peer("b", original, state(` data-progress="20"`)+"Renamed"+note)
+		progress := peer("c", original, state(` data-progress="0"`)+body+note)
+		retained := canonical(state(` data-progress="0"`) + "Renamed" + note)
+
+		for _, published := range []bool{false, true} {
+			base := original
+			peers := []TaskTraceTeamSnapshot{remove, rename, progress}
+			if published {
+				base = ""
+				peers = peers[1:]
+				manifest.AcceptedFields = map[string]string{taskTraceRemovalCheckpoint("test", "root", "one"): "removed"}
+			}
+			value, choices, conflict := taskTraceTeamFindMergeField(peers, manifest, "root", field, base, "", TaskTraceTeamTask{})
+			require.True(t, conflict)
+			require.Len(t, choices, 2)
+			require.Equal(t, published, value == "")
+			var kept, deleted bool
+			for _, choice := range choices {
+				if choice.Value == "" {
+					deleted = true
+					continue
+				}
+				require.Equal(t, retained, canonical(choice.Value))
+				require.Contains(t, choice.Author, "b")
+				require.Contains(t, choice.Author, "c")
+				kept = true
+			}
+			require.True(t, kept && deleted)
+			slices.Reverse(peers)
+			_, again, _ := taskTraceTeamFindMergeField(peers, manifest, "root", field, base, "", TaskTraceTeamTask{})
+			require.Equal(t, choices, again)
+		}
+		// Without a common ancestor, a choice must never be synthesized
+		// from a stale copy or a newly-created item with a recycled ID.
+		for _, before := range []string{"Different", ""} {
+			other := peer("c", before, "Other")
+			_, options, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{rename, other}, manifest, "root", field, "", "", TaskTraceTeamTask{})
+			require.True(t, conflict)
+			require.Len(t, options, 3)
+		}
+	})
 	t.Run("LegacyMissingProgress", func(t *testing.T) {
 		base := state(` data-progress="80"`) + body
 		older := peer("older", body, body+note)

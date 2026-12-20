@@ -151,12 +151,36 @@ function itemField(detail: ConflictDetail) {
 	return detail.key === 'repeat' ? 'reminder' : detail.key
 }
 
+function combinedAuthors(first: string, second: string) {
+	return [...new Set([first, second].join('、').split('、').filter(Boolean))].join('、')
+}
+
+function removalChoices(versions: ReturnType<typeof conflictVersions>) {
+	// The base can already be the removal or the merged item. Keep its index
+	// for comparison and merge contributors only on the displayed choices.
+	const distinct = new Map<string, typeof versions[number]>()
+	for (const version of versions) {
+		const existing = distinct.get(version.value)
+		if (existing) {
+			existing.author = combinedAuthors(existing.author, version.author)
+			continue
+		}
+		const action = version.value ? '保留遗留事项' : '移除遗留事项'
+		const label = version.index === 0 ? `${action}（${version.label}）` : action
+		distinct.set(version.value, {...version, label})
+	}
+	return [...distinct.values()]
+}
+
 export function conflictChoices(conflict?: TaskTraceTeamConflict) {
 	const versions = conflict ? conflictVersions(conflict) : []
 	const fields = [...new Set(conflict?.item_fields)]
+	const item = conflict?.field?.startsWith('outstanding:')
+	const removal = item && versions.some(version => !version.value)
 	// Older servers, single-field conflicts and deletions use whole versions.
-	if (!conflict?.field?.startsWith('outstanding:') || fields.length < 2 || versions.some(version => !version.value)) {
-		return {versions, groups: [{field: 'whole', label: '选择此冲突要保留的版本', versions}], retained: []}
+	if (!item || fields.length < 2 || removal) {
+		const choices = removal ? removalChoices(versions) : versions
+		return {versions, groups: [{field: 'whole', label: '选择此冲突要保留的版本', versions: choices}], retained: []}
 	}
 
 	// A preview can change when an attachment arrives. Use the original value
@@ -166,7 +190,7 @@ export function conflictChoices(conflict?: TaskTraceTeamConflict) {
 		// target or inline formatting. Group by the same fields we submit.
 		const raw = disputedValues(version.value, fields)
 		if (raw) return raw
-		const details = version.value === version.preview ? version.details : conflictDetails(conflict.field, version.value)
+		const details = version.value === version.preview ? version.details : conflictDetails(conflict?.field, version.value)
 		return fields.map(field => details.filter(detail => itemField(detail) === field).map(detail => detail.comparison))
 	})
 	const groups = fields.map((field, index) => {
@@ -178,7 +202,7 @@ export function conflictChoices(conflict?: TaskTraceTeamConflict) {
 			if (!existing) {
 				distinct.set(key, {...version, details: version.details.filter(matches)})
 			} else if (existing.index !== 0 && version.author) {
-				existing.author = [...new Set([existing.author, version.author].join('、').split('、').filter(Boolean))].join('、')
+				existing.author = combinedAuthors(existing.author, version.author)
 			}
 		}
 		return {field, label: fieldLabels[field] || field, versions: [...distinct.values()]}

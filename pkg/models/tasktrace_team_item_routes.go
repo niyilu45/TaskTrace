@@ -304,9 +304,17 @@ func taskTraceAcknowledgeRoutedEdits(manifest *TaskTraceTeamManifest, observed [
 
 // Personal priority travels only inside this device's binding. The remote
 // snapshots and the manifest always remain free of personal preferences.
-func taskTraceRouteLocalPriorities(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, current TaskTraceTeamSnapshot) {
+func taskTraceRouteLocalPriorities(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, current TaskTraceTeamSnapshot, held taskTraceHeldItems, pending map[string]bool) {
 	tasks := taskTraceTeamTaskMap(current)
 	for _, r := range manifest.ItemRoutes {
+		// A held edit stays at its source until this device can import the
+		// move. Moving its priority early loses it if the item moves back.
+		if list := held[r.From]; list != nil && list.local[r.Item] != "" {
+			continue
+		}
+		if pending[r.From] && pending[r.To] {
+			continue
+		}
 		if taskTraceTeamBaseValue(binding.Base[r.From], r.field()) == "" {
 			continue
 		}

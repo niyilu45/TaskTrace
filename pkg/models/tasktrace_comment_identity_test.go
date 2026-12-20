@@ -29,6 +29,71 @@ import (
 	"xorm.io/xorm"
 )
 
+func TestTaskTraceTeamQuotedRecordMarkers(t *testing.T) {
+	source := taskTraceTeamAddMarker("", "source", "alice")
+	const list = `<h3 data-tasktrace-comment-type="outstanding">List</h3><ul><li data-id="one">`
+	const memo = `<aside data-tasktrace-outstanding-note hidden>`
+	const activity = `<p data-tasktrace-comment-type="item-activity" data-item-id="one">Edit</p>`
+	const snapshot = `<section data-tasktrace-review-change="1" hidden><div data-review-field="after">`
+	const quote = `<blockquote data-tasktrace-reference="1"><div data-tasktrace-reference-content="1">`
+	const photo = `<img src='/api/v1/tasks/1/attachments/7' />`
+	for name, pasted := range map[string]string{
+		"title":    list + "Title" + source + "</li></ul>",
+		"note":     list + memo + "<ul><li>Nested</li></ul>" + photo + source + "</aside></li></ul>",
+		"legacy":   "<ul><li>" + memo + source + "</aside></li></ul>",
+		"activity": activity + snapshot + "<section>" + source + "</section>" + source + "</div></section>",
+		"quote":    quote + photo + "<blockquote>Inner</blockquote>" + source + "</div></blockquote>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			clean := strings.ReplaceAll(pasted, source, "")
+			_, marked := taskTraceTeamReadMarker(pasted)
+			require.False(t, marked)
+			require.Equal(t, clean, normalizeDailyProgressMarker(pasted))
+			fresh := taskTraceTeamAddMarker(pasted, "operation", "bob")
+			require.Equal(t, taskTraceTeamAddMarker(clean, "operation", "bob"), fresh)
+			require.Equal(t, fresh, taskTraceTeamAddMarker(fresh, "retry", "carol"))
+
+			// Already marked rows keep their own ID through old-editor saves.
+			outer := taskTraceTeamMarker.FindString(taskTraceEditedProgressBody())
+			old := pasted + outer + "<p>Tail</p>"
+			marker, ok := taskTraceTeamReadMarker(old)
+			require.True(t, ok)
+			require.Equal(t, taskTraceTeamMarkerValue{ID: "correction", Author: "user2", Editor: `ORG\user1`}, marker)
+			require.Equal(t, clean+outer+"<p>Tail</p>", taskTraceTeamAddMarker(old, "retry", "carol"))
+		})
+	}
+
+	// Some editors kept the revision marker between the report and its quotes.
+	actual := taskTraceEditedProgressBody()
+	old := actual + quote + source + "</div></blockquote>"
+	require.Equal(t, actual+quote+"</div></blockquote>", normalizeDailyProgressMarker(old))
+	require.Equal(t, actual+"<p>Tail</p>", taskTraceTeamWithoutQuotedMarkers(actual+"<p>Tail</p>"))
+}
+
+func TestTaskTraceTeamUnsentMemoIdentity(t *testing.T) {
+	const heading = `<h3 data-tasktrace-comment-type="outstanding">List</h3>`
+	original := &TaskComment{ID: 1, Comment: taskTraceEditedProgressBody()}
+	memo := `<aside data-tasktrace-outstanding-note="true" hidden>` + original.Comment + `</aside>`
+	list := &TaskComment{ID: 2, Comment: heading + `<ul><li data-id="one">` + memo + `</li></ul>`}
+	history := &TaskComment{ID: 3, Comment: `<p data-tasktrace-comment-type="item-activity" data-item-id="one">Added</p>` +
+		`<section data-tasktrace-review-change="1"><div data-review-field="after">` + original.Comment + `</div></section>`}
+	binding := &TaskTraceTeamBinding{ShareID: "share"}
+	byID, duplicates := taskTraceTeamLocalCommentsByID(binding, "root", "bob", []*TaskComment{original, history})
+	require.Empty(t, duplicates)
+	require.Same(t, original, byID["correction"])
+	key := taskTraceTeamCommentID(binding.ShareID, "root", history, "bob")
+	require.Same(t, history, byID[key])
+	require.NotContains(t, byID, taskTraceTeamCommentID(binding.ShareID, "root", list, "bob"))
+	wire := taskTraceTeamAddMarker(taskTraceTeamQuoteHistory(history.Comment), key, "bob")
+	marker, ok := taskTraceTeamReadMarker(wire)
+	require.True(t, ok)
+	require.Equal(t, taskTraceTeamMarkerValue{ID: key, Author: "bob"}, marker)
+	require.Equal(t, 1, strings.Count(wire, "<!--tasktrace-team:"))
+	_, fields, found := taskTraceReviewSnapshot(wire)
+	require.True(t, found)
+	require.Equal(t, taskTraceTeamCommentContent(original.Comment), fields["after"])
+}
+
 func TestTaskTraceSharedDiscussionIdentity(t *testing.T) {
 	actor, binding, _, _ := taskTraceSharedParentForSubtask(t, true)
 	s := db.NewSession()

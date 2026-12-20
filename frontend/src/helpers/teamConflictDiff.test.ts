@@ -67,6 +67,24 @@ describe('team conflict differences', () => {
 		expect(versions[1].details.find(detail => detail.key === 'note')?.images).toContain('前<img src="/api/v1/tasks/1/attachments/1">后')
 		expect(versions[1].value).toBe('raw')
 	})
+	it('groups exact removal choices without losing names or collapsing different raw attachment values', () => {
+		const original = '<img src="tasktrace-team-attachment:old">'
+		const edited = '<img src="tasktrace-team-attachment:new">'
+		const preview = '<img src="/api/v1/tasks/1/attachments/1">'
+		const {versions, groups} = conflictChoices({
+			field: 'outstanding:item', base: original, base_preview: preview,
+			options: [
+				{author: '甲', value: ''},
+				{author: '甲、乙', value: ''},
+				{author: '丙', value: edited, preview},
+				{author: '丁', value: edited},
+			],
+		})
+		expect(versions.map(version => version.value)).toEqual([original, '', '', edited, edited])
+		expect(groups[0].versions.map(({index, author}) => [index, author])).toEqual([[0, ''], [1, '甲、乙'], [3, '丙、丁']])
+		expect(groups[0].versions[0].label).toContain('上次同步版本')
+	})
+
 	it('groups identical field values while retaining original indices and multiple member names', () => {
 		const {groups, retained} = conflictChoices({
 			field: 'outstanding:item', item_fields: ['content', 'note'],

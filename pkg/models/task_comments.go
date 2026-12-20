@@ -122,6 +122,7 @@ func (tc *TaskComment) checkCommentVersion(s *xorm.Session, saved string, replay
 // the new revision marker after the references. Keep its complete JSON (which
 // may include a separate editor) and leave ordinary comments/imports alone.
 func normalizeDailyProgressMarker(body string) string {
+	body = taskTraceTeamWithoutQuotedMarkers(body)
 	if strings.Count(body, "<!--tasktrace-team:") < 2 {
 		return body
 	}

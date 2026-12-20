@@ -100,3 +100,32 @@ func TestTaskTraceTeamDirectMoveAfterIntermediateDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskTraceTeamPrioritiesFollowImportedMoves(t *testing.T) {
+	const list = `<ul><li data-id="held">Waiting</li><li data-id="other">Ready</li></ul>`
+	manifest := &TaskTraceTeamManifest{
+		ItemRoutes: map[string]taskTraceItemRoute{
+			"root/outstanding/held":  {From: "root", To: "child", Item: "held"},
+			"root/outstanding/other": {From: "root", To: "child", Item: "other"},
+		},
+	}
+	binding := &TaskTraceTeamBinding{
+		Base:                  map[string]TaskTraceTeamBase{"root": {Outstanding: list}},
+		OutstandingPriorities: map[string]int{"root:held": 0, "root:other": 3},
+	}
+	current := TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{{NodeID: "root", Outstanding: list}}}
+
+	// Neither list can be updated while both tasks are retained.
+	taskTraceRouteLocalPriorities(binding, manifest, current, nil, map[string]bool{"root": true, "child": true})
+	require.Equal(t, map[string]int{"root:held": 0, "root:other": 3}, binding.OutstandingPriorities)
+
+	// Once only one item is held, its sibling can move immediately.
+	held := taskTraceHeldItems{"root": {local: map[string]string{"held": "Local edit"}}}
+	taskTraceRouteLocalPriorities(binding, manifest, current, held, nil)
+	require.Equal(t, map[string]int{"root:held": 0, "child:other": 3}, binding.OutstandingPriorities)
+
+	// An updated personal priority should follow the item on regrant.
+	binding.OutstandingPriorities["root:held"] = 1
+	taskTraceRouteLocalPriorities(binding, manifest, current, nil, nil)
+	require.Equal(t, map[string]int{"child:held": 1, "child:other": 3}, binding.OutstandingPriorities)
+}

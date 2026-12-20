@@ -209,6 +209,34 @@ describe('independent choices for an outstanding item', () => {
 		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
 	})
 
+	it.each([
+		{removedFirst: true, index: 2},
+		{removedFirst: false, index: 2},
+		{removedFirst: true, index: 0},
+		{removedFirst: false, index: 0},
+	])('offers each outcome once and submits the original whole value (removed first $removedFirst, index $index)', async ({removedFirst, index}) => {
+		const item = multiField()
+		const combined = {...item.options![0], author: '甲、乙、丙'}
+		const removal = {author: '丁', value: ''}
+		const options = removedFirst ? [removal, combined] : [combined, removal]
+		mocks.store.status.conflicts = [{
+			...item, item_fields: undefined, base: options[0].value, base_preview: removedFirst ? undefined : combined.preview, options,
+		}]
+		await nextTick()
+
+		const headings = wrapper!.findAll('[data-field="whole"] .version-heading')
+		expect(headings).toHaveLength(2)
+		expect(headings[removedFirst ? 0 : 1].text()).toMatch(/移除遗留事项.*丁/)
+		expect(headings[removedFirst ? 1 : 0].text()).toMatch(/保留遗留事项.*甲、乙、丙/)
+		expect(wrapper!.find('input:checked').exists()).toBe(false)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+		await choose('whole', index)
+		const value = index === 0 ? options[0].value : options[1].value
+		expect(wrapper!.find('.conflict-delete-hint').exists()).toBe(value === '')
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{conflict_id: 'item', value}])
+	})
+
 	it.each([true, false])('keeps whole-version behavior when deleting or editing a single field (deletion %s)', async deletion => {
 		const value = deletion ? '' : '<p>改动</p>'
 		mocks.store.status.conflicts = [{...multiField(), item_fields: deletion ? ['content', 'note'] : ['content'], options: [{author: '甲', value}]}]

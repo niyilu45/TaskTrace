@@ -25,6 +25,24 @@ describe('TaskTrace collaboration members', () => {
 })
 
 describe('TaskTrace team comment metadata', () => {
+	it.each([
+		'<ul><li data-id="entry"><aside data-tasktrace-outstanding-note="true">SOURCE</aside></li></ul>',
+		'<h3 data-tasktrace-comment-type="outstanding">List</h3><ul><li>SOURCE</li></ul>',
+		'<h3 data-tasktrace-comment-type="outstanding">List</h3><ul><li>One</li>SOURCE</ul>',
+		'<section data-tasktrace-review-change="1"><div data-review-field="after">SOURCE</div></section>',
+		'<blockquote data-tasktrace-reference="1"><blockquote>SOURCE</blockquote></blockquote>',
+	])('ignores copied metadata inside %s without losing the enclosing author', template => {
+		const record = {id: 'actual', author: 'bob', editor: 'dave'}
+		const source = serializeTeamCommentMarker({id: 'quoted', author: 'alice'})
+		const html = template.replace('SOURCE', '<p>Original</p>' + source)
+		const own = serializeTeamCommentMarker(record)
+		expect(readTeamCommentMarker(html)).toBeNull()
+		expect(teamCommentActor(html, 'fallback')).toBe('fallback')
+		expect(readTeamCommentMarker(html + own)).toEqual(record)
+		expect(teamCommentActor(html + own, 'fallback')).toBe('dave')
+		expect(readTeamCommentMarker('<p>Before</p>' + own + html)).toEqual(record)
+	})
+
 	it('shows the original LAN author on imported comments', () => {
 		const html = `<p>进展</p><!--tasktrace-team:${marker({id: 'one', author: 'alice'})}-->`
 		expect(readTeamCommentMarker(html)).toEqual({id: 'one', author: 'alice'})

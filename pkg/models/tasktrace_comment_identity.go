@@ -54,7 +54,7 @@ func (tc *TaskComment) preserveSharedCommentIdentity(s *xorm.Session, saved *Tas
 	if !taskTraceTeamEnabled() {
 		return nil
 	}
-	marker := taskTraceTeamMarker.FindString(saved.Comment)
+	marker := taskTraceTeamMarker.FindString(taskTraceTeamWithoutQuotedMarkers(saved.Comment))
 	if marker == "" && !taskTraceTeamMarker.MatchString(tc.Comment) {
 		return nil
 	}

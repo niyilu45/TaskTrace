@@ -5039,6 +5039,167 @@ def test_legacy_item_metadata(server):
             verify(peer, edited=True)
 
 
+def test_quoted_daily_identity(server):
+    """Pasting a daily entry in a memo must not overwrite its source or reuse its identity."""
+    marker = re.compile(r"<!--tasktrace-team:([A-Za-z0-9_-]+)-->")
+
+    def identity(body):
+        encoded, = marker.findall(body)
+        return json.loads(base64.urlsafe_b64decode(encoded + "==="))
+
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        original = progress(owner.name, "Source report")
+        source = identity(original)["id"]
+        owner.post(original)
+        exchange(*peers)
+        source_rows = [peer.rows()[0]["id"] for peer in peers]
+
+        listing = checklist(item("entry", "Title", original))
+        created = writer.post(listing)
+        check(writer.post(listing)["id"] == created["id"], "checklist retry created another record")
+        check(not marker.search(created["comment"]), "saved a copied marker in the live checklist")
+        exchange(*peers)
+
+        before = writer.current_list()
+        edited = before["comment"].replace("Source report", "Edited copy")
+        for _ in range(2):
+            writer.request("PUT", f'{writer.comments}/{before["id"]}', {"comment": edited},
+                           previous=before["comment"], status=200)
+
+        # An older writer persisted both the list and an unsent activity with
+        # the source marker in the copied text and no ID of the activity's own.
+        writer.stop()
+        with closing(sqlite3.connect(writer.database)) as db:
+            rows = db.execute("SELECT id,comment FROM task_comments WHERE task_id=? AND comment LIKE ?",
+                              (writer.task_id, "%Edited copy%")).fetchall()
+            check(len(rows) == 2, "a retried edit added history or lost the memo")
+            for key, body in rows:
+                copied = marker.sub("", body).replace("Edited copy", "Edited copy" + marker.search(original)[0])
+                db.execute("UPDATE task_comments SET comment=? WHERE id=?", (copied, key))
+            db.commit()
+        writer.start()
+        exchange(*peers)
+        writer.replace_list("Edited copy", "Revised memo")
+        exchange(*reversed(peers))
+        latest = progress(owner.name, "New report").replace("<h3>", f'<h3 data-tasktrace-team-merged="{source}">')
+        owner.request("POST", owner.comments, {"comment": latest}, previous=original, status=201)
+        exchange(*peers)
+        exchange(*reversed(peers))
+
+        activity_ids = []
+        for peer, row_id in zip(peers, source_rows):
+            rows = peer.rows()
+            saved, = [row["comment"] for row in rows if row["id"] == row_id]
+            check(saved == original, f"{peer.name}: an activity replaced the original daily revision")
+            check("Revised memo" in peer.current_list()["comment"], f"{peer.name}: missing memo edit")
+            history = [identity(row["comment"]) for row in rows if 'data-item-id="entry"' in row["comment"]]
+            check(len(history) == 3 and all(m["author"] == writer.name for m in history),
+                  f"{peer.name}: missing, duplicated or misattributed activity")
+            ids = {m["id"] for m in history}
+            check(len(ids) == 3 and not ids.intersection({source, identity(latest)["id"]}),
+                  f"{peer.name}: activity reused a daily ID")
+            activity_ids.append(ids)
+            export = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            check(export.count("New report") == 1 and "Source report" not in export,
+                  f"{peer.name}: wrong current daily entry")
+        check(activity_ids[0] == activity_ids[1], "activity identities diverged")
+
+
+def test_held_item_move_priorities(server):
+    """A held edit keeps its personal priority even if a move is reversed before regrant."""
+    for returned in (False, True):
+        with clients(server, "bob") as peers:
+            owner, writer = peers
+            keep = item("keep", "Neighbor").replace('data-progress="0"', 'data-progress="20"')
+            owner.post(checklist(item("entry", "Initial"), keep))
+            exchange(*peers)
+            writer.request("PUT", f"/tasktrace/tasks/{writer.task_id}/priority",
+                           dict(outstanding_id="entry", priority=1))
+            writer.replace_list('data-progress="0"', 'data-progress="55"')
+            change_access(owner, writer, "root/outstanding/entry", False)
+            writer.sync(pending=True)
+            owner.replace_list('data-id="entry"', 'data-id="entry" data-done="true"')
+            child = node_id(owner, "child")
+            transfer(owner, owner.task_id, child)
+            owner.sync()
+
+            def verify(peer, location, priority, progress_value, completed):
+                for node in ("root", "child"):
+                    rows = task_entries(peer, node_id(peer, node))
+                    check(len(rows) == int(location == node), f"{peer.name}: wrong item count in {node}")
+                    if rows:
+                        body, = rows
+                        check(f'data-priority="{priority}"' in body, f"{peer.name}: lost personal priority")
+                        check(f'data-progress="{progress_value}"' in body, f"{peer.name}: wrong progress")
+                        check(('data-done="true"' in body) == completed, f"{peer.name}: wrong completion")
+
+            for attempt in range(2):
+                if attempt:
+                    writer.stop()
+                    writer.start()
+                writer.sync(pending=True)
+                verify(writer, "root", 1, 55, False)
+                verify(owner, "child", 7, 0, True)
+            destination = "child"
+            if returned:
+                transfer(owner, child, owner.task_id)
+                owner.sync()
+                writer.sync(pending=True)
+                verify(writer, "root", 1, 55, False)
+                destination = "root"
+            change_access(owner, writer, destination + "/outstanding/entry", True)
+            for _ in range(2):
+                exchange(*peers)
+                verify(writer, destination, 1, 55, True)
+                verify(owner, destination, 7, 55, True)
+
+
+def test_edits_during_removal(server):
+    """Delete vs retain is one decision, even when several people edited different fields."""
+    for first, competing, discard in ((0, False, False), (1, False, True), (1, True, False), (0, True, False)):
+        with clients(server, "bob", "carol", "dave") as peers:
+            owner, writer, editor, reviewer = peers
+            owner.post(checklist(item("entry", "Original", "Before"), item("keep", "Neighbor")))
+            exchange(*peers)
+            remove_item(owner, "entry")
+            writer.replace_list("Original", "Title A")
+            picture = pixel((61, 101, 44))
+            editor.replace_list("Before", "Revised memo" + editor.upload(picture))
+            if competing:
+                reviewer.replace_list("Original", "Title B")
+            reviewer.replace_list('data-id="entry" data-progress="0"', 'data-id="entry" data-progress="80"')
+            peers[first].sync()
+            peers[1 - first].sync(conflicts=1)
+            editor.sync(conflicts=1)
+            reviewer.sync(conflicts=1)
+            conflict, = owner.sync(conflicts=1)["conflicts"]
+            values = [option["value"] for option in conflict["options"]]
+            kept = [value for value in values if value]
+            check(values.count("") == 1 and len(kept) == (2 if competing else 1),
+                  f"wrong choices for deletion vs edits: {values}")
+            for value in kept:
+                check("Revised memo" in value and 'data-progress="80"' in value and "<img" in value,
+                      f"choice lost a parallel update: {value}")
+            title = "Title B" if competing else "Title A"
+            chosen, = [value for value in kept if title in value]
+            resolve_choice(owner, conflict, "" if discard else chosen)
+            editor.stop()
+            editor.start()
+            exchange(*reversed(peers))
+            exchange(*peers)
+            for peer in peers:
+                body = peer.current_list()["comment"]
+                check(body.count("Neighbor") == 1, f"{peer.name}: unrelated item changed")
+                if discard:
+                    check('data-id="entry"' not in body, f"{peer.name}: discarded row revived")
+                else:
+                    row, = task_entries(peer, peer.task_id)
+                    check(title in row and "Revised memo" in row and 'data-progress="80"' in row,
+                          f"{peer.name}: missing parallel edit after decision")
+                    peer.check_image(row, picture)
+
+
 def test_note_ownership(server):
     """Concurrent title and memo edits must not promote copied child notes to the parent."""
     with clients(server, "bob", "carol") as peers:
@@ -7657,6 +7818,9 @@ def main():
         test_unverified_legacy_edits,
         test_legacy_checklist_rows,
         test_legacy_item_metadata,
+        test_quoted_daily_identity,
+        test_held_item_move_priorities,
+        test_edits_during_removal,
         test_note_ownership,
         test_nested_checklist_undo,
         test_review_title_photo,

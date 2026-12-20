@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+﻿// SPDX-License-Identifier: AGPL-3.0-or-later
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -545,8 +545,46 @@ internal sealed partial class FloatingWindow {
 
 internal sealed partial class FloatingWindow {
     sealed class FloatingTeamMarker { public string id; public string author; }
+    // A copied checklist row, activity snapshot or reference may contain
+    // someone else's marker. Older editors place the real one before references.
+    static readonly Regex TeamCommentIdentity=new Regex(@"<!--tasktrace-team:([A-Za-z0-9_-]+)-->");
+    static Match RecordTeamMarker(string html) {
+        var first=TeamCommentIdentity.Match(html);
+        if(!first.Success || first.Index+first.Length==html.Length)return first;
+        bool checklist=IsSharedComment(html);
+        string container=null;
+        int depth=0;
+        foreach(Match token in ProgressTags.Matches(html)) {
+            string tag=token.Value;
+            if(tag.StartsWith("<!--",StringComparison.Ordinal)) {
+                if(depth==0) {
+                    var marker=TeamCommentIdentity.Match(tag);
+                    if(marker.Success && marker.Length==tag.Length)return marker;
+                }
+                continue;
+            }
+            var parts=Regex.Match(tag,@"^<(/?)([a-z][a-z0-9:_-]*)(?=[\s/>])",RegexOptions.IgnoreCase);
+            if(!parts.Success)continue;
+            string name=parts.Groups[2].Value.ToLowerInvariant();
+            if(parts.Groups[1].Value=="/") {
+                if(depth>0 && name==container)depth--;
+                continue;
+            }
+            if(tag.EndsWith("/>",StringComparison.Ordinal))continue;
+            if(depth>0) {
+                if(name==container)depth++;
+                continue;
+            }
+            if((checklist && (name=="ul" || name=="li")) || (name=="aside" && OutstandingAttribute(tag,"data-tasktrace-outstanding-note")!=null) ||
+                OutstandingAttribute(tag,"data-tasktrace-review-change")=="1" || OutstandingAttribute(tag,"data-tasktrace-reference")=="1") {
+                container=name;
+                depth=1;
+            }
+        }
+        return Match.Empty;
+    }
     static FloatingTeamMarker ReadFloatingTeamMarker(string html) {
-        var match=Regex.Match(html??"",@"<!--tasktrace-team:([A-Za-z0-9_-]+)-->");if(!match.Success)return null;
+        var match=RecordTeamMarker(html??"");if(!match.Success)return null;
         try {string encoded=match.Groups[1].Value.Replace('-','+').Replace('_','/');encoded+=new string('=',(4-encoded.Length%4)%4);var marker=new JavaScriptSerializer().Deserialize<FloatingTeamMarker>(Encoding.UTF8.GetString(Convert.FromBase64String(encoded)));
             return marker==null || String.IsNullOrWhiteSpace(marker.id)?null:marker;}catch{return null;}
     }

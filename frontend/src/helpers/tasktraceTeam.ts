@@ -1,3 +1,5 @@
+import {isOutstandingComment} from './tasktraceCommentTypes'
+
 const marker = /<!--tasktrace-team:([A-Za-z0-9_-]+)-->/
 const teamLinkPrefix = 'tasktrace-team://import/'
 
@@ -9,8 +11,29 @@ export function stripTeamCommentMarkers(html: string) {
 	return html.replace(new RegExp(marker, 'g'), '')
 }
 
+// The marker can precede references on an older client. A marker copied as
+// part of a checklist row, its history or a reference belongs to its source.
+function recordMarker(html: string) {
+	const first = marker.exec(html)
+	if (!first || first.index + first[0].length === html.length) return first?.[1]
+	const doc = new DOMParser().parseFromString(html, 'text/html')
+	const excluded = [
+		'aside[data-tasktrace-outstanding-note]',
+		'[data-tasktrace-review-change="1"]',
+		'[data-tasktrace-reference="1"]',
+	]
+	if (isOutstandingComment(html, doc)) excluded.push('ul', 'li')
+	const selector = excluded.join(',')
+	const nodes = doc.createTreeWalker(doc, NodeFilter.SHOW_ALL)
+	for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+		if (node.nodeType !== Node.COMMENT_NODE) continue
+		const encoded = /^tasktrace-team:([A-Za-z0-9_-]+)$/.exec(node.nodeValue || '')?.[1]
+		if (encoded && !node.parentElement?.closest(selector)) return encoded
+	}
+}
+
 export function readTeamCommentMarker(html: string): TeamCommentMarker | null {
-	const encoded = html.match(marker)?.[1]
+	const encoded = recordMarker(html)
 	if (!encoded) return null
 	try {
 		const padded = encoded.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - encoded.length % 4) % 4)
