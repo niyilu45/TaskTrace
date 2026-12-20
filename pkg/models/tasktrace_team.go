@@ -197,13 +197,14 @@ type TaskTraceTeamBinding struct {
 
 type taskTraceTeamResolutionRecord struct {
 	reviewedSources map[string]string
-	ReviewedDevices map[string]string `json:"reviewed_devices"`
-	Compared        []string          `json:"compared,omitempty"`
-	ID              string            `json:"id"`
-	NodeID          string            `json:"node_id"`
-	Field           string            `json:"field"`
-	Value           string            `json:"value"`
-	Updated         time.Time         `json:"updated"`
+	RemovedOrigin   *taskTraceRemovedItemOrigin `json:"removed_origin,omitempty"`
+	ReviewedDevices map[string]string           `json:"reviewed_devices"`
+	Compared        []string                    `json:"compared,omitempty"`
+	ID              string                      `json:"id"`
+	NodeID          string                      `json:"node_id"`
+	Field           string                      `json:"field"`
+	Value           string                      `json:"value"`
+	Updated         time.Time                   `json:"updated"`
 }
 
 type taskTraceTeamState struct {
@@ -2440,7 +2441,7 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 				binding.ResolutionAcks[key] = record.ID
 				continue
 			}
-			pendingEdit := record.pendingContentEdit(binding, previous, before)
+			pendingEdit := record.pendingContentEdit(binding, previous, before, manifest.AcceptedFields)
 			if pendingEdit && strings.HasPrefix(record.Field, "outstanding:") {
 				if err := record.rebasePendingMove(s, binding, previous, before); err != nil {
 					return err
@@ -3579,7 +3580,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		return err
 	}
 	if localChanged || len(binding.PendingNotices) != 0 {
-		journal.DeliveredNotices = taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, actor, previousLocal, local, suspended, journal.DeliveredNotices)
+		changes := binding.noticeChanges(previousLocal, local, actor)
+		journal.DeliveredNotices = taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, actor, changes, final, suspended, journal.DeliveredNotices)
 		// A recovered child is already part of the published baseline. Its
 		// first comments will not appear in the diff again, so retain the
 		// actual failed recipients independently of the database rollback.
@@ -4138,7 +4140,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceCheckReviewedVersions(binding, &manifest, reviewed, planned, before, live, records); err != nil {
 		return nil, err
 	}
-	binding.retireResolvedConflicts(records, previous, before, live)
+	binding.retireResolvedConflicts(records, previous, before, live, manifest.AcceptedFields)
 	for _, choice := range request.Resolutions {
 		delete(binding.ConflictVersions, choice.ConflictID)
 	}
@@ -4203,7 +4205,18 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceTeamWriteSnapshot(binding, snapshot); err != nil {
 		return nil, err
 	}
-	taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, previous, snapshot, nil, nil)
+	changes := binding.noticeChanges(previous, snapshot, u.Username)
+	published := snapshot
+	if binding.Notify && (len(changes) != 0 || len(binding.PendingNotices) != 0) {
+		// Resolution publishes the local snapshot without importing comments.
+		// Check for withdrawals made while the review dialog was open.
+		views := taskTraceTeamFilterSnapshotsPermissions(live, binding, &manifest)
+		views = slices.DeleteFunc(views, func(view TaskTraceTeamSnapshot) bool {
+			return view.DeviceID == snapshot.DeviceID && taskTraceTeamMembersEqual(view.Actor, snapshot.Actor)
+		})
+		published.Tasks = taskTraceTeamLatestCommentEventSnapshot(append(views, snapshot), binding, previous).Tasks
+	}
+	taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, changes, published, nil, nil)
 	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(snapshot)
 	if err := taskTraceTeamSaveState(state); err != nil {
 		return nil, err

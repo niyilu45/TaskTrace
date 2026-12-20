@@ -32,13 +32,20 @@ type taskTracePendingNotice struct {
 	Members []string                  `json:"members"`
 }
 
-func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, device, actor string, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, suspended, delivered map[string]bool) map[string]bool {
+func (binding *TaskTraceTeamBinding) noticeChanges(previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, actor string) []taskTraceTeamProgressChange {
+	if !binding.Notify || binding.LastSnapshotHash == "" {
+		return nil
+	}
+	return taskTraceTeamProgressChanges(previous, current, actor)
+}
+
+func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, device, actor string, changes []taskTraceTeamProgressChange, published TaskTraceTeamSnapshot, suspended, delivered map[string]bool) map[string]bool {
 	pending := binding.PendingNotices
 	binding.PendingNotices = nil
 	if !binding.Notify || binding.LastSnapshotHash == "" {
 		return nil
 	}
-	for _, change := range taskTraceTeamProgressChanges(previous, current, actor) {
+	for _, change := range changes {
 		if suspended[change.NodeID] {
 			continue
 		}
@@ -66,6 +73,17 @@ func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding,
 	if len(pending) == 0 {
 		return nil
 	}
+	// The local diff identifies the sender, but a concurrent deletion can
+	// win the merge. Drop both fresh edits and undelivered retries for it.
+	type target struct{ node, comment string }
+	removed := map[target]bool{}
+	for _, task := range published.Tasks {
+		for _, row := range task.Comments {
+			if row.Deleted && row.ID != "" {
+				removed[target{task.NodeID, row.ID}] = true
+			}
+		}
+	}
 	// Record only this batch's successful deliveries. A recipient can
 	// clear the inbox before a sender retries a rolled-back sync, so a
 	// missing file is not evidence that the notification was never sent.
@@ -76,7 +94,10 @@ func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding,
 		if suspended[n.NodeID] || !taskTraceTeamMembersEqual(n.Actor, actor) || n.ShareID != binding.ShareID || taskTraceTeamTaskDeleted(binding, n.NodeID) {
 			continue
 		}
-		n.Avatar = current.Avatar
+		if removed[target{n.NodeID, n.SharedCommentID}] {
+			continue
+		}
+		n.Avatar = published.Avatar
 		var failed []string
 		for _, member := range entry.Members {
 			if taskTraceTeamMembersEqual(member, actor) || !slices.Contains(binding.Members, member) ||

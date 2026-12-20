@@ -291,12 +291,81 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	return !paragraphs || partial
 }
 
+// A removal can reach the shared list before a teammate publishes an edit.
+// The deleting device then has an empty baseline when it undoes the deletion.
+// Remember only a fingerprint and which parts the keep decision changed, not
+// another copy of the item's text or attachments.
+type taskTraceRemovedItemOrigin struct {
+	Version string `json:"version"`
+	Changed uint   `json:"changed"`
+}
+
+func (record *taskTraceTeamResolutionRecord) rememberRemovedOrigin(snapshots []TaskTraceTeamSnapshot, required string) {
+	var origin string
+	for _, snapshot := range snapshots {
+		if snapshot.ResolutionAcks[record.NodeID+":"+record.Field] != required {
+			continue
+		}
+		task, ok := taskTraceTeamTaskMap(snapshot)[record.NodeID]
+		if !ok {
+			continue
+		}
+		value := taskTraceTeamCanonicalFieldValue(task, record.Field, taskTraceTeamFieldValue(task, record.Field))
+		if value == "" {
+			continue
+		}
+		base := snapshot.Base[record.NodeID]
+		before := taskTraceTeamCanonicalFieldValue(task, record.Field, taskTraceTeamBaseValue(base, record.Field))
+		if before == value {
+			continue
+		}
+		if before == "" || base.inferred || strings.Contains(before, "data-tasktrace-removed-base") ||
+			(origin != "" && origin != before) || !record.reviewed(snapshot, task, value) {
+			return
+		}
+		origin = before
+	}
+	if origin == "" {
+		return
+	}
+	start, kept := parseTeamItemParts(origin), parseTeamItemParts(record.Value)
+	proof := &taskTraceRemovedItemOrigin{Version: taskTraceTeamVersion(start.render())}
+	for part := range start.fields {
+		if start.changed(part, kept) {
+			proof.Changed |= 1 << part
+		}
+	}
+	record.RemovedOrigin = proof
+}
+
+// Reconstruct the common baseline from the unchanged parts of each side.
+// Editing the same part, even after undo, still requires a real comparison.
+func (record taskTraceTeamResolutionRecord) restoredItemBase(old TaskTraceTeamTask, base TaskTraceTeamBase, id, edited string) string {
+	if record.RemovedOrigin == nil || taskTraceTeamBaseValue(base, record.Field) != "" ||
+		!slices.ContainsFunc(old.Comments, func(comment TaskTraceTeamComment) bool {
+			return !comment.Deleted && taskTraceOutstandingDeletionActivity(comment.Body, id)
+		}) {
+		return ""
+	}
+	start, local := parseTeamItemParts(record.Value), parseTeamItemParts(edited)
+	for part := range start.fields {
+		if record.RemovedOrigin.Changed&(1<<part) != 0 {
+			start.copyField(part, local)
+		}
+	}
+	value := start.render()
+	if taskTraceTeamVersion(value) != record.RemovedOrigin.Version {
+		return ""
+	}
+	return value
+}
+
 // A device may keep editing a losing version before receiving a decision.
 // Its original baseline describes edits made both before and after the review.
 // Use the exact version that this device published and the reviewer saw as the
 // baseline only for this field. Never infer a reviewed task value from a
 // legacy decision that has no receipt for this exact device.
-func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTraceTeamBinding, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot) bool {
+func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTraceTeamBinding, previous *TaskTraceTeamSnapshot, current TaskTraceTeamSnapshot, accepted map[string]string) bool {
 	item := strings.HasPrefix(record.Field, "outstanding:")
 	if previous == nil || (!item && (len(record.ReviewedDevices) == 0 || len(record.Compared) == 0)) {
 		return false
@@ -312,7 +381,12 @@ func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTrac
 	}
 	prior := taskTraceTeamCanonicalFieldValue(old, field, taskTraceTeamFieldValue(old, field))
 	edited := taskTraceTeamCanonicalFieldValue(local, field, taskTraceTeamFieldValue(local, field))
-	if prior == "" || edited == prior || edited == taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, record.Value) {
+	if edited == prior || edited == taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, record.Value) {
+		return false
+	}
+	// An empty description is a valid published revision. A missing item,
+	// however, may also be a filtered view or a move, not a deletion.
+	if prior == "" && field != "description" && (!item || len(record.ReviewedDevices) == 0 || len(record.Compared) == 0) {
 		return false
 	}
 	// An intervening sync, restore or resolution must not rebase an unrelated
@@ -331,6 +405,33 @@ func (record taskTraceTeamResolutionRecord) pendingContentEdit(binding *TaskTrac
 	}
 	if !record.reviewed(*previous, old, prior) {
 		return false
+	}
+	if item && prior == "" {
+		id := strings.TrimPrefix(field, "outstanding:")
+		if record.Value == "" {
+			// Undoing a reviewed deletion is a new addition even when the
+			// restored row exactly matches the old baseline.
+			if !taskTraceItemRemovalRequested(old, *previous, id) {
+				return false
+			}
+		} else {
+			prior = record.restoredItemBase(old, base, id, edited)
+			if prior == "" {
+				return false
+			}
+			// Check both sides of the review. The editor may have been
+			// offline while the deleting device saw a newer note. Only
+			// rebase if this device actually removed the same original.
+			expected := *previous
+			taskTraceTeamSetBaseValue(&base, field, prior)
+			expected.Base = map[string]TaskTraceTeamBase{node: base}
+			source, fingerprint := taskTraceTeamFieldReceipt(expected, old, field)
+			if accepted[source] != fingerprint {
+				return false
+			}
+			binding.Base[node] = base
+			return true
+		}
 	}
 	if !item || edited != "" {
 		taskTraceTeamSetBaseValue(&base, field, prior)

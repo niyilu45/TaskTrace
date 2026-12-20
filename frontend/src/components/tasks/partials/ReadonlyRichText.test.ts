@@ -88,3 +88,54 @@ describe('image previews inside editable task rows', () => {
 		row.unmount()
 	})
 })
+
+describe('image previews while reviewing shared changes', () => {
+	const caption = (id: number) => `<p>版本${id}<img src="/api/v1/tasks/42/attachments/${id}">说明</p>`
+
+	function deferredPhoto() {
+		let resolve!: (url: string) => void
+		const promise = new Promise<string>(resolvePhoto => {
+			resolve = resolvePhoto
+		})
+		return {promise, resolve}
+	}
+
+	it('keeps a preview for unchanged content and closes it as soon as the next photo starts loading', async () => {
+		const next = deferredPhoto()
+		vi.mocked(fetchAttachmentBlobUrl).mockResolvedValueOnce('blob:old').mockReturnValueOnce(next.promise)
+		const wrapper = mount(ReadonlyRichText, {
+			props: {html: caption(1), deduplicateImages: false},
+			global: {stubs: {ImageLightbox: {props: ['blobUrl'], template: '<div class="preview">{{ blobUrl }}</div>'}}},
+		})
+		await flushPromises()
+		await wrapper.get('img').trigger('click')
+		await wrapper.setProps({html: caption(1)})
+		expect(wrapper.get('.preview').text()).toBe('blob:old')
+		expect(fetchAttachmentBlobUrl).toHaveBeenCalledOnce()
+
+		await wrapper.setProps({html: caption(2)})
+		expect(wrapper.find('.preview').exists()).toBe(false)
+		expect(wrapper.find('img').exists()).toBe(false)
+		expect(wrapper.text()).toBe('版本2〔图片加载中…〕说明')
+
+		next.resolve('blob:new')
+		await flushPromises()
+		expect(wrapper.get('img').attributes('src')).toBe('blob:new')
+		expect(wrapper.text()).toBe('版本2说明')
+		wrapper.unmount()
+	})
+
+	it('ignores a slow photo from the previous version after switching again', async () => {
+		const slow = deferredPhoto()
+		vi.mocked(fetchAttachmentBlobUrl).mockReturnValueOnce(slow.promise).mockResolvedValueOnce('blob:latest')
+		const wrapper = mount(ReadonlyRichText, {props: {html: caption(1)}})
+		expect(wrapper.text()).toBe('版本1〔图片加载中…〕说明')
+		await wrapper.setProps({html: caption(2)})
+		await flushPromises()
+		slow.resolve('blob:late')
+		await flushPromises()
+		expect(wrapper.text()).toBe('版本2说明')
+		expect(wrapper.get('img').attributes('src')).toBe('blob:latest')
+		wrapper.unmount()
+	})
+})

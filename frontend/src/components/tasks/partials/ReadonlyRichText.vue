@@ -65,7 +65,18 @@ watch(() => props.html, async value => {
 		quote.replaceWith(details)
 		details.append(summary, quote)
 	}
+	// The previous caption and photo must disappear together before the next download.
+	lightboxSrc.value = null
+	embeddedUrls.forEach(url => URL.revokeObjectURL(url))
+	embeddedUrls = []
 	const images = Array.from(doc.querySelectorAll('img'))
+	if (!images.length) {
+		rendered.value = doc.body.innerHTML
+		return
+	}
+	const preview = doc.body.cloneNode(true) as HTMLElement
+	for (const image of preview.querySelectorAll('img')) image.replaceWith('〔图片加载中…〕')
+	rendered.value = preview.innerHTML
 	await Promise.all(images.map(async image => {
 		const source = image.getAttribute('data-src') || image.getAttribute('src') || ''
 		if (/^data:image\/(?:png|jpe?g|gif|bmp|webp);base64,/i.test(source)) {
@@ -87,7 +98,7 @@ watch(() => props.html, async value => {
 		}
 		image.setAttribute('loading', 'lazy')
 	}))
-	if (version === current) {embeddedUrls.forEach(url => URL.revokeObjectURL(url)); embeddedUrls = pendingUrls; rendered.value = doc.body.innerHTML}
+	if (version === current) {embeddedUrls = pendingUrls; rendered.value = doc.body.innerHTML}
 	else pendingUrls.forEach(url => URL.revokeObjectURL(url))
 }, {immediate: true})
 onBeforeUnmount(() => {version++; embeddedUrls.forEach(url => URL.revokeObjectURL(url))})

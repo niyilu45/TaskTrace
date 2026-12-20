@@ -72,7 +72,7 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 
 	t.Run("keep other rows and defer acknowledgement until import", func(t *testing.T) {
 		binding := newBinding()
-		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{previous})
+		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{previous}, nil)
 		require.Len(t, binding.Conflicts, 1)
 		require.Equal(t, "two", binding.Conflicts[0].ID)
 		require.Contains(t, binding.ConflictVersions, "two")
@@ -81,7 +81,7 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 	})
 	t.Run("new local edit after publication", func(t *testing.T) {
 		binding := newBinding()
-		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil)
+		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil, nil)
 		require.Len(t, binding.Conflicts, 2)
 		require.Equal(t, "Selected", binding.Base["root"].Title)
 	})
@@ -89,18 +89,18 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 		binding := newBinding()
 		third := snapshot("Late edit")
 		third.Actor = "third"
-		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{third})
+		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{third}, nil)
 		require.Len(t, binding.Conflicts, 2)
 		require.Contains(t, binding.ConflictVersions, "one")
 	})
 	t.Run("stale or incomplete receipt", func(t *testing.T) {
 		binding := newBinding()
 		binding.ConflictVersions["one"] = []string{taskTraceTeamVersion("Another review")}
-		binding.retireResolvedConflicts(records, &previous, previous, nil)
+		binding.retireResolvedConflicts(records, &previous, previous, nil, nil)
 		require.Len(t, binding.Conflicts, 2)
 		binding = newBinding()
 		binding.ResolutionAcks = map[string]string{key: decision.ID}
-		binding.retireResolvedConflicts(records, &previous, previous, nil)
+		binding.retireResolvedConflicts(records, &previous, previous, nil, nil)
 		require.Len(t, binding.Conflicts, 2)
 	})
 }

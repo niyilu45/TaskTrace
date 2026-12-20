@@ -369,7 +369,7 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 	t.Run("IndependentNote", func(t *testing.T) {
 		local := peer("B", "New")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local, nil))
 		require.Contains(t, binding.Base["root"].Outstanding, "Unrelated")
 		value, _, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, reviewed.Value, "", local.Tasks[0])
 		require.False(t, conflict)
@@ -378,7 +378,7 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 	t.Run("CompetingNote", func(t *testing.T) {
 		local := peer("B", "My note")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local, nil))
 		_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, canonical("A", "Their note"), "", local.Tasks[0])
 		require.True(t, conflict)
 		var options []string
@@ -390,7 +390,7 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 	t.Run("RevertedTitle", func(t *testing.T) {
 		local := peer("Original", "Old")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local, nil))
 		_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{local}, &TaskTraceTeamManifest{}, "root", field, reviewed.Value, "", local.Tasks[0])
 		require.True(t, conflict)
 		require.Len(t, choices, 2)
@@ -399,19 +399,49 @@ func TestTaskTraceTeamItemEditedBeforeReceivingResolution(t *testing.T) {
 		local := peer("B", "New")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
 		unseen := peer("Unreviewed", "Old")
-		require.False(t, reviewed.pendingContentEdit(binding, &unseen, local))
-		require.False(t, reviewed.pendingContentEdit(binding, nil, local))
-		require.False(t, reviewed.pendingContentEdit(binding, &previous, previous))
+		require.False(t, reviewed.pendingContentEdit(binding, &unseen, local, nil))
+		require.False(t, reviewed.pendingContentEdit(binding, nil, local, nil))
+		require.False(t, reviewed.pendingContentEdit(binding, &previous, previous, nil))
 		require.True(t, reviewed.unseenEdit(local))
 		require.Equal(t, list("Original", "Old"), binding.Base["root"].Outstanding)
+	})
+	t.Run("RestoreNeedsConfirmedOrigin", func(t *testing.T) {
+		writer := peer("A", "Old")
+		other := peer("A", "Old")
+		other.DeviceID = "second"
+		prove := func(snapshots ...TaskTraceTeamSnapshot) taskTraceTeamResolutionRecord {
+			record := reviewed
+			record.rememberReviewedDevices(taskTraceTeamResolutionRecord{}, snapshots)
+			record.rememberRemovedOrigin(snapshots, "")
+			return record
+		}
+		record := prove(writer, other)
+		require.NotNil(t, record.RemovedOrigin)
+		empty := TaskTraceTeamBase{Outstanding: list("", "")}
+		old := TaskTraceTeamTask{NodeID: "root"}
+		require.Empty(t, record.restoredItemBase(old, empty, "one", canonical("Original", "Old")),
+			"a missing row alone is not evidence that this device deleted it")
+		old.Comments = []TaskTraceTeamComment{{
+			Body: `<p data-tasktrace-comment-type="item-activity" data-tasktrace-item-action="delete" data-item-id="one"></p>`,
+		}}
+		restored := record.restoredItemBase(old, empty, "one", canonical("Original", "New"))
+		require.Equal(t, canonical("Original", "Old"), taskTraceTeamCanonicalFieldValue(old, field, restored))
+		require.Empty(t, record.restoredItemBase(old, empty, "one", canonical("Competing", "Old")))
+		require.Empty(t, record.restoredItemBase(old, writer.Base["root"], "one", canonical("Original", "Old")))
+		other.Base["root"] = TaskTraceTeamBase{Outstanding: list("Different", "Old")}
+		require.Nil(t, prove(writer, other).RemovedOrigin)
+		other.Base["root"] = TaskTraceTeamBase{Outstanding: list("Original", "Old"), inferred: true}
+		require.Nil(t, prove(other, writer).RemovedOrigin)
+		other.Base["root"] = TaskTraceTeamBase{}
+		require.Nil(t, prove(writer, other).RemovedOrigin)
 	})
 	t.Run("DeletionAndOldDecisionKeepTheirOriginalBase", func(t *testing.T) {
 		local := peer("", "")
 		binding := &TaskTraceTeamBinding{Base: local.Base}
-		require.True(t, reviewed.pendingContentEdit(binding, &previous, local))
+		require.True(t, reviewed.pendingContentEdit(binding, &previous, local, nil))
 		legacy := reviewed
 		legacy.Compared = nil
-		require.True(t, legacy.pendingContentEdit(binding, &previous, peer("B", "New")))
+		require.True(t, legacy.pendingContentEdit(binding, &previous, peer("B", "New"), nil))
 		require.Equal(t, list("Original", "Old"), binding.Base["root"].Outstanding)
 	})
 }

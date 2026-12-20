@@ -5200,6 +5200,188 @@ def test_edits_during_removal(server):
                     peer.check_image(row, picture)
 
 
+def test_undo_cleared_description_after_review(server):
+    """A reviewed empty description is a real version, even when restored to the old text."""
+    for later in (False, True):
+        with clients(server, "bob") as peers:
+            owner, member = peers
+            original = "<p>Original</p>"
+            change_task(owner, description=original)
+            exchange(*peers)
+            change_task(owner, description="<p>Alternative</p>")
+            member.request("PATCH", f"/tasks/{member.task_id}", {"description": ""}, undo=True)
+            step = member.request("GET", "/tasktrace/undo")["id"]
+            owner.sync()
+            member.sync(conflicts=1)
+            conflict, = owner.sync(conflicts=1)["conflicts"]
+            resolve_choice(owner, conflict, "")
+            if later:
+                # A subsequent edit to the same field must still compete.
+                owner.sync()
+                change_task(owner, description="<p>Replacement</p>")
+                owner.sync()
+            member.request("POST", "/tasktrace/undo", {"id": step})
+            check_task(member, description=original)
+            member.stop()
+            member.start()
+            if later:
+                conflict, = member.sync(conflicts=1)["conflicts"]
+                check({opt["value"] for opt in conflict["options"]} == {original, "<p>Replacement</p>"},
+                      "description undo discarded or overwrote a later change")
+                resolve_choice(member, conflict, original)
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, description=original)
+
+
+def test_restore_reviewed_removal(server):
+    """Undo during review can arrive before or after a teammate's rename."""
+    for first, keep, edit in ((False, False, ""), (True, False, ""), (False, True, "note"),
+                              (True, True, ""), (True, True, "note"), (True, True, "title")):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            owner.post(checklist(item("entry", "Original", "Memo0"), item("keep", "Neighbor")))
+            exchange(*peers)
+            remove_item(owner, "entry", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            writer.replace_list("Original", "Renamed")
+            left, right = (owner, writer) if first else (writer, owner)
+            left.sync()
+            right.sync(conflicts=1)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            revised, = [opt["value"] for opt in conflict["options"] if "Renamed" in opt["value"]]
+            resolve_choice(reviewer, conflict, revised if keep else "")
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            if edit == "note":
+                owner.replace_list("Memo0", "Updated")
+            if edit == "title":
+                owner.replace_list("Original", "Competing")
+            owner.stop()
+            owner.start()
+            if edit == "title":
+                conflict, = owner.sync(conflicts=1)["conflicts"]
+                choices = [opt["value"] for opt in conflict["options"]]
+                check(len(choices) == 2 and all(any(title in value for value in choices)
+                                               for title in ("Competing", "Renamed")),
+                      "conflicting changes to the restored title must stay visible")
+                resolve_choice(owner, conflict, next(value for value in choices if "Renamed" in value))
+            else:
+                owner.sync()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    body = peer.current_list()["comment"]
+                    title, note = ("Renamed" if keep else "Original"), ("Updated" if edit == "note" else "Memo0")
+                    check(body.count('data-id="entry"') == 1 and title in body and note in body and "Neighbor" in body,
+                          f"{peer.name}: restore failed (delete first={first}, keep={keep}, edit={edit})")
+
+
+def test_restore_with_different_removal_base(server):
+    """The member who renamed an old copy never saw the later memo that was removed."""
+    with clients(server, "bob", "carol") as peers:
+        owner, offline, reviewer = peers
+        owner.post(checklist(item("entry", "Original", "Early memo"), item("keep", "Neighbor")))
+        exchange(*peers)
+        owner.replace_list("Early memo", "Later memo")
+        exchange(owner, reviewer)
+        remove_item(owner, "entry", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        owner.sync()
+        offline.replace_list("Original", "Renamed")
+        offline.sync(conflicts=1)
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        selected, = [opt["value"] for opt in conflict["options"] if "Renamed" in opt["value"]]
+        resolve_choice(reviewer, conflict, selected)
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        conflict, = owner.sync(conflicts=1)["conflicts"]
+        choices = [opt["value"] for opt in conflict["options"]]
+        check(any("Early memo" in value for value in choices) and any("Later memo" in value for value in choices),
+              "an undo from a different baseline silently replaced the reviewed memo")
+        resolve_choice(owner, conflict, next(value for value in choices if "Renamed" in value))
+        exchange(*peers)
+        for peer in peers:
+            body = peer.current_list()["comment"]
+            check("Renamed" in body and "Early memo" in body and "Later memo" not in body,
+                  f"{peer.name}: replayed a deletion from another baseline")
+
+
+def test_notice_withdrawn_discussion(server):
+    """A deletion wins over two offline edits, a delayed delivery and an edit saved during review."""
+    with clients(server, "bob", "carol") as (owner, first, reader):
+        second = Peer(server, first.root / "second-device", first.name)
+        try:
+            second.start()
+            second.project = second.request("POST", "/projects", {"title": "Second"})["id"]
+            second.import_from(owner)
+            second.sync()
+            peers = owner, first, second, reader
+
+            def change(peer, text, replacement=None):
+                row, = [r for r in peer.rows() if text in r["comment"]]
+                body = {"comment": f"<p>{replacement}</p>"} if replacement else None
+                peer.request("PUT" if body else "DELETE", f'{peer.comments}/{row["id"]}', body,
+                             previous=row["comment"])
+
+            def check_target(text):
+                for peer in (owner, reader):
+                    notices = peer.sync()["notifications"]
+                    check(len(notices) == 1, f"{peer.name}: unexpected notices for {text}: {len(notices)}")
+                    notice, = notices
+                    row, = [r for r in peer.rows() if text in r["comment"]]
+                    check(notice["actor"] == first.name and notice.get("comment_id") == row["id"],
+                          f"{peer.name}: notice did not target {text}")
+                    peer.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+
+            first.post("<p>Withdraw before sync</p>")
+            first.post("<p>Withdraw during review</p>")
+            first.post("<p>Original</p>")
+            exchange(*peers)
+            for peer in (owner, reader):
+                peer.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+
+            change(first, "Withdraw before sync", "Offline one")
+            change(second, "Withdraw before sync", "Offline two")
+            change(first, "Original", "Still live")
+            change(owner, "Withdraw before sync")
+            owner.sync()
+            first.sync()
+            second.sync()
+            exchange(*peers)
+            check_target("Still live")
+
+            blocked = owner.folder / "notifications" / reader.name
+            blocked.rmdir()
+            blocked.write_text("temporarily unavailable", encoding="utf-8")
+            first.post("<p>Withdraw before retry</p>")
+            first.post("<p>Deliver after retry</p>")
+            first.sync()
+            check(len(owner.sync()["notifications"]) == 2, "first delivery failed")
+            change(owner, "Withdraw before retry")
+            owner.sync()
+            blocked.unlink()
+            first.sync()
+            # Already-delivered notices remain in the owner's history.
+            owner.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+            exchange(*peers)
+            retry, = reader.sync()["notifications"]
+            row, = [r for r in reader.rows() if "Deliver after retry" in r["comment"]]
+            check(retry.get("comment_id") == row["id"], "retried a withdrawn comment")
+            reader.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+
+            conflict = competing_titles(owner, first)
+            change(first, "Withdraw during review", "Review edit")
+            change(first, "Still live", "Reviewed discussion")
+            change(owner, "Withdraw during review")
+            owner.sync(conflicts=1)
+            resolve_choice(first, conflict, "Second title")
+            exchange(*peers)
+            check_target("Reviewed discussion")
+            for peer in peers:
+                check(len(peer.rows()) == 2, f"{peer.name}: a withdrawn discussion returned")
+        finally:
+            second.stop()
+
+
 def test_note_ownership(server):
     """Concurrent title and memo edits must not promote copied child notes to the parent."""
     with clients(server, "bob", "carol") as peers:
@@ -7821,6 +8003,10 @@ def main():
         test_quoted_daily_identity,
         test_held_item_move_priorities,
         test_edits_during_removal,
+        test_undo_cleared_description_after_review,
+        test_restore_reviewed_removal,
+        test_restore_with_different_removal_base,
+        test_notice_withdrawn_discussion,
         test_note_ownership,
         test_nested_checklist_undo,
         test_review_title_photo,

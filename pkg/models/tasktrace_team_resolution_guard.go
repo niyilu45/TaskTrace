@@ -75,6 +75,9 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 			return errTaskTraceStaleResolution{}
 		}
 		record.rememberReviewedDevices(previous[key], current)
+		if base == "" && record.Value != "" && strings.HasPrefix(field, "outstanding:") {
+			record.rememberRemovedOrigin(current, binding.ResolutionAcks[key])
+		}
 		record.rememberRoutedSources(manifest, snapshots, current)
 	}
 	return nil
@@ -84,7 +87,7 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 // that reviewed version, without acknowledging a decision before the normal
 // sync has imported it. A local edit must keep its original point of comparison
 // before this request replaces the previous publication.
-func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]taskTraceTeamResolutionRecord, previous *TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, live []TaskTraceTeamSnapshot) {
+func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]taskTraceTeamResolutionRecord, previous *TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, live []TaskTraceTeamSnapshot, accepted map[string]string) {
 	if len(binding.Conflicts) == 0 || len(records) == 0 {
 		return
 	}
@@ -98,7 +101,7 @@ func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]
 		if record.ID == "" || binding.ResolutionAcks[key] == record.ID || record.Field != conflict.Field || record.NodeID != conflict.NodeID {
 			return false
 		}
-		if record.pendingContentEdit(binding, previous, local) || record.unseenEdit(local) ||
+		if record.pendingContentEdit(binding, previous, local, accepted) || record.unseenEdit(local) ||
 			len(record.Compared) == 0 || !slices.Equal(record.Compared, binding.ConflictVersions[conflict.ID]) {
 			return false
 		}
