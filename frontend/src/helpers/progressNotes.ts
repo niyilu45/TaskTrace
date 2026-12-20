@@ -73,17 +73,33 @@ function lineage(note: ProgressNote) {
 }
 
 const emptyDayOrigin = 'tasktrace-empty-day-v1'
-type Revisions = Map<string, ReturnType<typeof readProgressNote> & {archived: boolean}>
+type Revision = ReturnType<typeof readProgressNote> & {archived: boolean}
+type Revisions = Pick<Map<string, Revision>, 'get' | 'has'>
 
 function revisionIndex(history: TaskComment[]) {
-	const byTeam: Revisions = new Map()
+	const known = new Map<string, Revision>()
+	const groups = new Map<string, Map<string, Revision>>()
 	for (const raw of history) {
 		const record = readProgressNote(raw)
-		if (record.parsed.teamId && (!raw.progress_archived || !byTeam.has(record.parsed.teamId))) {
-			byTeam.set(record.parsed.teamId, {...record, archived: !!raw.progress_archived})
+		const id = record.parsed.teamId
+		if (!id) continue
+		const entry = {...record, archived: !!raw.progress_archived}
+		known.set(id, entry)
+		if (!record.parsed.daily || record.outstandingRecord) continue
+		const key = lineage(record.parsed)
+		let group = groups.get(key)
+		if (!group) {
+			group = new Map()
+			groups.set(key, group)
 		}
+		if (!raw.progress_archived || !group.has(id)) group.set(id, entry)
 	}
-	return byTeam
+	// An imported marker can recur on another date or author. Prefer the
+	// matching lineage, but still distinguish foreign parents from missing ones.
+	return (key: string): Revisions => ({
+		get: id => groups.get(key)?.get(id) ?? known.get(id),
+		has: id => known.has(id),
+	})
 }
 
 // Walk each head once even when a version names both its immediate parents
@@ -542,7 +558,7 @@ function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLoc
 		if (group) group.push(note)
 		else groups.set(key, [note])
 	}
-	let index: Revisions | undefined
+	let index: ReturnType<typeof revisionIndex> | undefined
 	const siblings: string[] = []
 	const visible: ProgressNote[] = []
 	for (const note of notes) {
@@ -556,7 +572,8 @@ function visibleRevisions(notes: ProgressNote[], history: TaskComment[], keepLoc
 			visible.push(note)
 			continue
 		}
-		const {heads, base, drafts} = concurrentHeads(group, index ??= revisionIndex(history))
+		index ??= revisionIndex(history)
+		const {heads, base, drafts} = concurrentHeads(group, index(lineage(note)))
 		if (heads.length === 1) {
 			visible.push(note)
 			continue
@@ -575,12 +592,11 @@ export function sortProgressNotes(notes: TaskComment[]) {
 	// but cannot become a head or supersede a surviving branch.
 	const entries = notes.filter(raw => !raw.progress_archived).map(raw => ({raw, ...readProgressNote(raw)}))
 	const byId = new Map(entries.filter(entry => !!entry.raw.id).map(entry => [entry.raw.id!, entry]))
-	const byTeamId = new Map(entries.filter(entry => !!entry.parsed.teamId).map(entry => [entry.parsed.teamId, entry]))
 	const absorbed = new Set<number>()
 	const absorbedTeam = new Set<string>()
 	for (const source of entries) {
 		if (!source.parsed.daily) continue
-		const lineage = `${source.parsed.date}\u0000${progressAuthorKey(source.parsed.author)}`
+		const key = lineage(source.parsed)
 		for (const value of source.mergedIds) {
 			const id = Number(value)
 			const target = byId.get(id)
@@ -588,14 +604,14 @@ export function sortProgressNotes(notes: TaskComment[]) {
 			// only stable team references may absorb it. Otherwise an older revision
 			// imported from another computer can hide the newest revision as well.
 			const olderLocalRecord = target && !target.parsed.teamId && (target.parsed.created < source.parsed.created || (target.parsed.created === source.parsed.created && id < (source.raw.id || 0)))
-			if (id > 0 && olderLocalRecord && target?.parsed.daily && `${target.parsed.date}\u0000${progressAuthorKey(target.parsed.author)}` === lineage) absorbed.add(id)
+			if (id > 0 && olderLocalRecord && target?.parsed.daily && lineage(target.parsed) === key) absorbed.add(id)
 		}
 		for (const id of source.mergedTeamIds) {
-			const target = byTeamId.get(id)
-			if (id !== source.parsed.teamId && target?.parsed.daily && `${target.parsed.date}\u0000${progressAuthorKey(target.parsed.author)}` === lineage) absorbedTeam.add(id)
+			if (id !== source.parsed.teamId) absorbedTeam.add(key + '\u0000' + id)
 		}
 	}
-	return entries.filter(entry => !absorbed.has(entry.raw.id || 0) && (!entry.parsed.teamId || !absorbedTeam.has(entry.parsed.teamId)))
+	return entries.filter(entry => !absorbed.has(entry.raw.id || 0) &&
+		(!entry.parsed.daily || !entry.parsed.teamId || !absorbedTeam.has(lineage(entry.parsed) + '\u0000' + entry.parsed.teamId)))
 		.filter(entry => !entry.outstandingRecord)
 		.map(entry => copyParsedNote(entry.parsed))
 		.sort((a, b) => (b.date === '日期未知' ? '' : b.date).localeCompare(a.date === '日期未知' ? '' : a.date) || compareCreated(b, a))
@@ -650,6 +666,8 @@ export function mergedDay(history: TaskComment[], date: string, author?: string)
 	const ids = new Set(notes.map(note => note.id).filter((id): id is number => !!id && id !== primary))
 	const teamIds = new Set(notes.map(note => note.teamId).filter(id => !!id && id !== primaryTeamId))
 	const activeIds = new Set(notes.map(note => note.id))
+	const siblingMarkers = new Set(siblings)
+	const siblingIds = notes.filter(note => siblingMarkers.has(note.teamId)).map(note => note.id)
 	for (const note of history) {
 		if (note.progress_archived || !activeIds.has(note.id)) continue
 		const original = readProgressNote(note)
@@ -664,5 +682,5 @@ export function mergedDay(history: TaskComment[], date: string, author?: string)
 	doc.querySelectorAll('img').forEach(img => img.remove())
 	doc.querySelectorAll('br').forEach(br => br.replaceWith('\n'))
 	doc.querySelectorAll('p,div,li').forEach(el => el.append('\n'))
-	return {id: primary, teamId: primaryTeamId, siblings, mergedIds: [...ids], mergedTeamIds: [...teamIds], html, images, text: (doc.body.textContent || '').trim(), references}
+	return {id: primary, teamId: primaryTeamId, siblings, siblingIds, mergedIds: [...ids], mergedTeamIds: [...teamIds], html, images, text: (doc.body.textContent || '').trim(), references}
 }

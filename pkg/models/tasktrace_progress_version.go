@@ -3,6 +3,7 @@
 package models
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,18 +49,15 @@ func newerProgressVersion(a, b *TaskComment) bool {
 	return a.ID > b.ID
 }
 
-// Shared edits append a new revision. Compare the previous revision for this
-// day and author only, inside the create transaction, after idempotent replay.
-func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, history []*TaskComment) error {
-	submitted, date := taskTraceProgressVersionHeading(tc.Comment)
-	if date == "" || taskTraceTeamMembershipName(author) == "" {
-		return nil
-	}
+type taskTraceProgressVersions struct {
+	selected *TaskComment
+	index    taskTraceRevisionIndex
+	heads    []string
+	empty    bool
+}
 
-	if err := taskTraceMarkArchivedProgress(s, history); err != nil {
-		return err
-	}
-
+// A retry and a new edit must agree on which revisions are still visible.
+func taskTraceDailyProgressVersions(s *xorm.Session, date, author string, history []*TaskComment) (taskTraceProgressVersions, error) {
 	type version struct {
 		row     *TaskComment
 		marker  taskTraceTeamMarkerValue
@@ -87,7 +85,7 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 	}
 	users, err := getUsersOrLinkSharesFromIDs(s, legacyAuthors)
 	if err != nil {
-		return err
+		return taskTraceProgressVersions{}, err
 	}
 
 	// Numeric ids only identify older local records. A synced revision may
@@ -138,17 +136,75 @@ func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, hi
 			selected = v.row
 		}
 	}
-	previous := ""
-	if selected != nil {
-		previous = selected.Comment
+	return taskTraceProgressVersions{
+		selected: selected,
+		index:    index,
+		heads:    heads,
+		empty:    len(matching) == 0,
+	}, nil
+}
+
+func (tc *TaskComment) checkLiveProgressReplay(s *xorm.Session, marker taskTraceTeamMarkerValue, history []*TaskComment) error {
+	if !taskTraceTeamEnabled() {
+		return nil
 	}
-	if !tc.matchesCommentDigest(previous) || !index.reviewed(submitted, heads) {
+	if err := taskTraceMarkArchivedProgress(s, history); err != nil {
+		return err
+	}
+	if tc.ProgressArchived {
+		return errTaskTraceCommentConflict{}
+	}
+	_, date := taskTraceProgressVersionHeading(tc.Comment)
+	if date == "" || taskTraceTeamMembershipName(marker.Author) == "" {
+		return nil
+	}
+	current, err := taskTraceDailyProgressVersions(s, date, marker.Author, history)
+	if err != nil {
+		return err
+	}
+	if current.selected == tc {
+		return nil
+	}
+	// A lower-clock sibling still contributes to the merged day. Older
+	// unrelated entries and revisions absorbed by another writer do not.
+	if current.selected != nil && len(current.heads) > 1 {
+		if _, marked := taskTraceTeamReadMarker(current.selected.Comment); marked &&
+			slices.Contains(current.index.branches(current.heads), marker.ID) {
+			return nil
+		}
+	}
+	shared, err := taskTraceCommentOnTeamTask(s, tc.TaskID)
+	if err != nil || !shared {
+		return err
+	}
+	return errTaskTraceCommentConflict{}
+}
+
+// Shared edits append a new revision. Compare the previous revision for this
+// day and author only, inside the create transaction, after idempotent replay.
+func (tc *TaskComment) checkDailyProgressBase(s *xorm.Session, author string, history []*TaskComment) error {
+	submitted, date := taskTraceProgressVersionHeading(tc.Comment)
+	if date == "" || taskTraceTeamMembershipName(author) == "" {
+		return nil
+	}
+	if err := taskTraceMarkArchivedProgress(s, history); err != nil {
+		return err
+	}
+	current, err := taskTraceDailyProgressVersions(s, date, author, history)
+	if err != nil {
+		return err
+	}
+	previous := ""
+	if current.selected != nil {
+		previous = current.selected.Comment
+	}
+	if !tc.matchesCommentDigest(previous) || !current.index.reviewed(submitted, current.heads) {
 		return errTaskTraceCommentConflict{}
 	}
 	// An offline first save cannot name a real parent. Only a guarded write
 	// against a genuinely empty day may claim this origin. Imported history,
 	// local saves and older unguarded revisions keep their existing semantics.
-	if len(matching) == 0 && tc.ExpectedCommentSHA256 != "" && taskTraceTeamEnabled() &&
+	if current.empty && tc.ExpectedCommentSHA256 != "" && taskTraceTeamEnabled() &&
 		len(taskTraceParentVersions(submitted)) == 0 && strings.TrimSpace(taskTraceAttribute(submitted, "data-tasktrace-merged")) == "" {
 		marker, marked := taskTraceTeamReadMarker(tc.Comment)
 		if !marked || strings.HasPrefix(marker.ID, "local-progress-") {

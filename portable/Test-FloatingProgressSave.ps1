@@ -38,6 +38,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
     internal bool LoseNextOutstandingReply,FailRecheckAfterLostReply;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
+    internal Action<Dictionary<string,object>> AfterLostDailyReply;
     internal int OfflineAttempts;
     internal bool ShareOffline;
     internal bool BusyNextProgress,BusyNextImage,ExpireNextImage,FailNextDownload;
@@ -72,7 +73,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         string path=request.RequestUri.AbsolutePath,method=request.Method.Method;
         if(path=="/api/v2/oauth/token" && method=="POST"){Renewals++;return Reply(new{access_token="test.jwt.token",refresh_token="new-refresh-token"});}
         if(path=="/api/v2/tasktrace/team" && method=="GET")return Reply(new {enabled=true,username=Environment.UserName,
-            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67,69,70,71},owner=Environment.UserName}}});
+            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67,69,70,71,84,90,91,92,93},owner=Environment.UserName}}});
         if(path=="/api/v2/tasktrace/undo" && method=="GET")return Reply(new {id=0,label=""});
         if(path=="/api/v2/projects" && method=="GET")return Reply(new {items=new object[0],total=0});
         if(path=="/api/v2/tasktrace/tasks/44/priority" && method=="PUT") {
@@ -165,7 +166,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                     FailNextOutstanding=false;
                     return Reply(new {message="fixture: outstanding content write failed"},HttpStatusCode.Forbidden);
                 }
-                if(daily && ((taskId==65 && method=="PUT") || taskId==67 || taskId==68 || taskId==69)) {
+                if(daily && ((taskId==65 && method=="PUT") || taskId==67 || taskId==68 || taskId==69 || taskId==92)) {
                     var current=Notes(taskId).LastOrDefault();
                     var original=current==null?"":Convert.ToString(current["comment"]);
                     string digest;
@@ -210,7 +211,12 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 }
                 if(daily && CancelHistoryAfterNextDailyWrite){CancelHistoryAfterNextDailyWrite=false;HangNextHistory=true;}
                 if(daily && FailHistoryAfterNextDailyWrite){FailHistoryAfterNextDailyWrite=false;FailNextHistory=true;}
-                if(daily && LoseNextDailyReply){LoseNextDailyReply=false;throw new HttpRequestException("fixture: saved response was interrupted");}
+                if(daily && LoseNextDailyReply){
+                    LoseNextDailyReply=false;
+                    var after=AfterLostDailyReply;AfterLostDailyReply=null;
+                    if(after!=null)after(saved);
+                    throw new HttpRequestException("fixture: saved response was interrupted");
+                }
                 return Reply(saved);
             }
         }
@@ -1028,6 +1034,99 @@ internal sealed partial class FloatingWindow {
         SaveCheck(failures.Count==0,String.Join("\r\n",failures));
         Console.WriteLine("PASS image positioning, missing-preview retention, pending paste and failed multi-date close/save recovery.");
     }
+    enum LostReplyCase {
+        Replaced=84,Corrected,ArchivedPut,HiddenNextStep,NewerRow,ContinueLocal,SharedOrigin,FailedRead,ContinueShared,Sibling
+    }
+    async Task TestProgressRetryReceipts(ProgressSaveHttp fake) {
+        string day=DateTime.Today.ToString("yyyy-MM-dd");
+        string heading="<h3>每日进展 · "+day+"</h3>";
+        var failures=new List<string>();
+        foreach(LostReplyCase scenario in Enum.GetValues(typeof(LostReplyCase))) {
+            int id=(int)scenario;
+            bool editAgain=scenario==LostReplyCase.HiddenNextStep || scenario==LostReplyCase.NewerRow ||
+                scenario==LostReplyCase.ContinueLocal || scenario==LostReplyCase.ContinueShared;
+            if(scenario==LostReplyCase.Sibling)fake.Seed(id,heading+"<p>共同起点</p>"+FloatingTeamMarkerHtml("origin",Environment.UserName));
+            if(scenario==LostReplyCase.ArchivedPut)fake.Seed(id,heading+"<p>待更新</p>");
+            WriteDraftCache("progress",id,day,new ProgressDraft{Html="<p>原草稿</p>"});
+            var ui=await OpenSaveUi(id);
+            try {
+                var history=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="查看历史进展");
+                var notes=fake.Notes(id);
+                int writes=fake.DailyWrites,attempts=fake.DailyAttempts,reads=fake.HistoryReads;
+                fake.AfterLostDailyReply=delegate(Dictionary<string,object> row) {
+                    string html=(string)row["comment"];
+                    if(scenario==LostReplyCase.Replaced) {
+                        string parent=ReadFloatingTeamMarker(html).id;
+                        fake.Seed(id,"<h3 data-tasktrace-team-merged=\""+parent+"\">每日进展 · "+day+"</h3><p>协作修改</p>"+FloatingTeamMarkerHtml("peer-edit",Environment.UserName));
+                    }
+                    if(scenario==LostReplyCase.Corrected)row["comment"]=html.Replace("原草稿","网页修改");
+                    if(scenario==LostReplyCase.ArchivedPut)row["progress_archived"]=true;
+                    if(editAgain)fake.FailNextProgress=true;
+                    if(scenario==LostReplyCase.SharedOrigin || scenario==LostReplyCase.ContinueShared)row["comment"]=html.Replace("<h3>","<h3 data-tasktrace-team-merged=\""+EmptyProgressDay+"\">");
+                    if(scenario==LostReplyCase.FailedRead)fake.FailNextHistory=true;
+                    if(scenario==LostReplyCase.Sibling) {
+                        fake.Seed(id,"<h3 data-tasktrace-team-merged=\"origin\">每日进展 · "+day+"</h3><p>离线进展</p>"+FloatingTeamMarkerHtml("offline",Environment.UserName));
+                        notes.Last()["created"]=notes.First()["created"];
+                        SaveCheck(DailyHistory(notes).Single() is ConcurrentProgress,"Fixture did not create a concurrent branch");
+                    }
+                };
+                fake.LoseNextDailyReply=true;
+                ui.Save.PerformClick();
+                await SaveUntil(()=>ui.Save.Enabled,"Lost progress reply did not finish");
+                SaveCheck(fake.DailyWrites==writes+1 && fake.DailyAttempts==attempts+(scenario==LostReplyCase.ArchivedPut?1:2),"Unexpected initial attempts after lost reply");
+                if(scenario==LostReplyCase.SharedOrigin) {
+                    SaveCheck(!unsavedUpdateEditors.Last().IsDirty() && ui.Feedback.Text.Contains("正式保存") &&
+                        fake.HistoryReads==reads+1,"A legitimate shared first-write receipt was rejected or read twice: "+ui.Feedback.Text);
+                    continue;
+                }
+                if(scenario==LostReplyCase.FailedRead) {
+                    if(!unsavedUpdateEditors.Last().IsDirty() || !HasDraftCache("progress",id,day))
+                        failures.Add("Failed verification of replay cleared the cached draft");
+                    ui.Save.PerformClick();
+                    await SaveUntil(()=>ui.Save.Enabled,"Second verification did not return");
+                    SaveCheck(fake.DailyWrites==writes+1 && notes.Count==1 && !unsavedUpdateEditors.Last().IsDirty(),
+                        "Verifying a retained draft duplicated the write or left it dirty");
+                    continue;
+                }
+                string draft="原草稿";
+                if(editAgain) {
+                    // The first POST reached storage. The immediate repeat was unavailable
+                    // and the user continued editing before clicking Save again.
+                    if(scenario==LostReplyCase.HiddenNextStep)notes.Single()["comment"]=((string)notes.Single()["comment"]).Replace("</h3>",
+                        "</h3><p><strong>遗留问题 / 下一步</strong></p><p>网页补充</p>");
+                    if(scenario==LostReplyCase.NewerRow)fake.Seed(id,heading+"<p>网页新版本</p>"+FloatingTeamMarkerHtml("local-progress-newer",Environment.UserName));
+                    draft="继续修改";
+                    SilentProgressEdit(ui,draft);
+                    ui.Save.PerformClick();
+                    await SaveUntil(()=>ui.Save.Enabled,"Edited draft retry did not finish");
+                    if(scenario==LostReplyCase.ContinueShared) {
+                        SaveCheck(fake.DailyWrites==writes+2 && notes.Count==2 && SavedDay(fake,id,DateTime.Today)==draft &&
+                            !unsavedUpdateEditors.Last().IsDirty() && TeamMergedIds((string)notes.Last()["comment"]).Contains(
+                                ReadFloatingTeamMarker((string)notes.First()["comment"]).id),
+                            "Further edits did not advance from the exact shared first receipt: "+ui.Feedback.Text);
+                        continue;
+                    }
+                    if(scenario==LostReplyCase.ContinueLocal) {
+                        SaveCheck(fake.DailyWrites==writes+2 && notes.Count==1 && SavedDay(fake,id,DateTime.Today)==draft &&
+                            !unsavedUpdateEditors.Last().IsDirty(),"Could not continue editing an exact, active first write");
+                        continue;
+                    }
+                }
+                if(history.Text!="核对最新进展" || fake.DailyWrites!=writes+1 || Plain(ui.Editor.Html)!=draft ||
+                    !unsavedUpdateEditors.Last().IsDirty() || !HasDraftCache("progress",id,day))
+                    failures.Add(scenario+" accepted stale receipt or rewrote a peer change: "+ui.Feedback.Text);
+                else {
+                    attempts=fake.DailyAttempts;
+                    SaveCheck(!await unsavedUpdateEditors.Last().Save() && fake.DailyAttempts==attempts,
+                        "Save-and-close bypassed a stale progress receipt");
+                }
+            } finally {
+                if(!ui.Dialog.IsDisposed){unsavedUpdateEditors.Last().Discard();ui.Dialog.Close();}
+            }
+        }
+        SaveCheck(failures.Count==0,String.Join("\r\n",failures));
+        Console.WriteLine("PASS lost progress replies require a current, matching receipt and keep drafts across stale, archived and unverified retries.");
+    }
     async Task TestProtectedProgressUpdate(ProgressSaveHttp fake) {
         var today=DateTime.Today;
         string heading="<h3>每日进展 · "+today.ToString("yyyy-MM-dd")+"</h3>";
@@ -1530,6 +1629,7 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestEditorContentSafety(fake);
                     if(!baseline)await host.TestListVersionConflict(fake);
                     if(!baseline)await host.TestDisconnectedShare(fake);
+                    if(!baseline)await host.TestProgressRetryReceipts(fake);
                     if(!baseline)await host.TestProtectedProgressUpdate(fake);
                     if(!baseline)await host.TestGuardedProgressCreation(fake);
                     if(!baseline)await host.TestConcurrentProgressBranches(fake);

@@ -62,7 +62,7 @@ async function uploadProgressFile(taskId: number, file: File) {
 
 export async function persistProgressImages(html: string, taskId: number, onUploaded?: (html: string) => void) {
 	const doc = new DOMParser().parseFromString(html || '', 'text/html')
-	let uploaded = false
+	let draftChanged = false
 	const sources = new Map<string, string>()
 	try {
 		for (const image of Array.from(doc.querySelectorAll('img'))) {
@@ -71,11 +71,17 @@ export async function persistProgressImages(html: string, taskId: number, onUplo
 				image.setAttribute('src', sources.get(source)!)
 			} else if (source.startsWith('data:image/')) {
 				const staged = await dataUrlAsFile(source, 'progress-image', source.slice(5, source.indexOf(';')))
-				const named = new File([staged], `${PROGRESS_IMAGE_PREFIX}${globalThis.crypto?.randomUUID?.() || Date.now().toString(36)}${extensionFor(staged)}`, {type: staged.type})
+				// Keep the upload key in a failed draft so the server can recognize
+				// a late commit even after the user edits the surrounding text.
+				const prior = image.getAttribute('data-tasktrace-upload') || ''
+				const id = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(prior)
+					? prior : globalThis.crypto?.randomUUID?.() || Date.now().toString(36)
+				image.setAttribute('data-tasktrace-upload', id)
+				draftChanged = true
+				const named = new File([staged], `${PROGRESS_IMAGE_PREFIX}${id}${extensionFor(staged)}`, {type: staged.type})
 				const saved = await uploadProgressFile(taskId, named)
 				image.setAttribute('src', saved)
 				sources.set(source, saved)
-				uploaded = true
 			} else if (normalizedAttachmentSource(source)) {
 				image.setAttribute('src', normalizedAttachmentSource(source))
 			} else {
@@ -84,15 +90,16 @@ export async function persistProgressImages(html: string, taskId: number, onUplo
 			}
 			image.removeAttribute('data-src')
 			image.removeAttribute('id')
+			image.removeAttribute('data-tasktrace-upload')
 		}
 		for (const link of doc.querySelectorAll<HTMLAnchorElement>('a[href^="data:application/octet-stream;base64,"]')) {
 			const name = link.getAttribute('download') || link.textContent || '附件'
 			const file = await dataUrlAsFile(link.getAttribute('href')!, name, 'application/octet-stream')
 			link.setAttribute('href', await uploadProgressFile(taskId, file))
-			uploaded = true
+			draftChanged = true
 		}
 		return deduplicateHtmlImages(doc.body.innerHTML)
 	} finally {
-		if (uploaded) onUploaded?.(deduplicateHtmlImages(doc.body.innerHTML))
+		if (draftChanged) onUploaded?.(deduplicateHtmlImages(doc.body.innerHTML))
 	}
 }

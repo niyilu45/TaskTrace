@@ -227,7 +227,7 @@
 
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, reactive, ref, watch} from 'vue'
-import {progressBase, readProgressHistoryForSave, saveProgressComment, unseenRevision, type ProgressBase} from '@/helpers/saveProgressComment'
+import {progressBase, readProgressHistoryForSave, saveProgressComment, pendingProgressReceipt, prepareProgressWrite, type PendingProgressCreate, type ProgressBase} from '@/helpers/saveProgressComment'
 import DailyProgressConflict from './DailyProgressConflict.vue'
 import {commentWriteHeaders, taskSaveFailureMessage, taskSaveStatus} from '@/helpers/taskSave'
 import Editor from '@/components/input/AsyncEditor'
@@ -242,7 +242,7 @@ import {createProgressReference, normalizeProgressReferences, serializeProgressR
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
 import {useAuthStore} from '@/stores/auth'
 import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
-import {createTeamCommentId, serializeTeamCommentMarker, stripTeamCommentMarkers} from '@/helpers/tasktraceTeam'
+import {stripTeamCommentMarkers} from '@/helpers/tasktraceTeam'
 import {teamMemberKey} from '@/helpers/tasktraceTeamMembers'
 import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {deleteTaskTraceDraft, forgetRememberedTaskTraceDraft, readTaskTraceDraft, rememberTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
@@ -338,17 +338,9 @@ function acceptLatestBase() {
 
 const drafts = reactive(new Map<string, ProgressDraft>())
 const cachedSnapshots = new Map<string, string>()
-const pendingCreates = new Map<string, {signature: string, id: string}>()
+const pendingCreates = new Map<string, PendingProgressCreate>()
 const snapshot = (html = progress.value, refs = references.value) => JSON.stringify([date.value, editorContentSignature(html), refs])
 const draftKey = (taskId = props.taskId, day = date.value) => `${taskId}:${day}`
-
-function pendingCreateId(key: string, signature: string, shared: boolean) {
-	const pending = pendingCreates.get(key)
-	if (pending?.signature === signature) return pending.id
-	const id = (isLocalBuild && !shared ? 'local-progress-' : '') + createTeamCommentId()
-	pendingCreates.set(key, {signature, id})
-	return id
-}
 
 useTasktraceUndoGuard(() => saving.value || importingMedia.value || referenceLoading.value || sharedBusy.value || drafts.size > 0 || (!restoring.value && snapshot() !== lastSaved.value), '请先保存每日进展及其他日期的草稿。')
 
@@ -614,7 +606,9 @@ async function save() {
 		const latestSelected = latest.selected
 		const appendRevision = shared || latestSelected.siblings.length > 0
 		const compareBeforeWrite = appendRevision || previousId !== latestSelected.id || !globalThis.crypto?.subtle
-		if (compareBeforeWrite && unseenRevision(original, latest, pendingCreates.get(key)?.id)) {
+		const pending = pendingCreates.get(key)
+		const receipt = pendingProgressReceipt(latest, pending)
+		if (compareBeforeWrite && original !== latest.version && !receipt) {
 			if (current()) {
 				conflict.value = latest
 				message.value = taskSaveFailureMessage({status: 409})
@@ -624,27 +618,32 @@ async function save() {
 		const outstanding = sharedOutstanding(latestHistory)
 		if (!outstanding.id && outstanding.items.length > 0) await changeOutstanding(taskId, items => items, headers)
 		const body = await persistProgressImages(prepared, taskId, applyUploaded)
-		const createSignature = JSON.stringify([taskId, day, author, body, submittedReferences])
 		const absorbedIds = [...new Set([...submittedIds, ...latestSelected.mergedIds, previousId, latestSelected.id].filter((id): id is number => !!id))]
 		const absorbedTeamIds = [...new Set([...submittedTeamIds, ...latestSelected.mergedTeamIds, previousTeamId, latestSelected.teamId].filter(Boolean))]
 		const numericAttribute = absorbedIds.length ? ` data-tasktrace-merged="${absorbedIds.join(',')}"` : ''
 		const teamAttribute = absorbedTeamIds.length ? ` data-tasktrace-team-merged="${absorbedTeamIds.join(',')}"` : ''
-		let comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}`
-		const teamId = appendRevision || !previousId ? pendingCreateId(key, createSignature, appendRevision) : previousTeamId
-		if (teamId) comment += serializeTeamCommentMarker({id: teamId, author})
-		const guarded = await commentWriteHeaders(headers, appendRevision ? latest.source : original)
-		const saved = await saveProgressComment(taskId, comment, appendRevision ? undefined : previousId, guarded)
+		const commentId = appendRevision ? undefined : previousId
+		const write = prepareProgressWrite(pending, receipt, {
+			taskId, day, author,
+			heading: `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>`,
+			content: body + serializeProgressReferences(submittedReferences),
+			headers: await commentWriteHeaders(headers, appendRevision ? latest.source : original),
+			local: isLocalBuild && !appendRevision,
+			updateId: commentId ? previousTeamId : undefined,
+		})
+		if (!commentId) pendingCreates.set(key, write)
+		const saved = write.receipt ?? await saveProgressComment(taskId, write.comment, commentId, write.headers)
 		pendingCreates.delete(key)
 		if (!current()) return
 		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
-		originalVersion = saved.comment || comment
+		originalVersion = saved.comment || write.comment
 		conflict.value = null
 		autoCommentId.value = saved.id
-		autoTeamId.value = teamId
+		autoTeamId.value = write.id
 		mergedIds.value = []
 		mergedTeamIds.value = []
 		lastSaved.value = JSON.stringify([day, editorContentSignature(body), submittedReferences])
-		referenceHistory.value = [...latestHistory.filter(note => note.id !== saved.id), {...saved, comment: saved.comment || comment}]
+		referenceHistory.value = [...latestHistory.filter(note => note.id !== saved.id), {...saved, comment: originalVersion}]
 		++historyRefreshVersion
 		const dirty = snapshot() !== lastSaved.value
 		if (dirty) {

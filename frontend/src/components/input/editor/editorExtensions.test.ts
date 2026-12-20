@@ -24,7 +24,6 @@ function createEditor(content: string, allowBase64Images = false) {
 	const holder = document.createElement('div')
 	document.body.appendChild(holder)
 
-	let editor: Editor
 	const deps: EditorExtensionDeps = {
 		t: key => key,
 		isEditing: ref(true),
@@ -38,7 +37,7 @@ function createEditor(content: string, allowBase64Images = false) {
 		allowBase64Images,
 	}
 
-	editor = new Editor({
+	const editor = new Editor({
 		element: holder,
 		extensions: createEditorExtensions(deps),
 		content,
@@ -64,6 +63,16 @@ afterEach(() => {
 })
 
 describe('CustomImage attachment id', () => {
+	it('preserves a retry key only in staged image drafts', () => {
+		const key = '1a60da98-bb74-40c6-ae4e-9cc37c450604'
+		const attr = `data-tasktrace-upload="${key}"`
+		const {editor} = createEditor(`<img src="data:image/png;base64,AQID" ${attr}><p>text</p>`, true)
+		editor.commands.insertContentAt(editor.state.doc.content.size - 1, 'more text')
+		expect(editor.getHTML()).toContain(attr)
+		editor.commands.setContent(`<img src="${ATTACHMENT_URL}" ${attr}>`)
+		expect(editor.getHTML()).not.toContain('data-tasktrace-upload')
+	})
+
 	it('round trips staged progress images only when base64 images are enabled', () => {
 		const staged = 'data:image/png;base64,AQID'
 		const progress = createEditor(`<p>已有文字</p><img src="${staged}"><p>后续文字</p>`, true)
@@ -124,7 +133,7 @@ describe('CustomImage attachment id', () => {
 	})
 
 	it('does not let a planted id hijack another image\'s blob url', async () => {
-		const stored = `<p><img src="https://attacker.example/x.png" id="tiptap-image-5-9">` +
+		const stored = '<p><img src="https://attacker.example/x.png" id="tiptap-image-5-9">' +
 			`<img src="#" data-src="${ATTACHMENT_URL}" id="tiptap-image-5-9"></p>`
 		const {editor} = createEditor(stored)
 		await settle()

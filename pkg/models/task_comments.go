@@ -262,17 +262,13 @@ func (tc *TaskComment) CreateWithTimestamps(s *xorm.Session, a web.Auth) (err er
 			}
 			if tc.recordOutstandingActivity && sameMarkedWrite && candidate.Comment != tc.Comment &&
 				(!taskTraceTeamMembersEqual(marker.Author, candidateMarker.Author) ||
+					!taskTraceTeamMembersEqual(marker.writer(), candidateMarker.writer()) ||
 					taskTraceProgressReplayContent(candidate.Comment) != taskTraceProgressReplayContent(tc.Comment)) {
 				return errTaskTraceCommentConflict{}
 			}
 			if tc.recordOutstandingActivity && sameMarkedWrite && !outstanding {
-				// A delayed retry is no longer a receipt for a successful save
-				// if this version survives only in deleted progress history.
-				if err := taskTraceMarkArchivedProgress(s, []*TaskComment{candidate}); err != nil {
+				if err := candidate.checkLiveProgressReplay(s, candidateMarker, existing); err != nil {
 					return err
-				}
-				if candidate.ProgressArchived {
-					return errTaskTraceCommentConflict{}
 				}
 			}
 			candidate.Author = tc.Author

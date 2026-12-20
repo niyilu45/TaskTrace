@@ -272,6 +272,20 @@ describe('offline revisions of the same shared progress', () => {
 		}
 	}
 
+	it.each([false, true])('scopes reused markers and their ancestors by day and author regardless of order, reversed = %s', reverse => {
+		const original = revision(1, 'base', '<p>old start</p><p>old end</p>', '', '04.000')
+		const first = revision(2, 'first', '<p>new start</p><p>old end</p>')
+		const second = revision(3, 'second', '<p>old start</p><p>new end</p>')
+		const other = revision(4, 'base', '<p>Bob</p>', '', '02.000', 'bob')
+		const tomorrow = {...original, id: 5, comment: original.comment.replace(day, '2026-12-17')}
+		const rows = [original, first, second, other, tomorrow]
+		if (reverse) rows.reverse()
+		expect(sortProgressNotes(rows).map(note => note.id).sort()).toEqual([2, 3, 4, 5])
+		expect(mergedDay(rows, day, 'alice').html).toBe('<p>new start</p><p>new end</p>')
+		expect(mergedDay(rows, day, 'bob').html).toBe('<p>Bob</p>')
+		expect(mergedDay(rows, '2026-12-17', 'alice').id).toBe(5)
+	})
+
 	it.each([false, true])('combines visible branches in the same order on both devices, reversed ids = %s', reverse => {
 		const history = [
 			revision(1, 'base', '<p>old</p>', '', '00.000'),

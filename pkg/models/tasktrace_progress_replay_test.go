@@ -17,11 +17,91 @@
 package models
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"code.vikunja.io/api/pkg/db"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTaskTraceSharedProgressReplay(t *testing.T) {
+	actor, binding, _, _ := taskTraceSharedParentForSubtask(t, true)
+	s := db.NewSession()
+	defer s.Close()
+
+	importNote := func(id, author, parents string, clock int64) *TaskComment {
+		t.Helper()
+		row := taskTraceBranchExportNote(0, id, author, parents, "<p>"+id+"</p>", time.Unix(clock, 0))
+		row.TaskID = binding.RootTaskID
+		require.NoError(t, row.CreateWithTimestamps(s, actor))
+		return row
+	}
+	post := func(body, digest string) (*TaskComment, error) {
+		t.Helper()
+		row := &TaskComment{
+			TaskID:                binding.RootTaskID,
+			Comment:               body,
+			ExpectedCommentSHA256: digest,
+		}
+		allowed, err := row.CanCreate(s, actor)
+		require.NoError(t, err)
+		require.True(t, allowed)
+		return row, row.Create(s, actor)
+	}
+	receipt := func(saved *TaskComment, digest string) {
+		t.Helper()
+		row, err := post(saved.Comment, digest)
+		require.NoError(t, err)
+		require.True(t, row.creationReplayed)
+		require.Equal(t, saved.ID, row.ID)
+		require.Equal(t, saved.Comment, row.Comment)
+	}
+	conflict := func(body, digest string) {
+		t.Helper()
+		row, err := post(body, digest)
+		require.ErrorIs(t, err, errTaskTraceCommentConflict{})
+		require.False(t, row.creationReplayed)
+	}
+
+	// Import order and a different author's parent IDs cannot determine
+	// whether a revision is still part of the day.
+	first := importNote("first", "user2", "", 200)
+	legacy := importNote("legacy", "user2", "", 100)
+	other := importNote("other", actor.Username, "first", 300)
+	receipt(first, "")
+	conflict(legacy.Comment, "")
+
+	base := taskTraceTeamVersion(first.Comment)
+	edit, err := post(taskTraceEditedProgressBody(), base)
+	require.NoError(t, err)
+	receipt(edit, base)
+	conflict(first.Comment, taskTraceTeamVersion(""))
+	conflict(first.Comment, "")
+	conflict(strings.Replace(edit.Comment, "Correction", "Changed", 1), base)
+	conflict(taskTraceTeamAddMarker(taskTraceTeamCommentContent(edit.Comment), "correction", "user2"), base)
+
+	// The older sibling contributes until a later save incorporates both.
+	parallel := importNote("parallel", "USER2@example.com", "first", 150)
+	receipt(parallel, base)
+	receipt(edit, base)
+	conflict(legacy.Comment, "")
+	joined := importNote("joined", "user2", "first,parallel,correction", 120)
+	conflict(parallel.Comment, base)
+	conflict(edit.Comment, base)
+	receipt(joined, base)
+	receipt(other, "")
+
+	// Even a legacy marker without an author must respect a synced archive.
+	anonymous := importNote("anonymous", "", "", 500)
+	require.NoError(t, taskTraceMergeProgressArchive(s, binding.RootTaskID, taskTraceProgressArchive{
+		taskTraceArchiveCause("removed"): {
+			taskTraceArchiveParent("2026-12-16", "", "anonymous"),
+		},
+	}, nil))
+	conflict(anonymous.Comment, "")
+	require.NoError(t, s.Rollback())
+}
 
 func TestTaskTraceDeletedProgressReplay(t *testing.T) {
 	actor, binding, _, _ := taskTraceSharedParentForSubtask(t, true)

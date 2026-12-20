@@ -44,12 +44,12 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import type {TaskComment} from '@/client/generated'
-import {progressBase, readProgressHistoryForSave, saveProgressComment, unseenRevision, type ProgressBase} from '@/helpers/saveProgressComment'
+import {progressBase, readProgressHistoryForSave, saveProgressComment, pendingProgressReceipt, prepareProgressWrite, type PendingProgressCreate, type ProgressBase} from '@/helpers/saveProgressComment'
 import DailyProgressConflict from './DailyProgressConflict.vue'
 import {commentWriteHeaders, taskSaveFailureMessage, taskSaveStatus} from '@/helpers/taskSave'
 import Editor from '@/components/input/AsyncEditor'
 import {teamMemberKey} from '@/helpers/tasktraceTeamMembers'
-import {createTeamCommentId, serializeTeamCommentMarker, stripTeamCommentMarkers} from '@/helpers/tasktraceTeam'
+import {stripTeamCommentMarkers} from '@/helpers/tasktraceTeam'
 import {serializeProgressReferences, normalizeProgressReferences, type ProgressReference} from '@/helpers/progressReferences'
 import {countProgressImages, persistProgressImages, stageProgressImages} from '@/helpers/progressEditorImages'
 import {deleteTaskTraceDraft, forgetRememberedTaskTraceDraft, readTaskTraceDraft, rememberTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
@@ -77,7 +77,7 @@ const loadedId = ref<number>()
 const loadedTeamId = ref('')
 const mergedIds = ref<number[]>([])
 const mergedTeamIds = ref<string[]>([])
-let pendingCreate: {identity: string, signature: string, id: string} | undefined
+let pendingCreate: PendingProgressCreate | undefined
 let version = 0
 let loadedIdentity = ''
 
@@ -204,7 +204,8 @@ async function save() {
 	try {
 		const latest = await readProgressHistoryForSave(taskId)
 		const base = progressBase(latest, day, author)
-		if (unseenRevision(original, base, pendingCreate?.id)) {
+		const receipt = pendingProgressReceipt(base, pendingCreate)
+		if (original !== base.version && !receipt) {
 			if (current()) {
 				conflict.value = base
 				message.value = taskSaveFailureMessage({status: 409})
@@ -213,24 +214,25 @@ async function save() {
 		}
 		const selected = base.selected
 		const body = await persistProgressImages(prepared, taskId, applyUploaded)
-		const identity = `${taskId}:${day}:${teamMemberKey(author)}`
-		const signature = JSON.stringify([identity, body, submittedReferences])
-		if (!pendingCreate || pendingCreate.identity !== identity || pendingCreate.signature !== signature) pendingCreate = {identity, signature, id: createTeamCommentId()}
 		const absorbedIds = [...new Set([...submittedIds, ...selected.mergedIds, previousId, selected.id].filter((id): id is number => !!id))]
 		const absorbedTeamIds = [...new Set([...submittedTeamIds, ...selected.mergedTeamIds, previousTeamId, selected.teamId].filter(Boolean))]
 		const numericAttribute = absorbedIds.length ? ` data-tasktrace-merged="${absorbedIds.join(',')}"` : ''
 		const teamAttribute = absorbedTeamIds.length ? ` data-tasktrace-team-merged="${absorbedTeamIds.join(',')}"` : ''
-		const teamId = pendingCreate.id
-		const comment = `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>${body}${serializeProgressReferences(submittedReferences)}${serializeTeamCommentMarker({id: teamId, author, editor})}`
-		const guarded = await commentWriteHeaders(undoGroupHeaders(), base.source)
-		const saved = await saveProgressComment(taskId, comment, undefined, guarded)
+		const write = prepareProgressWrite(pendingCreate, receipt, {
+			taskId, day, author, editor,
+			heading: `<h3${numericAttribute}${teamAttribute}>每日进展 · ${day}</h3>`,
+			content: body + serializeProgressReferences(submittedReferences),
+			headers: await commentWriteHeaders(undoGroupHeaders(), base.source),
+		})
+		pendingCreate = write
+		const saved = write.receipt ?? await saveProgressComment(taskId, write.comment, undefined, write.headers)
 		pendingCreate = undefined
 		if (!current()) return
 		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
-		originalVersion = saved.comment || comment
+		originalVersion = saved.comment || write.comment
 		conflict.value = null
 		loadedId.value = saved.id
-		loadedTeamId.value = teamId
+		loadedTeamId.value = write.id
 		mergedIds.value = absorbedIds
 		mergedTeamIds.value = absorbedTeamIds
 		savedSnapshot.value = JSON.stringify([editorContentSignature(body), submittedReferences])

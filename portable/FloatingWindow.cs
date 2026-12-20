@@ -724,8 +724,9 @@ internal sealed partial class FloatingWindow : Form {
     }
     sealed class PastedImage { public byte[] Bytes; public long Id; }
     const string LocalProgressMarkerPrefix = "local-progress-";
-    async Task<long> SaveProgressComment(long taskId,long commentId,string note,bool replayable=false,string version=null,Action<string> onStored=null) {
+    async Task<long> SaveProgressComment(long taskId,long commentId,string note,bool replayable=false,string version=null,PendingProgressWrite write=null) {
         string method=commentId==0?"POST":"PUT",path="/tasks/"+taskId+"/comments"+(commentId==0?"":"/"+commentId);
+        if(write!=null)write.Comment=note;
         for(int attempt=0;;attempt++) {
             Exception unconfirmed=null;
             try {
@@ -733,7 +734,10 @@ internal sealed partial class FloatingWindow : Form {
                 object value;long id;
                 if(saved==null || !saved.TryGetValue("id",out value) || !Int64.TryParse(Convert.ToString(value),out id) || id<=0)
                     throw new HttpRequestException("本机服务没有返回进展编号，无法确认是否保存成功。");
-                if(onStored!=null)onStored(saved.TryGetValue("comment",out value) && value is string?(string)value:note);
+                if(write!=null) {
+                    write.Stored=saved.TryGetValue("comment",out value)?value as string:null;
+                    write.Retried=attempt>0;
+                }
                 return id;
             } catch(Exception error) {
                 var apiError=error as FloatingApiException;
@@ -749,9 +753,10 @@ internal sealed partial class FloatingWindow : Form {
             // the exact body before calling it saved, never overwrite the newer row.
             if(unconfirmed!=null) {
                 try {
-                    var stored=(await ReadHistory(taskId)).FirstOrDefault(row=>Convert.ToInt64(row["id"])==commentId);
+                    var latest=await ReadHistory(taskId);
+                    var stored=latest.FirstOrDefault(row=>Convert.ToInt64(row["id"])==commentId);
                     if(stored!=null && Convert.ToString(stored["comment"])==note) {
-                        if(onStored!=null)onStored(note);
+                        if(write!=null){write.Stored=note;write.Retried=true;write.History=latest;}
                         return commentId;
                     }
                 } catch(Exception){ /* Keep the actual write error. */ }
@@ -761,7 +766,7 @@ internal sealed partial class FloatingWindow : Form {
             await Task.Delay(180,SaveCancellation);
         }
     }
-    async Task<long> SaveProgress(long id, DateTime day, string progress, string nextStep, List<PastedImage> pictures = null, long commentId = 0, string bodyOverride = null, List<long> mergedIds = null, List<ProgressReference> references = null, string marker = null, string version = null, Action<string> onStored = null) {
+    async Task<long> SaveProgress(long id, DateTime day, string progress, string nextStep, List<PastedImage> pictures = null, long commentId = 0, string bodyOverride = null, List<long> mergedIds = null, List<ProgressReference> references = null, string marker = null, string version = null, PendingProgressWrite write = null) {
         if(references==null && commentId>0) {
             var existing=(await ReadHistory(id)).FirstOrDefault(row=>Convert.ToInt64(row["id"])==commentId);
             if(existing!=null)references=SplitProgressReferences((string)existing["comment"],id).References;
@@ -776,9 +781,26 @@ internal sealed partial class FloatingWindow : Form {
         }
         note += SerializeProgressReferences(references);
         if(!String.IsNullOrWhiteSpace(marker))note+=FloatingTeamMarkerHtml(marker,Environment.UserName);
-        return await SaveProgressComment(id,commentId,note,commentId==0 && !String.IsNullOrWhiteSpace(marker),version,onStored);
+        return await SaveProgressComment(id,commentId,note,commentId==0 && !String.IsNullOrWhiteSpace(marker),version,write);
     }
-    sealed class PendingProgressWrite {public string Signature,Body,References,TeamId;}
+    sealed class PendingProgressWrite {
+        public string Signature,Body,TeamId,Comment,Stored;
+        public bool Retried;
+        public List<Dictionary<string,object>> History;
+
+        // The editor strips metadata and legacy next steps. Compare the complete
+        // request instead. Only the first shared entry gains an empty-day parent.
+        bool Matches(string html) {
+            return html==Comment || (!TeamId.StartsWith(LocalProgressMarkerPrefix,StringComparison.Ordinal) &&
+                Comment.StartsWith("<h3>",StringComparison.Ordinal) &&
+                html=="<h3 data-tasktrace-team-merged=\""+EmptyProgressDay+"\">"+Comment.Substring(4));
+        }
+        public Dictionary<string,object> Receipt(List<Dictionary<string,object>> daily,string day) {
+            var current=ProgressByAuthor(daily,day)[true].ToList();
+            return current.Count==1 && !(current[0] is ConcurrentProgress) && Matches((string)current[0]["comment"])
+                ?current[0]:null;
+        }
+    }
     sealed class ProgressDraft { public string Text, Html, BaseVersion, BranchVersion; public List<PastedImage> Pictures; public List<ProgressReference> References; }
     async void ShowProgress() {
         if(busy || closing) return;
@@ -1156,16 +1178,24 @@ internal sealed partial class FloatingWindow : Form {
                         }
                         PendingProgressWrite pending;pendingWrites.TryGetValue(selectedDay,out pending);
                         string signature=snapshot();
-                        if(pending!=null && pending.Signature!=signature && !appendProgress && commentId==0) {
+                        if(pending!=null && pending.Signature!=signature) {
+                            // Typing continued after an unconfirmed save. Advance the
+                            // baseline only if the exact write is still current.
                             var candidates=await ReadHistory(id);
-                            foreach(var candidate in candidates.Where(note=>!ArchivedProgress(note) && DayOf(note)==selectedDay).OrderByDescending(note=>Convert.ToInt64(note["id"]))) {
-                                var candidateMarker=ReadFloatingTeamMarker((string)candidate["comment"]);
-                                if(candidateMarker==null || candidateMarker.id!=pending.TeamId)continue;
-                                var parts=SplitProgressReferences(Convert.ToString(candidate["comment"]),id);
-                                if(SameProgressEditorContent(ProgressBody(Convert.ToString(candidate["comment"]),id),pending.Body) && SerializeProgressReferences(parts.References)==pending.References){
-                                    commentId=Convert.ToInt64(candidate["id"]);
-                                    commentVersion=CommentDigest((string)candidate["comment"]);currentTeamId=pending.TeamId;break;
-                                }
+                            var receipt=pending.Receipt(DailyHistory(candidates),selectedDay);
+                            if(receipt!=null) {
+                                string stored=(string)receipt["comment"];
+                                commentId=Convert.ToInt64(receipt["id"]);commentVersion=CommentDigest(stored);
+                                currentTeamId=pending.TeamId;mergedIds=MergedIds(stored);mergedTeamIds=TeamMergedIds(stored);
+                                branchVersion="";
+                            } else if(candidates.Any(row=>{
+                                string html=(string)row["comment"];
+                                var marker=ReadFloatingTeamMarker(html);
+                                return marker!=null && marker.id==pending.TeamId &&
+                                    (ArchivedProgress(row) || Convert.ToInt64(row["id"])!=commentId || CommentDigest(html)!=commentVersion);
+                            })) {
+                                setReviewRequired(true);
+                                throw new Exception("上次提交的进展已有其他版本，请点击“核对最新进展”。");
                             }
                         }
                         // An empty day is a version too. A concurrent first entry or an
@@ -1175,26 +1205,43 @@ internal sealed partial class FloatingWindow : Form {
                         string body=samePending?pending.Body:await PersistProgressEditorImages(id,progress.Html,uploadedProgressFiles);
                         string newTeamId=samePending?pending.TeamId:appendProgress?Guid.NewGuid().ToString("N"):
                             !String.IsNullOrWhiteSpace(currentTeamId)?currentTeamId:LocalProgressMarkerPrefix+Guid.NewGuid().ToString("N");
-                        if(appendProgress && pending!=null && !samePending)mergedTeamIds=mergedTeamIds.Concat(new[]{pending.TeamId}).Distinct(StringComparer.Ordinal).ToList();
-                        pendingWrites[selectedDay]=new PendingProgressWrite{Signature=signature,Body=body,References=SerializeProgressReferences(references),TeamId=newTeamId};
+                        var submitted=new PendingProgressWrite{Signature=signature,Body=body,TeamId=newTeamId};
+                        pendingWrites[selectedDay]=submitted;
+                        long savedId;
+                        var absorbedIds=mergedIds;
+                        var absorbedTeamIds=mergedTeamIds;
                         if(appendProgress) {
-                            var absorbedIds=mergedIds.Concat(commentId>0?new[]{commentId}:new long[0]).Distinct().ToList();
-                            var absorbedTeamIds=mergedTeamIds.Concat(String.IsNullOrWhiteSpace(currentTeamId)?new string[0]:new[]{currentTeamId}).Distinct(StringComparer.Ordinal).ToList();
+                            absorbedIds=mergedIds.Concat(commentId>0?new[]{commentId}:new long[0]).Distinct().ToList();
+                            absorbedTeamIds=mergedTeamIds.Concat(String.IsNullOrWhiteSpace(currentTeamId)?new string[0]:new[]{currentTeamId}).Distinct(StringComparer.Ordinal).ToList();
                             string numericAttribute=absorbedIds.Count==0?"":" data-tasktrace-merged=\""+String.Join(",",absorbedIds)+"\"";
                             string teamAttribute=absorbedTeamIds.Count==0?"":" data-tasktrace-team-merged=\""+WebUtility.HtmlEncode(String.Join(",",absorbedTeamIds))+"\"";
                             string comment="<h3"+numericAttribute+teamAttribute+">每日进展 · "+day.Value.ToString("yyyy-MM-dd")+"</h3>"+body+SerializeProgressReferences(references)+FloatingTeamMarkerHtml(newTeamId,Environment.UserName);
-                            commentId=await SaveProgressComment(id,0,comment,true,expectedVersion,html=>commentVersion=CommentDigest(html));
-                            mergedIds=absorbedIds;mergedTeamIds=absorbedTeamIds;currentTeamId=newTeamId;
+                            savedId=await SaveProgressComment(id,0,comment,true,expectedVersion,submitted);
                         } else {
-                            commentId=await SaveProgress(id,day.Value,Plain(body),"",null,commentId,body,mergedIds,references,newTeamId,
-                                expectedVersion,html=>commentVersion=CommentDigest(html));
-                            currentTeamId=newTeamId;
+                            savedId=await SaveProgress(id,day.Value,Plain(body),"",null,commentId,body,mergedIds,references,newTeamId,
+                                expectedVersion,submitted);
                         }
+                        // A replay may acknowledge a historical row. Verify it before
+                        // clearing the draft or changing the editor's saved baseline.
+                        var latest=submitted.History;
+                        submitted.History=null;
+                        List<Dictionary<string,object>> verifiedDaily=null;
+                        if(samePending || submitted.Retried) {
+                            latest=latest??await ReadHistory(id);
+                            verifiedDaily=DailyHistory(latest);
+                            var receipt=submitted.Receipt(verifiedDaily,selectedDay);
+                            if(receipt==null || Convert.ToInt64(receipt["id"])!=savedId || (string)receipt["comment"]!=submitted.Stored) {
+                                setReviewRequired(true);
+                                throw new Exception("上次提交的进展已有其他版本或已删除，请点击“核对最新进展”。");
+                            }
+                        }
+                        commentId=savedId;commentVersion=CommentDigest(submitted.Stored??submitted.Comment);
+                        mergedIds=absorbedIds;mergedTeamIds=absorbedTeamIds;currentTeamId=newTeamId;
                         persisted=true;setReviewRequired(false);pendingWrites.Remove(selectedDay);uploadedProgressFiles.Clear();needsProgressMerge=false;branchVersion="";originalBody=body;originalText=Plain(body);
                         originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;progressDraftRestored=false;originalReferenceSnapshot=referenceSnapshot();lastSaved=snapshot();drafts.Remove(selectedDay);DeleteDraftCache("progress",id,selectedDay);lastCached="";
                         progress.Html=await PrepareProgressEditorHtml(id,body);originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;
-                        var latest=await ReadHistory(id);
-                        setHistory(latest,DailyHistory(latest));refreshReferences();
+                        latest=latest??await ReadHistory(id);
+                        setHistory(latest,verifiedDaily??DailyHistory(latest));refreshReferences();
                         var byAuthor=ProgressByAuthor(visibleHistory,selectedDay);
                         var own=byAuthor[true].LastOrDefault();
                         // Only the acknowledged write is a safe baseline. A sibling

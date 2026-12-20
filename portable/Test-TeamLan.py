@@ -439,6 +439,51 @@ def verify_images(peers, pictures):
             check(count == 1, f"{peer.name}: {count} activity records for {name}")
 
 
+def test_retry_outstanding_upload(server):
+    """Overlapping retries of one generated picture must not create extra files."""
+    with clients(server, "bob") as peers:
+        owner, member = peers
+        picture = pixel((43, 23, 79))
+        other = pixel((39, 99, 50))
+        name = f"tasktrace-progress-{uuid.uuid4()}.png"
+
+        def upload(filename=name, data=picture, target=member.task_id):
+            boundary = uuid.uuid4().hex
+            prefix = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="{filename}"'
+                '\r\nContent-Type: image/png\r\n\r\n'
+            )
+            result = member.request(
+                "POST", f"/tasks/{target}/attachments",
+                prefix.encode() + data + f"\r\n--{boundary}--\r\n".encode(),
+                content_type="multipart/form-data; boundary=" + boundary,
+            )
+            row, = result["success"]
+            return row["id"]
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            ids = list(pool.map(upload, [name] * 3))
+        check(len(set(ids)) == 1, f"same pending upload returned multiple ids {ids}")
+        check(len(member.request("GET", f"/tasks/{member.task_id}/attachments")["items"]) == 1,
+              "a retry left extra files in the attachment list")
+        html = f'<img src="/api/v1/tasks/{member.task_id}/attachments/{ids[0]}">'
+        member.post(checklist(item("photo", "Pending upload", html)))
+        exchange(*peers)
+        member.stop()
+        member.start()
+        check(upload() == ids[0], "restart lost the upload receipt")
+        for peer in peers:
+            peer.check_image(peer.current_list()["comment"], picture)
+        check(len(picture) == len(other), "expected equal-length fixtures")
+        different = upload(data=other)
+        check(different != ids[0], "same name and length merged different image bytes")
+        check(member.request("GET", f"/tasks/{member.task_id}/attachments/{different}") == other,
+              "second image has wrong bytes")
+        check(upload() == ids[0], "same-length upload shadowed a matching file")
+        check(upload("photo.png") != upload("photo.png"), "normal attachments were unexpectedly reused")
+        check(upload(target=member.task("Independent")) != ids[0], "receipt leaked into another task")
+
+
 def test_images_and_restart(server):
     pictures = [pixel(rgb) for rgb in ((180, 105, 120), (55, 90, 185), (15, 120, 24))]
     with clients(server, "bob", "carol") as peers:
@@ -4677,6 +4722,74 @@ def test_undo_reconnected_progress(server):
             check(not any("ReconnectSecond</p>" in body for body in peer.history()), "undo clobbered a correction")
 
 
+def test_superseded_progress_replay(server):
+    """Only a revision still contributing to the shared day can acknowledge a lost reply."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+
+        def submit(peer, key, text, parents="", previous="", status=201, editor=None):
+            meta = dict(id=key, author=writer.name, editor=editor or peer.name)
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parents}">每日进展 · 2026-12-17</h3>'
+            html = f"{heading}<p>{text}</p><!--tasktrace-team:{tag}-->"
+            result = peer.request("POST", peer.comments, {"comment": html},
+                                  previous=previous, status=status, undo=True)
+            if status == 409:
+                check(result["code"] == 4098, "wrong conflict type for an obsolete revision")
+            return result
+
+        def undo_id(peer):
+            return peer.request("GET", "/tasktrace/undo")["id"]
+
+        first = submit(writer, "initial", "Initial report")
+        first_step = undo_id(writer)
+        check(submit(writer, "initial", "Initial report")["id"] == first["id"], "duplicate first save")
+        submit(writer, "initial", "Different body", status=409)
+        submit(writer, "initial", "Initial report", status=409, editor=owner.name)
+        check(undo_id(writer) == first_step, "retry or collision added an undo entry")
+        exchange(*peers)
+
+        edits = []
+        for peer in (owner, writer):
+            label = f"Draft from {peer.name}"
+            key = f"edit-{peer.name}"
+            prior, = peer.history()
+            saved = submit(peer, key, label, "initial", prior)
+            edits.append((peer, key, label, prior, saved["id"], undo_id(peer)))
+        exchange(*peers)
+        submit(writer, "initial", "Initial report", status=409)
+        for peer, key, label, prior, row_id, step in edits:
+            replay = submit(peer, key, label, "initial", prior)
+            check(replay["id"] == row_id and undo_id(peer) == step, "live sibling lost idempotency")
+
+        def order(pair):
+            row, key = pair
+            created = datetime.fromisoformat(row["created"].replace("Z", "+00:00")).timestamp()
+            return created, key
+
+        # Derive the digest target from the reviewer's local history, including
+        # the shared ID tie breaker when SQLite timestamps share one second.
+        branches = [(row, key) for row in reviewer.rows() for _, key, label, *_ in edits
+                    if f"<p>{label}</p>" in row["comment"]]
+        previous = max(branches, key=order)[0]["comment"]
+        merged = submit(reviewer, "merged", "Final report", "initial,edit-alice,edit-bob", previous)
+        exchange(*peers)
+        writer.stop()
+        writer.start()
+        for peer, key, label, prior, _, step in edits:
+            submit(peer, key, label, "initial", prior, status=409)
+            submit(peer, key, label, "initial", None, status=409)
+            check(undo_id(peer) == step, "superseded retry changed undo history")
+        receipt = submit(reviewer, "merged", "Final report", "initial,edit-alice,edit-bob", previous)
+        check(receipt["id"] == merged["id"], "lost acknowledgement of the current revision")
+        exchange(*reversed(peers))
+        for peer in peers:
+            text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+            check(len(peer.rows()) == 4 and text.count("Final report") == 1
+                  and "Initial report" not in text and "Draft from" not in text,
+                  f"{peer.name}: obsolete retry changed shared progress")
+
+
 def test_concurrent_daily_inline_changes(server):
     """Edit the same author's paragraph from two PCs before either sees the other."""
     with clients(server, "bob", "carol") as peers:
@@ -6933,6 +7046,7 @@ def main():
     BUILD.mkdir(exist_ok=True)
     tests = (
         test_sqlite_writer,
+        test_retry_outstanding_upload,
         test_images_and_restart,
         test_retry_published_child,
         test_retry_independent_identical_titles,
@@ -7024,6 +7138,7 @@ def main():
         test_daily_revision_partial_undo,
         test_note_lost_picture_gap,
         test_undo_reconnected_progress,
+        test_superseded_progress_replay,
         test_concurrent_daily_inline_changes,
         test_note_changes_during_review,
         test_note_changed_dispute,

@@ -136,9 +136,13 @@ func UploadTaskAttachments(s *xorm.Session, a web.Auth, taskID int64, uploads []
 	}
 
 	for _, upload := range uploads {
-		attachment := &TaskAttachment{TaskID: taskID}
-		if err := attachment.NewAttachment(s, upload.Reader, upload.Filename, upload.Size, a); err != nil {
-			failures = append(failures, err)
+		attachment, uploadErr := taskTraceUploadedImage(s, a, taskID, upload)
+		if uploadErr == nil && attachment == nil {
+			attachment = &TaskAttachment{TaskID: taskID}
+			uploadErr = attachment.NewAttachment(s, upload.Reader, upload.Filename, upload.Size, a)
+		}
+		if uploadErr != nil {
+			failures = append(failures, uploadErr)
 			continue
 		}
 		success = append(success, attachment)

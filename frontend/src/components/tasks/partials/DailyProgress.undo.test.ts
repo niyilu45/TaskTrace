@@ -12,6 +12,7 @@ import {useTasktraceTeamStore} from '@/stores/tasktraceTeam'
 import {serializeProgressReferences} from '@/helpers/progressReferences'
 import {undoBlockReason, undoInProgress} from '@/helpers/tasktraceUndo'
 import {autoSaveSettings} from '@/helpers/autoSave'
+import {TaskSaveTimeoutError} from '@/helpers/taskSave'
 
 const draftMocks = vi.hoisted(() => ({write: vi.fn(async () => {}), read: vi.fn(async () => null), remove: vi.fn(async () => {}), check: undefined as undefined | (() => Promise<void>)}))
 vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
@@ -775,6 +776,66 @@ describe('daily progress editor isolation', () => {
 		expect(wrapper.get('details.progress-reference').text()).toContain('已被删除')
 	})
 
+	it.each(['current', 'alice'])('reviews a correction to the same marker before retrying a lost save for %s', async author => {
+		useTasktraceTeamStore().status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const initial = author === 'current' ? [] : [member]
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue(initial)
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockReset().mockRejectedValueOnce(new TaskSaveTimeoutError()).mockResolvedValue({data: {id: 100}} as never)
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>(author === 'current' ? '.daily-progress__editor textarea' : '.member-progress-editor textarea')
+		const submit = () => author === 'current' ? wrapper.get('.daily-progress__heading-row button').trigger('click') : wrapper.get('.member-progress-editor').trigger('submit')
+		await editor.setValue('<p>first attempt</p>')
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		const sent = vi.mocked(taskCommentsCreate).mock.calls[0][0].body!.comment!
+		const correction = sent.replace('first attempt', 'correction on another device')
+		vi.mocked(readTaskHistory).mockResolvedValue([...initial, {id: 99, comment: correction}])
+		await editor.setValue('<p>my later edits</p>')
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(wrapper.emitted('saved')).toBeUndefined()
+		expect(editor.element.value).toContain('my later edits')
+		expect(wrapper.get('details.progress-reference').text()).toContain('correction on another device')
+		await wrapper.get('details.progress-reference button').trigger('click')
+		await editor.setValue('<p>first attempt</p>')
+		await submit()
+		await flushPromises()
+		const next = vi.mocked(taskCommentsCreate).mock.calls[1][0]
+		expect(readTeamCommentMarker(next.body!.comment!)?.id).not.toBe(readTeamCommentMarker(sent)?.id)
+		expect(next.headers).toMatchObject({'X-TaskTrace-Comment-SHA256': createHash('sha256').update(correction).digest('hex')})
+	})
+
+	it('acknowledges a first shared save on the next click without submitting a self-referencing revision', async () => {
+		useTasktraceTeamStore().status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockReset().mockRejectedValueOnce(new TaskSaveTimeoutError()).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		const submit = () => wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await editor.setValue('<p>late reply</p>')
+		await submit()
+		await flushPromises()
+		const first = vi.mocked(taskCommentsCreate).mock.calls[0][0].body!.comment!
+		const received = first.replace('<h3>', '<h3 data-tasktrace-team-merged="tasktrace-empty-day-v1">')
+		vi.mocked(readTaskHistory).mockResolvedValue([{id: 99, comment: received}])
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+		expect(undoBlockReason.value).toBe('')
+		await editor.setValue('<p>follow-up</p>')
+		await submit()
+		await flushPromises()
+		const next = vi.mocked(taskCommentsCreate).mock.calls[1][0]
+		expect(next.body!.comment).toContain(readTeamCommentMarker(first)!.id)
+		expect(readTeamCommentMarker(next.body!.comment!)?.id).not.toBe(readTeamCommentMarker(first)!.id)
+		expect(next.headers).toMatchObject({'X-TaskTrace-Comment-SHA256': createHash('sha256').update(received).digest('hex')})
+	})
+
 	it('ignores changes to a different author or date and recognizes an acknowledged member retry', async () => {
 		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
 		await openDay()
@@ -793,7 +854,7 @@ describe('daily progress editor isolation', () => {
 		await flushPromises()
 		expect(wrapper.find('details.progress-reference').exists()).toBe(false)
 		expect(wrapper.emitted('saved')).toHaveLength(1)
-		expect(readTeamCommentMarker(vi.mocked(taskCommentsCreate).mock.calls[1][0].body!.comment!)?.id).toEqual(readTeamCommentMarker(first)?.id)
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
 	})
 
 	it('does not label a saved copy as an unsaved draft after a close during save', async () => {

@@ -126,6 +126,11 @@ export function createEditorExtensions(deps: EditorExtensionDeps): Extensions {
 				'data-src': {
 					default: null,
 				},
+				'data-tasktrace-upload': {
+					default: null,
+					parseHTML: element => toValue(allowBase64Images) && element.getAttribute('src')?.startsWith('data:image/')
+						? element.getAttribute('data-tasktrace-upload') : null,
+				},
 			}
 		},
 		renderHTML({HTMLAttributes}) {

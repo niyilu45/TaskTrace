@@ -1,14 +1,17 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount, type VueWrapper} from '@vue/test-utils'
-import {taskAttachmentsUpload, taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate, tasksPersonalPriorityUpdate, tasksRead, patchTasksRead} from '@/client/generated'
+import {TaskSaveTimeoutError} from '@/helpers/taskSave'
+import {taskAttachmentsDownload, taskAttachmentsList, taskAttachmentsUpload, taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate, tasksPersonalPriorityUpdate, tasksRead, patchTasksRead} from '@/client/generated'
 import SharedOutstanding from './SharedOutstanding.vue'
 import {publishTasktraceTaskChanges} from '@/helpers/tasktraceTaskEvents'
 import {readTaskHistory} from '@/helpers/sharedOutstanding'
-import {readTaskTraceDraft, deleteTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
+import {dataUrlAsFile, fileAsDataUrl, readTaskTraceDraft, deleteTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
 import {autoSaveSettings} from '@/helpers/autoSave'
 
 vi.mock('@/client/generated', () => ({
+	taskAttachmentsDownload: vi.fn(),
+	taskAttachmentsList: vi.fn(),
 	taskAttachmentsUpload: vi.fn(),
 	taskCommentsCreate: vi.fn(),
 	taskCommentsDelete: vi.fn(),
@@ -42,6 +45,7 @@ let attachmentId: number
 let root: HTMLDivElement
 const priorityUpdate = vi.mocked(tasksPersonalPriorityUpdate)
 const upload = vi.mocked(taskAttachmentsUpload)
+const attachments = vi.mocked(taskAttachmentsList)
 const update = vi.mocked(taskCommentsUpdate)
 const create = vi.mocked(taskCommentsCreate)
 const removeComment = vi.mocked(taskCommentsDelete)
@@ -90,6 +94,7 @@ beforeEach(() => {
 	vi.mocked(readTaskTraceDraft).mockResolvedValue(null)
 	history = []
 	attachmentId = 0
+	attachments.mockResolvedValue({data: {items: [], total_pages: 1}} as never)
 	root = document.createElement('div')
 	document.body.appendChild(root)
 	vi.stubGlobal('URL', class extends URL {
@@ -111,6 +116,7 @@ beforeEach(() => {
 		history = history.filter(note => note.id !== path.commentid)
 		return {data: {message: 'success'}} as never
 	})
+	vi.mocked(taskAttachmentsDownload).mockImplementation(async () => ({data: new Blob(['png'])}) as never)
 	upload.mockImplementation(async () => ({data: {success: [{id: ++attachmentId}]}}) as never)
 	priorityUpdate.mockImplementation(async ({body}) => ({data: {task_id: 42, priority: body.priority, outstanding_id: body.outstanding_id}}) as never)
 })
@@ -487,6 +493,155 @@ describe('outstanding item images', () => {
 		await vi.waitFor(() => expect(wrapper.findAll('ol.outstanding-list > li')).toHaveLength(1))
 		expect(wrapper.findAll('.outstanding-images img')).toHaveLength(0)
 		expect(wrapper.emitted('saved')).toHaveLength(1)
+	})
+
+	it('recovers a committed picture after the upload times out and suppresses simultaneous submits', async () => {
+		await open()
+		await startNew()
+		await paste('pending.png')
+		vi.useFakeTimers()
+		upload.mockReturnValueOnce(new Promise<never>(() => {}))
+		attachments.mockImplementation(async ({query}) => {
+			const file = upload.mock.calls[0][0].body.files[0] as File
+			const items = query?.page === 1
+				? [{id: 40, file: {name: file.name, size: file.size + 1}}]
+				: [{id: 41, file: {name: file.name, size: file.size}}]
+			return {data: {items, total_pages: 2}} as never
+		})
+		const save = wrapper.get('.outstanding-composer-header button')
+		await Promise.all([save.trigger('click'), save.trigger('click')])
+		await vi.advanceTimersByTimeAsync(30_100)
+		expect(upload).toHaveBeenCalledOnce()
+		expect(upload.mock.calls[0][0].signal?.aborted).toBe(true)
+		expect(attachments).toHaveBeenCalledTimes(2)
+		expect(create).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('/tasks/42/attachments/41')
+		expect(wrapper.emitted('busy')).toEqual([[true], [false]])
+	})
+
+	it('checks for a late upload receipt before retrying a picture after a network failure', async () => {
+		await open()
+		await startNew()
+		await paste('late.png')
+		upload.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+		await click('添加遗留事项')
+		expect(create).not.toHaveBeenCalled()
+		expect(wrapper.findAll('.outstanding-images img')).toHaveLength(1)
+		const file = upload.mock.calls[0][0].body.files[0] as File
+		attachments.mockResolvedValue({data: {items: [{id: 91, file: {name: file.name, size: file.size}}], total_pages: 1}} as never)
+		await click('添加遗留事项')
+		expect(upload).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('/tasks/42/attachments/91')
+	})
+
+	it('checks the original picture bytes if two receipts have the same generated name and length', async () => {
+		await open()
+		await startNew()
+		await paste('pasted.png')
+		upload.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+		attachments.mockImplementation(async () => {
+			const file = upload.mock.calls[0][0].body.files[0] as File
+			const items = [48, 49].map(id => ({id, file: {name: file.name, size: file.size}}))
+			return {data: {items, total_pages: 1}} as never
+		})
+		vi.mocked(taskAttachmentsDownload).mockResolvedValueOnce({data: new Blob(['gif'])} as never)
+		await click('添加遗留事项')
+		expect(upload).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('/tasks/42/attachments/49')
+	})
+
+	it('keeps a concurrent cross-task picture with the same number as my new attachment', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first"><p>Original</p></li>')}]
+		await open()
+		await click('编辑')
+		await paste('new.png')
+		history[0].comment = shared('<li data-id="first"><p>Original</p><img src="/api/v1/tasks/11/attachments/1"></li>')
+		await click('保存修改')
+		expect(history[0].comment).toContain('/tasks/11/attachments/1')
+		expect(history[0].comment).toContain('/tasks/42/attachments/1')
+		expect(upload).toHaveBeenCalledOnce()
+	})
+
+	it('keeps a newer draft when a timed-out first save arrives after the receipt check', async () => {
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Submitted')
+		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
+		await click('添加遗留事项')
+		expect(wrapper.get('[role="alert"]').text()).toContain('超时')
+		await wrapper.get('textarea').setValue('Newer draft')
+		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!}]
+		await click('添加遗留事项')
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment.match(/data-id=/g)).toHaveLength(1)
+		expect(history[0].comment).toContain('Newer draft')
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
+	})
+
+	it('restores the upload identity from a cached draft when the first receipt was unavailable', async () => {
+		autoSaveSettings.enabled = true
+		await open()
+		await startNew()
+		vi.mocked(fileAsDataUrl).mockResolvedValue('data:image/png;base64,cG5n')
+		await paste('pasted.png')
+		upload.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+		attachments.mockRejectedValueOnce(new Error('Unavailable'))
+		await click('添加遗留事项')
+		wrapper.unmount()
+		await flushPromises()
+		const calls = vi.mocked(writeTaskTraceDraft).mock.calls
+		const cached = calls[calls.length - 1]?.[3]
+		expect(cached).toBeDefined()
+		vi.mocked(readTaskTraceDraft).mockResolvedValueOnce(cached)
+		vi.mocked(dataUrlAsFile).mockResolvedValueOnce(new File(['png'], 'pasted.png', {type: 'image/png'}))
+		const file = upload.mock.calls[0][0].body.files[0] as File
+		attachments.mockResolvedValueOnce({data: {items: [{id: 92, file: {name: file.name, size: file.size}}], total_pages: 1}} as never)
+		await open()
+		await startNew()
+		await click('添加遗留事项')
+		expect(upload).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('/tasks/42/attachments/92')
+	})
+
+	it('keeps an unconfirmed picture without uploading it again while the receipt check fails', async () => {
+		await open()
+		await startNew()
+		await paste('late.png')
+		upload.mockRejectedValueOnce(new TaskSaveTimeoutError())
+		await click('添加遗留事项')
+		attachments.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+		await click('添加遗留事项')
+		expect(upload).toHaveBeenCalledOnce()
+		expect(create).not.toHaveBeenCalled()
+		expect(wrapper.findAll('.outstanding-images img')).toHaveLength(1)
+	})
+
+	it('never treats a picture permission denial as a lost upload reply', async () => {
+		await open()
+		await startNew()
+		await paste('protected.png')
+		upload.mockRejectedValueOnce({status: 403, detail: 'Access denied'})
+		await click('添加遗留事项')
+		expect(attachments).not.toHaveBeenCalled()
+		expect(create).not.toHaveBeenCalled()
+		expect(wrapper.get('[role="alert"]').text()).toContain('权限不足')
+		expect(wrapper.findAll('.outstanding-images img')).toHaveLength(1)
+	})
+
+	it('does not replace a late first save when another member already edited it', async () => {
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Submitted')
+		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
+		await click('添加遗留事项')
+		await wrapper.get('textarea').setValue('My next draft')
+		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!.replace('Submitted', 'Colleague edit')}]
+		await click('添加遗留事项')
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toContain('Colleague edit')
+		expect(wrapper.get('textarea').element.value).toBe('My next draft')
+		expect(wrapper.get('[role="alert"]').text()).toContain('同一内容')
 	})
 
 	it('retains a failed draft and retries only images which were not uploaded', async () => {

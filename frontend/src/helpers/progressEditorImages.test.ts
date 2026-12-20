@@ -86,6 +86,19 @@ it('reuses completed uploads after a later image fails', async () => {
 	expect(saved).toContain('/api/v1/tasks/8/attachments/52')
 	expect(saved).toContain('<p>middle</p>')
 })
+it('keeps the upload identity in the draft after a lost reply but never publishes it', async () => {
+	const upload = vi.mocked(taskAttachmentsUpload)
+	upload.mockReset().mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce({data: {success: [{id: 55}]}} as never)
+	let draft = '<p>before</p><img src="data:image/png;base64,AQID"><p>after</p>'
+	await expect(persistProgressImages(draft, 8, html => {draft = html})).rejects.toThrow('Failed to fetch')
+	const first = upload.mock.calls[0][0].body.files[0] as File
+	expect(draft).toContain('data:image/png;base64,AQID')
+	const result = await persistProgressImages(draft.replace('after', 'edited'), 8)
+	const retry = upload.mock.calls[1][0].body.files[0] as File
+	expect(retry.name).toBe(first.name)
+	expect(result).toBe('<p>before</p><img src="/api/v1/tasks/8/attachments/55"><p>edited</p>')
+})
+
 it('uploads repeated staged image data only once', async () => {
 	vi.mocked(taskAttachmentsUpload).mockReset().mockResolvedValue({data: {success: [{id: 53}]}} as never)
 	await persistProgressImages('<img src="data:image/png;base64,AQID"><p>text</p><img src="data:image/png;base64,AQID">', 8)

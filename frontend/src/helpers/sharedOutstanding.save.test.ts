@@ -1,6 +1,7 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {taskCommentsCreate, taskCommentsDelete, taskCommentsList, taskCommentsUpdate} from '@/client/generated'
 import {changeOutstanding, type OutstandingItem} from './sharedOutstanding'
+import {TaskSaveTimeoutError} from './taskSave'
 
 vi.mock('@/client/generated', () => ({taskCommentsList: vi.fn(), taskCommentsCreate: vi.fn(), taskCommentsUpdate: vi.fn(), taskCommentsDelete: vi.fn()}))
 vi.mock('@/helpers/tasktraceUndo', () => ({undoGroupHeaders: () => ({'X-TaskTrace-Undo-Group': 'same-save'})}))
@@ -31,6 +32,48 @@ beforeEach(() => {
 })
 
 describe('shared outstanding save recovery', () => {
+	it('uses the committed document as a receipt before replaying an append after a timeout', async () => {
+		create.mockImplementationOnce(async ({body}) => {
+			history.push({id: 120, comment: body.comment!})
+			throw new TaskSaveTimeoutError()
+		})
+		const append = vi.fn((items: OutstandingItem[]) => [...items, added])
+		const saved = await changeOutstanding(42, append)
+		expect(saved.map(item => item.id)).toEqual([added.id])
+		expect(append).toHaveBeenCalledOnce()
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it('does not discard input after an empty create reply without a matching receipt', async () => {
+		create.mockResolvedValue({data: {}} as never)
+		await expect(changeOutstanding(42, add)).rejects.toMatchObject({status: 502})
+		expect(history).toEqual([])
+	})
+
+	it('recovers an incomplete update response only after reading the actual committed list', async () => {
+		history = [{id: 100, comment: documentFor('<li data-id="old">Original</li>')}]
+		update.mockImplementationOnce(async ({body}) => {
+			history[0].comment = body.comment!
+			return {data: {}} as never
+		})
+		const saved = await changeOutstanding(42, add)
+		expect(saved.map(item => item.id)).toEqual(['old', added.id])
+		expect(list).toHaveBeenCalledTimes(2)
+		expect(update).toHaveBeenCalledOnce()
+	})
+
+	it('does not duplicate a committed append when the first receipt read failed and another member added a row', async () => {
+		create.mockImplementationOnce(async ({body}) => {
+			history.push({id: 120, comment: body.comment!.replace('</ul>', '<li data-id="remote">Peer</li></ul>')})
+			list.mockRejectedValueOnce({status: 503})
+			throw new TypeError('Failed to fetch')
+		})
+		const saved = await changeOutstanding(42, items => [...items, added])
+		expect(saved.map(item => item.id)).toEqual([added.id, 'remote'])
+		expect(update).not.toHaveBeenCalled()
+	})
+
 	it('creates the first shared item without any daily progress', async () => {
 		const saved = await changeOutstanding(42, add)
 		expect(saved.map(item => item.id)).toEqual([added.id])

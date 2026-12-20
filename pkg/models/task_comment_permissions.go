@@ -83,6 +83,13 @@ func (access *taskTraceTeamWriteAccess) checkList(before, after string) error {
 	return nil
 }
 
+func (m taskTraceTeamMarkerValue) writer() string {
+	if editor := strings.TrimSpace(m.Editor); editor != "" {
+		return editor
+	}
+	return m.Author
+}
+
 func (tc *TaskComment) canUserModifyTaskComment(s *xorm.Session, a web.Auth, deleting bool) (bool, error) {
 	var access taskTraceTeamWriteAccess
 	t := Task{ID: tc.TaskID}
@@ -102,10 +109,7 @@ func (tc *TaskComment) canUserModifyTaskComment(s *xorm.Session, a web.Auth, del
 	own := a.GetID() == saved.AuthorID
 	if access.shared && !access.owner {
 		if marker, marked := taskTraceTeamReadMarker(saved.Comment); marked && !taskTraceTeamIsOutstanding(saved.Comment) {
-			writer := strings.TrimSpace(marker.Editor)
-			if writer == "" {
-				writer = marker.Author
-			}
+			writer := marker.writer()
 			own = writer != "" && taskTraceTeamMembersEqual(writer, access.actor)
 		}
 	}

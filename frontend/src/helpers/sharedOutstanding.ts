@@ -162,7 +162,19 @@ function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>,
 	return !!current.id && outstandingComment(current.items) === outstandingComment(items)
 }
 
+function receiptFor(before: OutstandingItem[], submitted: OutstandingItem[]) {
+	// A peer can add a sibling before the receipt is visible. For a pure
+	// append, check the new rows without replaying the append on its own result.
+	if (submitted.length > before.length && before.every((item, i) => sameOutstandingItem(item, submitted[i]))) {
+		const added = submitted.slice(before.length)
+		return (current: ReturnType<typeof sharedOutstanding>) => !!current.id && added.every(row =>
+			current.items.some(item => item.id === row.id && sameOutstandingItem(item, row)))
+	}
+	return (current: ReturnType<typeof sharedOutstanding>) => outstandingChangeApplied(current, submitted)
+}
+
 export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[]) => OutstandingItem[], headers = undoGroupHeaders()) {
+	let pending: ReturnType<typeof receiptFor> | undefined
 	for (let attempt = 0; ; attempt++) {
 		let history: TaskComment[]
 		try {
@@ -173,6 +185,7 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 			continue
 		}
 		const current = sharedOutstanding(history)
+		if (pending?.(current)) return current.items
 		const items = change(current.items)
 		if (outstandingChangeApplied(current, items)) return current.items
 		try {
@@ -181,11 +194,13 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 				const guarded = await commentWriteHeaders(headers, history.find(note => note.id === current.id)?.comment)
 				if (items.length) {
 					const body = {comment: outstandingComment(items)}
-					await withTaskSaveDeadline(signal => taskCommentsUpdate({path, body, headers: guarded, signal}))
+					const result = await withTaskSaveDeadline(signal => taskCommentsUpdate({path, body, headers: guarded, signal}))
+					if (result.data?.id !== current.id) throw Object.assign(new Error('保存回复缺少正确的清单编号。'), {status: 502})
 				} else await withTaskSaveDeadline(signal => taskCommentsDelete({path, headers: guarded, signal}))
 			} else if (items.length) {
 				const body = {comment: outstandingComment(items)}
-				await withTaskSaveDeadline(signal => taskCommentsCreate({path: {task: taskId}, body, headers, signal}))
+				const result = await withTaskSaveDeadline(signal => taskCommentsCreate({path: {task: taskId}, body, headers, signal}))
+				if (!result.data?.id) throw Object.assign(new Error('保存回复缺少清单编号。'), {status: 502})
 			}
 			invalidateTaskHistory(taskId)
 			return items
@@ -195,9 +210,10 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 			if (staleOutstandingList(cause) && attempt < 2) continue
 			if (current.id && attempt === 0 && taskSaveStatus(cause) === 404) continue
 			if (!transientTaskSaveFailure(cause)) throw cause
+			pending = receiptFor(current.items, items)
 			let receipt: ReturnType<typeof sharedOutstanding> | undefined
 			try { receipt = sharedOutstanding(await readTaskHistory(taskId, {fresh: true})) } catch { /* Preserve the original write error. */ }
-			if (receipt && outstandingChangeApplied(receipt, change(receipt.items))) return receipt.items
+			if (receipt && (pending(receipt) || outstandingChangeApplied(receipt, change(receipt.items)))) return receipt.items
 			if (attempt >= 2 || cause instanceof TaskSaveTimeoutError) throw cause
 			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
 		}

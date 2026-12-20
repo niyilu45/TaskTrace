@@ -399,15 +399,16 @@ import {COMPLETION_OPTIONS, effectiveCompletion, manualCompletion} from '@/helpe
 import {computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch} from 'vue'
 import {useTasktraceTaskChanges} from '@/composables/useTasktraceTaskChanges'
 import {useTasktraceUndoGuard, undoInProgress, undoGroupHeaders} from '@/helpers/tasktraceUndo'
-import {taskAttachmentsUpload, tasksRead, patchTasksRead, tasksPersonalPriorityUpdate} from '@/client/generated'
+import {tasksRead, patchTasksRead, tasksPersonalPriorityUpdate} from '@/client/generated'
 import {sharedOutstanding, readTaskHistory, changeOutstanding, sameOutstandingItem, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
 import {dataUrlAsFile, deleteTaskTraceDraft, fileAsDataUrl, readTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
-import {deduplicateHtmlImages} from '@/helpers/tasktraceImages'
+import {attachmentImageKey, deduplicateHtmlImages} from '@/helpers/tasktraceImages'
+import {persistOutstandingImage, type OutstandingImageDraft as ImageDraft} from '@/helpers/sharedOutstandingImages'
 import {countProgressImages, persistProgressImages, stageProgressImages} from '@/helpers/progressEditorImages'
 import {isEditorContentEmpty} from '@/helpers/editorContentEmpty'
-import {taskSaveProblem, withTaskSaveDeadline} from '@/helpers/taskSave'
+import {taskSaveProblem, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
 import {editorContentSignature} from '@/helpers/editorContentSignature'
 import {mergeOutstandingNote, mergeOutstandingPictures} from '@/helpers/mergeOutstandingNote'
 import Editor from '@/components/input/AsyncEditor'
@@ -421,10 +422,9 @@ import {isLocalBuild} from '@/helpers/tasktraceLocal'
 import {getErrorText} from '@/message'
 
 
-type ImageDraft = {file?: File, preview: string, attachmentId?: number, source?: string}
 type DraftBase = {text: string, note: string, imageKeys: string[], priority: number}
 type Draft = {text: string, note: string, images: ImageDraft[], itemId: string, priority: number, original: string, base: DraftBase, unverified?: string}
-type CachedDraft = {text: string, note?: string, base?: DraftBase, images: Array<{attachmentId?: number, source?: string, data?: string, name?: string, type?: string}>, itemId: string, priority?: number}
+type CachedDraft = {text: string, note?: string, base?: DraftBase, images: Array<{attachmentId?: number, source?: string, data?: string, name?: string, type?: string, uploadId?: string}>, itemId: string, priority?: number}
 const props = defineProps<{taskId: number, disabled?: boolean}>()
 const emit = defineEmits<{saved: [], busy: [value: boolean]}>()
 
@@ -570,7 +570,7 @@ async function restoreDraft(id: string) {
 				if (picture.source || picture.attachmentId) pictures.push(await storedImage(picture.source || `/api/v1/tasks/${taskId}/attachments/${picture.attachmentId}`))
 				else if (picture.data) {
 					const file = await dataUrlAsFile(picture.data, picture.name, picture.type)
-					pictures.push({file, preview: URL.createObjectURL(file)})
+					pictures.push({file, preview: URL.createObjectURL(file), uploadId: picture.uploadId, checkUpload: !!picture.uploadId})
 				}
 			}
 			if (!current()) {
@@ -584,7 +584,8 @@ async function restoreDraft(id: string) {
 			base.priority = Math.max(0, Math.min(9, Number.isFinite(cached.priority) ? Number(cached.priority) : base.priority))
 			cachedSignatures.set(key, draftSignature(base))
 			if (item && cached.base && Array.isArray(cached.base.imageKeys)) {
-				base.base = cached.base
+				// Older caches used just the attachment number for local images.
+				base.base = {...cached.base, imageKeys: cached.base.imageKeys.map(key => /^\d+$/.test(key) ? `${taskId}:${key}` : key)}
 				refreshDraftFields(base, latest)
 			} else if (item) {
 				base.unverified = draftSignature(base)
@@ -607,7 +608,7 @@ async function restoreDraft(id: string) {
 }
 
 function draftSignature(value: Pick<Draft, 'text' | 'note' | 'images' | 'priority'>) {
-	return JSON.stringify([value.text.replace(/\r\n?/g, '\n'), editorContentSignature(value.note), value.priority, value.images.map(image => image.attachmentId ? `attachment:${image.attachmentId}` : image.source || image.preview)])
+	return JSON.stringify([value.text.replace(/\r\n?/g, '\n'), editorContentSignature(value.note), value.priority, value.images.map(pictureKey)])
 }
 
 // A legacy cache has no pre-edit snapshot. Never treat the latest team
@@ -625,8 +626,8 @@ function emptyDraftBase(): DraftBase {
 	return {text: '', note: '', imageKeys: [], priority: TASKTRACE_DEFAULT_PRIORITY}
 }
 
-function imageSourceKey(source: string) {
-	return source.match(/\/tasks\/\d+\/attachments\/(\d+)(?:$|[?#])/)?.[1] || source
+function pictureKey(image: ImageDraft) {
+	return image.source ? attachmentImageKey(image.source) : image.preview
 }
 
 function outstandingImageSource(image: HTMLImageElement) {
@@ -656,7 +657,7 @@ function outstandingItemState(item: OutstandingItem) {
 	return {
 		text: blocks.length ? blocks.join('\n') : doc.body.textContent?.trim() || '',
 		imageSources,
-		imageKeys: imageSources.map(imageSourceKey),
+		imageKeys: imageSources.map(attachmentImageKey),
 	}
 }
 
@@ -689,7 +690,6 @@ function refreshDraftFields(local: Draft, latest: Draft) {
 		if (merged === undefined) baseline.note = local.base.note
 		else local.note = merged
 	}
-	const pictureKey = (image: ImageDraft) => image.source ? imageSourceKey(image.source) : String(image.attachmentId ?? image.preview)
 	const images = local.images.map(pictureKey)
 	if (sameValues(images, local.base.imageKeys) || sameValues(images, latest.base.imageKeys)) {
 		for (const image of local.images) if (image.file) URL.revokeObjectURL(image.preview)
@@ -731,7 +731,7 @@ async function cacheDraft(key: string, value: Draft) {
 	if (cachedSignatures.get(key) === signature) return
 	const images = await Promise.all(value.images.map(async picture => picture.source || picture.attachmentId
 		? {source: picture.source, attachmentId: picture.attachmentId}
-		: {data: picture.file ? await fileAsDataUrl(picture.file) : picture.preview, name: picture.file?.name, type: picture.file?.type}))
+		: {data: picture.file ? await fileAsDataUrl(picture.file) : picture.preview, name: picture.file?.name, type: picture.file?.type, uploadId: picture.uploadId}))
 	if (retiredDrafts.has(value) || draftSignature(value) !== signature) return
 	// Queue a later undo/delete behind the PUT even if its reply is pending.
 	cachedSignatures.set(key, signature)
@@ -792,7 +792,7 @@ function eventChecked(event: Event) {
 function addImages(files: File[]) {
 	if (blocked.value) return
 	const images = files.filter(file => file.type.startsWith('image/'))
-	for (const file of images) draft.value.images.push({file, preview: URL.createObjectURL(file)})
+	for (const file of images) draft.value.images.push({file, preview: URL.createObjectURL(file), uploadId: crypto.randomUUID()})
 	message.value = images.length ? `已添加 ${images.length} 张图片，内容尚未保存；点击“${activeId.value ? '保存修改' : '添加遗留事项'}”正式保存。` : '请选择图片文件。'
 }
 
@@ -988,7 +988,7 @@ function imageHtml(source: string) {
 }
 
 async function savePersonalPriority(taskId: number, outstandingId: string, priority: number) {
-	const result = await tasksPersonalPriorityUpdate({path: {task: taskId}, body: {outstanding_id: outstandingId, priority}, headers: undoGroupHeaders()})
+	const result = await withTaskSaveDeadline(signal => tasksPersonalPriorityUpdate({path: {task: taskId}, body: {outstanding_id: outstandingId, priority}, headers: undoGroupHeaders(), signal}))
 	return result.data.priority ?? priority
 }
 
@@ -1028,12 +1028,15 @@ function onlyPriorityChanged(value: Draft) {
 	return JSON.stringify(original) === JSON.stringify(current)
 }
 
+const pendingAdds = new WeakMap<Draft, OutstandingItem>()
+
 async function save() {
 	if (blocked.value || !canSave.value) return
 	const taskId = props.taskId
 	const targetId = activeId.value
 	const key = `${taskId}:${targetId}`
 	const savedDraft = draft.value
+	let submittedAdd: OutstandingItem | undefined
 	busy.value = true
 	error.value = ''
 	message.value = ''
@@ -1057,14 +1060,7 @@ async function save() {
 		}
 		const noteChanged = !targetId || editorContentSignature(savedDraft.note) !== editorContentSignature(savedDraft.base.note)
 		const savedNote = noteChanged ? await persistProgressImages(savedDraft.note, taskId, html => { savedDraft.note = html }) : savedDraft.note
-		for (const picture of savedDraft.images) {
-			if (picture.attachmentId) continue
-			if (!picture.file) continue
-			const result = await taskAttachmentsUpload({path: {task: taskId}, body: {files: [picture.file]}})
-			const attachmentId = result.data.success?.[0]?.id
-			if (attachmentId) picture.attachmentId = attachmentId
-			if (!attachmentId || result.data.errors?.length) throw new Error('Image upload failed')
-		}
+		for (const picture of savedDraft.images) await persistOutstandingImage(taskId, picture)
 		const result = await changeOutstanding(taskId, existing => {
 			const current = targetId ? existing.find(item => item.id === targetId) : undefined
 			if (targetId && !current) throw new Error('Outstanding item no longer exists')
@@ -1074,7 +1070,7 @@ async function save() {
 			let mergedImages = images
 			if (current) {
 				const latest = outstandingItemState(current)
-				const desiredImageKeys = images.map(imageSourceKey)
+				const desiredImageKeys = images.map(attachmentImageKey)
 				const textChanged = savedDraft.text !== savedDraft.base.text
 				const imagesChanged = !sameValues(desiredImageKeys, savedDraft.base.imageKeys)
 				const priorityChanged = savedDraft.priority !== savedDraft.base.priority
@@ -1085,7 +1081,7 @@ async function save() {
 					note = merged
 				}
 				if (imagesChanged && !sameValues(latest.imageKeys, savedDraft.base.imageKeys) && !sameValues(latest.imageKeys, desiredImageKeys)) {
-					const merged = mergeOutstandingPictures(savedDraft.base.imageKeys, images, latest.imageSources, imageSourceKey)
+					const merged = mergeOutstandingPictures(savedDraft.base.imageKeys, images, latest.imageSources, attachmentImageKey)
 					if (!merged) throw new Error('Outstanding edit conflict')
 					mergedImages = merged
 				}
@@ -1103,9 +1099,13 @@ async function save() {
 			if (current) return existing.map(item => item.id === targetId ? {...item, html, note, priority} : item)
 			const added = {id: savedDraft.itemId, html, note, done: false, priority: savedDraft.priority}
 			const previous = existing.find(item => item.id === added.id)
-			if (!previous) return [...existing, added]
-			if (!sameOutstandingItem(previous, added)) throw new Error('Outstanding edit conflict')
-			return existing
+			if (previous && sameOutstandingItem(previous, added)) return existing
+			// The initial insert may have committed after the timeout check.
+			// A newer draft can replace only that exact submitted item.
+			const pending = pendingAdds.get(savedDraft)
+			if (previous && (!pending || !sameOutstandingItem(previous, pending))) throw new Error('Outstanding edit conflict')
+			submittedAdd = added
+			return previous ? existing.map(item => item === previous ? added : item) : [...existing, added]
 		})
 		// The content write already includes the local priority. A second
 		// preference request could race team sync and report a saved item as failed.
@@ -1119,6 +1119,7 @@ async function save() {
 		emit('saved')
 	} catch (cause) {
 		if (taskId !== props.taskId || !mounted) return
+		if (submittedAdd && transientTaskSaveFailure(cause)) pendingAdds.set(savedDraft, submittedAdd)
 		const {status, code, detail} = taskSaveProblem(cause)
 		if (code === 5033 || code === 4036) {
 			const retained = savedDraft.images.length || countProgressImages(savedDraft.note) ? '输入和图片已保留。' : '输入已保留。'
