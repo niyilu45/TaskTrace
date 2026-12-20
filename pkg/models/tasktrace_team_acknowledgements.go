@@ -112,8 +112,7 @@ func taskTraceTeamFieldReceipt(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 		baseValue = "present:" + taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamBaseValue(base, field))
 	}
 	value := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field))
-	digest := sha256.Sum256([]byte(baseValue + "\x00" + value))
-	return hex.EncodeToString(identity[:]), hex.EncodeToString(digest[:])
+	return hex.EncodeToString(identity[:]), taskTraceTeamVersion(baseValue + "\x00" + value)
 }
 
 func taskTraceTeamAcknowledgeSnapshots(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, previousLocal ...*TaskTraceTeamSnapshot) []TaskTraceTeamSnapshot {
@@ -141,8 +140,19 @@ func taskTraceTeamAcknowledgeSnapshots(snapshots []TaskTraceTeamSnapshot, manife
 			}
 			for _, field := range fields {
 				key, fingerprint := taskTraceTeamFieldReceipt(original, task, field)
-				if manifest.AcceptedFields[key] != fingerprint {
-					continue
+				accepted := manifest.AcceptedFields[key]
+				if accepted != fingerprint {
+					// A legacy writer can omit its baseline on the next publish.
+					// Recognize only this device's exact previously synchronized
+					// value, never infer that its old row is a fresh edit.
+					if _, known := original.Base[task.NodeID]; known || accepted == "" {
+						continue
+					}
+					value := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field))
+					fingerprint = taskTraceTeamVersion("present:" + value + "\x00" + value)
+					if accepted != fingerprint {
+						continue
+					}
 				}
 				// An identical transition (e.g. reopen, complete, reopen) is
 				// new if this device published a different state in between.

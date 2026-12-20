@@ -20,7 +20,32 @@ internal sealed class FloatingReminderRepeatRule {
     internal static readonly int[] DisplayOrder={1,2,3,4,5,6,0};
 
     internal static FloatingReminderRepeatRule Parse(string raw) {
-        try {var rule=new JavaScriptSerializer().Deserialize<FloatingReminderRepeatRule>(raw);rule.Validate();return rule;} catch {return null;}
+        if(String.IsNullOrWhiteSpace(raw))return null;
+        try {
+            // Typed deserialization silently drops unknown fields and coerces strings
+            // to numbers. Never collapse a newer schedule into one we understand.
+            var fields=(Dictionary<string,object>)new JavaScriptSerializer().DeserializeObject(raw);
+            if(fields.Keys.Any(key=>key!="weekdays" && key!="startDate" && key!="endDate" && key!="time" && key!="times"))return null;
+            var rule=new FloatingReminderRepeatRule {
+                weekdays=((object[])fields["weekdays"]).Cast<int>().ToArray(),
+                startDate=(string)fields["startDate"],endDate=(string)fields["endDate"],time=(string)fields["time"]
+            };
+            object clocks;
+            if(fields.TryGetValue("times",out clocks))
+                rule.times=((Dictionary<string,object>)clocks).ToDictionary(pair=>pair.Key,pair=>(string)pair.Value);
+            rule.Validate();
+            return rule;
+        } catch {return null;}
+    }
+
+    internal static string ComparisonKey(string raw) {
+        if(String.IsNullOrWhiteSpace(raw))return "";
+        var rule=Parse(raw);
+        return rule==null?raw:rule.Serialize();
+    }
+
+    internal static bool Same(string left,string right) {
+        return left==right || ComparisonKey(left)==ComparisonKey(right);
     }
 
     internal void Validate() {
@@ -174,10 +199,12 @@ internal sealed partial class FloatingWindow {
         nextReminderReadUtc=DateTime.MinValue;reminderSnapshotVersion++;
     }
     async Task RefreshReminderSnapshot() {
-        if(closing||IsDisposed||readingReminderSnapshot||DateTime.UtcNow<nextReminderReadUtc)return;
+        if(closing||IsDisposed||readingReminderSnapshot)return;
         long? databaseVersion;
         lock(autoRefreshGate)
             databaseVersion=autoRefreshDatabaseVersionKnown && !autoRefreshDatabaseFailed ? (long?)autoRefreshDatabaseVersion : null;
+        // A change while a popup is snoozed can cancel or replace its occurrence.
+        if(DateTime.UtcNow<nextReminderReadUtc && (!databaseVersion.HasValue || databaseVersion==reminderDatabaseVersion))return;
         // A periodic full read also covers watcher recovery and old data whose task
         // timestamp did not advance when an outstanding comment was edited.
         bool fullRead=DateTime.UtcNow>=reminderFullReadAfterUtc;
@@ -209,7 +236,7 @@ internal sealed partial class FloatingWindow {
                     DateTimeOffset due;
                     if(TryReminderTime(item.ReminderAt,out due))
                         outstandingReminders.Add(new ReminderTarget {
-                            TaskId=pair.Key, ItemId=item.Id, Due=due, RawRepeatRule=item.RepeatRule,
+                            TaskId=pair.Key, ItemId=item.Id, Due=due, RawDue=item.ReminderAt, RawRepeatRule=item.RepeatRule,
                             Title=OutstandingText(item.Html,item.NoteHtml,url),
                         });
                 }
@@ -224,7 +251,7 @@ internal sealed partial class FloatingWindow {
     }
     readonly List<ReminderTarget> repeatingReminderTargets=new List<ReminderTarget>();
     static string RepeatValue(Dictionary<string,object> value){object raw;return value!=null&&value.TryGetValue("repeat_rule",out raw)?Convert.ToString(raw):"";}
-    static string ReminderIdentity(DateTimeOffset due,string rule){return ReminderMomentKey(due)+"|"+(rule??"");}
+    static string ReminderIdentity(DateTimeOffset due,string rule,string rawDue){return ReminderMomentKey(due,rawDue)+"|"+FloatingReminderRepeatRule.ComparisonKey(rule);}
     void ExpandRepeatingReminderTargets(DateTimeOffset now) {
         foreach(string key in reminderTargets.Where(pair=>pair.Value.RepeatRule!=null).Select(pair=>pair.Key).ToArray())reminderTargets.Remove(key);
         foreach(var definition in repeatingReminderTargets) {
@@ -245,12 +272,12 @@ internal sealed partial class FloatingWindow {
                 reminderTargets[occurrence.Key]=new ReminderTarget{Key=occurrence.Key,Title=definition.Title,Kind=definition.Kind,TaskId=definition.TaskId,ItemId=definition.ItemId,Due=occurrence.Value,RepeatRule=definition.RepeatRule};
         }
     }
-    void AddReminderDefinition(Dictionary<string,ReminderTarget> next,string prefix,long taskId,string itemId,string title,string kind,DateTimeOffset due,string rawRule) {
+    void AddReminderDefinition(Dictionary<string,ReminderTarget> next,string prefix,long taskId,string itemId,string title,string kind,DateTimeOffset due,string rawRule,string relativeKey="",string rawDue=null) {
         var rule=FloatingReminderRepeatRule.Parse(rawRule);
         if(!String.IsNullOrWhiteSpace(rawRule)&&rule==null)return;
-        string key=prefix+":"+ReminderMomentKey(due);
+        string key=prefix+relativeKey+":"+ReminderMomentKey(due,rawDue);
         if(rule!=null)key+=":weekly:"+Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(rule.Serialize()));
-        var target=new ReminderTarget{Key=key,Title=title,Kind=kind,TaskId=taskId,ItemId=itemId,Due=due,RepeatRule=rule};
+        var target=new ReminderTarget{Key=key,Title=title,Kind=kind,TaskId=taskId,ItemId=itemId,Due=due,RawDue=rawDue,RepeatRule=rule,RelativeKey=relativeKey};
         if(rule==null)next[key]=target;else repeatingReminderTargets.Add(target);
     }
 }

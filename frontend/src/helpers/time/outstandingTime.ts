@@ -7,11 +7,14 @@ function instantParts(value: string) {
 	}
 }
 
+export function instantKey(value?: string) {
+	if (!value) return value
+	const {whole, fraction} = instantParts(value)
+	return Number.isFinite(whole) ? `${whole}/${fraction}` : `invalid:${value}`
+}
+
 export function sameInstant(a?: string, b?: string) {
-	if (a === b) return true
-	if (!a || !b) return false
-	const left = instantParts(a), right = instantParts(b)
-	return left.whole === right.whole && left.fraction === right.fraction
+	return a === b || instantKey(a) === instantKey(b)
 }
 
 export function outstandingCompletionLabel(done: boolean, stamp?: string | null) {

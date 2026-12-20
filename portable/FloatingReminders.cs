@@ -13,7 +13,7 @@ internal sealed partial class FloatingWindow {
     sealed class ReminderTarget {
         public string Key,Title,Kind;
         public long TaskId;
-        public string ItemId,RawRepeatRule;
+        public string ItemId,RawDue,RawRepeatRule,RelativeKey;
         public DateTimeOffset Due;
         public FloatingReminderRepeatRule RepeatRule;
     }
@@ -25,9 +25,17 @@ internal sealed partial class FloatingWindow {
     sealed class ReminderChoice {
         public Dictionary<string,object> Value;
         public DateTimeOffset Due;
-        public override string ToString(){var rule=FloatingReminderRepeatRule.Parse(RepeatValue(Value));if(rule!=null)return rule.ToString();return Due.LocalDateTime.ToString("yyyy-MM-dd HH:mm")+(Convert.ToString(Value.ContainsKey("relative_to")?Value["relative_to"]:"").Length>0?" · 网页相对提醒":"");}
+        public override string ToString() {
+            string raw=RepeatValue(Value);
+            var rule=FloatingReminderRepeatRule.Parse(raw);
+            if(rule!=null)return rule.ToString();
+            if(!String.IsNullOrWhiteSpace(raw))return UnsupportedReminderRule;
+            return Due.LocalDateTime.ToString("yyyy-MM-dd HH:mm")+(IsAbsoluteReminder(Value)?"":" · 网页相对提醒");
+        }
     }
 
+    const string UnsupportedReminderRule="当前版本无法编辑此周期提醒，请使用支持该格式的客户端。";
+    static bool UnsupportedRule(string raw){return !String.IsNullOrWhiteSpace(raw) && FloatingReminderRepeatRule.Parse(raw)==null;}
     readonly Timer reminderTimer=new Timer{Interval=15000};
     readonly Dictionary<string,ReminderTarget> reminderTargets=new Dictionary<string,ReminderTarget>();
     ReminderState reminderState;
@@ -56,20 +64,41 @@ internal sealed partial class FloatingWindow {
     }
     static int DirectTaskReminderCount(Dictionary<string,object> task,SharedList shared) {
         var owned=new HashSet<string>();
-        if(shared!=null)foreach(var item in shared.Items){DateTimeOffset due;if(TryReminderTime(item.ReminderAt,out due))owned.Add(ReminderIdentity(due,item.RepeatRule));}
-        return TaskReminderValues(task).Count(value=>{DateTimeOffset due;return TryReminderTime(value["reminder"],out due)&&!owned.Contains(ReminderIdentity(due,RepeatValue(value)));});
+        if(shared!=null)foreach(var item in shared.Items){DateTimeOffset due;if(TryReminderTime(item.ReminderAt,out due))owned.Add(ReminderIdentity(due,item.RepeatRule,item.ReminderAt));}
+        return TaskReminderValues(task).Count(value=>{
+            DateTimeOffset due;
+            string raw=Convert.ToString(value["reminder"]);
+            return TryReminderTime(raw,out due) && (!IsAbsoluteReminder(value) || !owned.Contains(ReminderIdentity(due,RepeatValue(value),raw)));
+        });
     }
     static string ReminderStamp(DateTimeOffset value){return value.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ",CultureInfo.InvariantCulture);}
-    static string ReminderMomentKey(DateTimeOffset value){return value.ToUniversalTime().ToString("yyyyMMddHHmmssfff",CultureInfo.InvariantCulture);}
-    static bool SameReminderTime(Dictionary<string,object> value,DateTimeOffset target) {
-        object raw;DateTimeOffset parsed;return value!=null&&value.TryGetValue("reminder",out raw)&&TryReminderTime(raw,out parsed)&&Math.Abs((parsed.ToUniversalTime()-target.ToUniversalTime()).TotalSeconds)<1;
+    static string ReminderMomentKey(DateTimeOffset value,string raw=null) {
+        // DateTimeOffset rounds past seven places, even into the next second.
+        // Compare a finer wire timestamp with the same precision as the web client.
+        if(raw!=null && raw.IndexOf('.')>=0) {
+            var fraction=System.Text.RegularExpressions.Regex.Match(raw,@"\.(\d{8,})");
+            if(fraction.Success) {
+                string digits=fraction.Groups[1].Value.TrimEnd('0');
+                DateTimeOffset whole;
+                if(digits.Length>7 && TryReminderTime(raw.Remove(fraction.Index,fraction.Length),out whole))
+                    return whole.UtcDateTime.ToString("yyyyMMddHHmmss",CultureInfo.InvariantCulture)+digits;
+            }
+        }
+        // Preserve existing dismissal/snooze keys for millisecond timestamps.
+        string format=value.Ticks%TimeSpan.TicksPerMillisecond==0?"yyyyMMddHHmmssfff":"yyyyMMddHHmmssfffffff";
+        return value.ToUniversalTime().ToString(format,CultureInfo.InvariantCulture);
     }
-    static bool SameReminderTime(string value,DateTimeOffset target) {
-        DateTimeOffset parsed;return TryReminderTime(value,out parsed)&&Math.Abs((parsed.ToUniversalTime()-target.ToUniversalTime()).TotalSeconds)<1;
+    static bool SameReminderTime(Dictionary<string,object> value,DateTimeOffset target,string targetRaw) {
+        object raw;
+        return value!=null && value.TryGetValue("reminder",out raw) && SameReminderTime(Convert.ToString(raw),target,targetRaw);
+    }
+    static bool SameReminderTime(string value,DateTimeOffset target,string targetRaw=null) {
+        DateTimeOffset parsed;
+        return TryReminderTime(value,out parsed) && parsed==target && ReminderMomentKey(parsed,value)==ReminderMomentKey(target,targetRaw);
     }
     static bool SameReminderValue(string left,string right) {
         if(String.IsNullOrWhiteSpace(left)||String.IsNullOrWhiteSpace(right))return String.IsNullOrWhiteSpace(left)&&String.IsNullOrWhiteSpace(right);
-        DateTimeOffset target;return TryReminderTime(right,out target)&&SameReminderTime(left,target);
+        DateTimeOffset target;return TryReminderTime(right,out target)&&SameReminderTime(left,target,right);
     }
     static Dictionary<string,object> AbsoluteReminder(DateTime local) {
         return new Dictionary<string,object>{{"reminder",ReminderStamp(new DateTimeOffset(local))},{"relative_period",0},{"relative_to",""}};
@@ -88,10 +117,18 @@ internal sealed partial class FloatingWindow {
             var now=DateTimeOffset.Now;
             if(now.LocalDateTime.Date!=reminderStatePrunedOn)
                 PruneReminderState(now,false);
-            CheckDueReminders();
-            await RefreshReminderSnapshot();
+            await PollReminders();
         };
-        Shown+=async delegate {reminderTimer.Start();await RefreshReminderSnapshot();};
+        Shown+=async delegate {reminderTimer.Start();await PollReminders();};
+    }
+    async Task PollReminders() {
+        if(closing || IsDisposed || readingReminderSnapshot)return;
+        int version=reminderSnapshotVersion;
+        await RefreshReminderSnapshot();
+        if(closing || IsDisposed || version!=reminderSnapshotVersion)return;
+        // Retry failed dismissals even if the database revision has not advanced.
+        CleanupDismissedReminderTargets();
+        CheckDueReminders();
     }
     void DisposeReminders(){reminderTimer.Stop();reminderTimer.Dispose();if(reminderPopup!=null&&!reminderPopup.IsDisposed)reminderPopup.Close();}
     void SaveReminderState(){try{File.WriteAllText(ReminderStatePath,json.Serialize(reminderState));}catch { }}
@@ -127,18 +164,27 @@ internal sealed partial class FloatingWindow {
         foreach(var item in outstandingReminders) {
             HashSet<string> values;
             if(!owned.TryGetValue(item.TaskId,out values))owned[item.TaskId]=values=new HashSet<string>();
-            values.Add(ReminderIdentity(item.Due,item.RawRepeatRule));
-            AddReminderDefinition(next,"outstanding:"+item.TaskId+":"+item.ItemId,item.TaskId,item.ItemId,item.Title,"遗留事项",item.Due,item.RawRepeatRule);
+            values.Add(ReminderIdentity(item.Due,item.RawRepeatRule,item.RawDue));
+            AddReminderDefinition(next,"outstanding:"+item.TaskId+":"+item.ItemId,item.TaskId,item.ItemId,item.Title,"遗留事项",item.Due,item.RawRepeatRule,rawDue:item.RawDue);
         }
         if(all!=null)foreach(var pair in all)foreach(var value in TaskReminderValues(pair.Value)) {
-            DateTimeOffset due;if(!TryReminderTime(value["reminder"],out due))continue;string rule=RepeatValue(value);
-            HashSet<string> values;if(owned.TryGetValue(pair.Key,out values)&&values.Contains(ReminderIdentity(due,rule)))continue;
-            AddReminderDefinition(next,"task:"+pair.Key,pair.Key,null,Convert.ToString(pair.Value["title"]),"任务",due,rule);
+            DateTimeOffset due;
+            string raw=Convert.ToString(value["reminder"]);
+            if(!TryReminderTime(raw,out due))continue;
+            string rule=RepeatValue(value);
+            string relative=RelativeReminderKey(value);
+            HashSet<string> values;if(relative=="" && owned.TryGetValue(pair.Key,out values)&&values.Contains(ReminderIdentity(due,rule,raw)))continue;
+            AddReminderDefinition(next,"task:"+pair.Key,pair.Key,null,Convert.ToString(pair.Value["title"]),"任务",due,rule,relative,raw);
         }
         reminderTargets.Clear();foreach(var pair in next)reminderTargets[pair.Key]=pair.Value;
+        // A weekly popup left open past midnight may still be snoozed. A
+        // replaced schedule, however, must not recreate stale local state.
+        if(activeReminderKey!=null && !reminderTargets.ContainsKey(activeReminderKey) &&
+            !repeatingReminderTargets.Any(rule=>activeReminderKey.StartsWith(rule.Key+":",StringComparison.Ordinal))) {
+            activeReminderKey=null;
+            reminderPopup.Close();
+        }
         PruneReminderState(DateTimeOffset.Now,true);
-        CleanupDismissedReminderTargets();
-        CheckDueReminders();
     }
     async void CleanupDismissedReminderTargets() {
         if(dismissedReminderCleanupRunning||closing||reminderState==null)return;
@@ -147,6 +193,7 @@ internal sealed partial class FloatingWindow {
         dismissedReminderCleanupRunning=true;bool changed=false;
         try {
             foreach(var target in pending) {
+                if(!reminderState.Dismissed.ContainsKey(target.Key) || !reminderTargets.ContainsKey(target.Key))continue;
                 try {
                     await DeleteReminderTarget(target);
                     reminderTargets.Remove(target.Key);InvalidateReminderSnapshot();
@@ -261,12 +308,12 @@ internal sealed partial class FloatingWindow {
             snooze(next.Value);
             dialog.Close();
         };
-        dialog.FormClosing+=delegate {if(!handled)snooze(DateTimeOffset.UtcNow.AddMinutes(defaultMinutes));};
+        dialog.FormClosing+=delegate {if(!handled && activeReminderKey==target.Key)snooze(DateTimeOffset.UtcNow.AddMinutes(defaultMinutes));};
         dialog.FormClosed+=delegate {
             previewTimer.Dispose();
             reminderPopup=null;
             activeReminderKey=null;
-            if(!closing && !IsDisposed)FloatingUi.Post(this,new Action(CheckDueReminders));
+            if(!closing && !IsDisposed)FloatingUi.Post(this,async delegate {await PollReminders();});
         };
         updatePreview();
         dialog.Show();
@@ -275,19 +322,23 @@ internal sealed partial class FloatingWindow {
     }
 
     static string TaskReminderKey(Dictionary<string,object> value) {
-        object raw,period,relative;
+        object raw;
         value.TryGetValue("reminder",out raw);
+        DateTimeOffset due;
+        string instant=TryReminderTime(raw,out due)?ReminderMomentKey(due,Convert.ToString(raw)):Convert.ToString(raw);
+        return RelativeReminderKey(value)+"|"+instant+"|"+FloatingReminderRepeatRule.ComparisonKey(RepeatValue(value));
+    }
+    // Only absolute reminders can be legacy copies of a checklist reminder.
+    // A relative alarm may share its instant but belongs to another schedule.
+    static string RelativeReminderKey(Dictionary<string,object> value) {
+        object period,relative;
         value.TryGetValue("relative_period",out period);
         value.TryGetValue("relative_to",out relative);
-        DateTimeOffset due;
-        string instant=TryReminderTime(raw,out due)?ReminderMomentKey(due):Convert.ToString(raw);
-        return Convert.ToString(relative)+"|"+Convert.ToInt64(period)+"|"+instant+"|"+RepeatValue(value);
+        string anchor=Convert.ToString(relative);
+        long offset=Convert.ToInt64(period);
+        return anchor=="" && offset==0?"":":relative:"+anchor+":"+offset.ToString(CultureInfo.InvariantCulture);
     }
-    static bool IsAbsoluteReminder(Dictionary<string,object> value) {
-        object raw;
-        return (!value.TryGetValue("relative_to",out raw)||String.IsNullOrEmpty(Convert.ToString(raw))) &&
-               (!value.TryGetValue("relative_period",out raw)||Convert.ToInt64(raw)==0);
-    }
+    static bool IsAbsoluteReminder(Dictionary<string,object> value) {return RelativeReminderKey(value)=="";}
     static List<Dictionary<string,object>> RebaseReminders(List<Dictionary<string,object>> original,
             List<Dictionary<string,object>> desired,List<Dictionary<string,object>> latest) {
         // Preserve concurrent additions and count identical entries individually.
@@ -347,10 +398,11 @@ internal sealed partial class FloatingWindow {
     }
 
     async Task<bool> SaveOutstandingReminderCore(long taskId,PendingItem expected,string reminderAt,string repeatRule=null) {
-        if(!String.IsNullOrWhiteSpace(repeatRule)&&FloatingReminderRepeatRule.Parse(repeatRule)==null)throw new Exception("周期提醒格式无效。");
+        if(UnsupportedRule(expected.RepeatRule) || UnsupportedRule(repeatRule))throw new Exception(UnsupportedReminderRule);
         DateTimeOffset oldDue,newDue;
         bool hadOld=TryReminderTime(expected.ReminderAt,out oldDue);
-        var desired=new PendingItem{ReminderAt=TryReminderTime(reminderAt,out newDue)?ReminderStamp(newDue):null,RepeatRule=repeatRule};
+        if(!String.IsNullOrWhiteSpace(reminderAt) && !TryReminderTime(reminderAt,out newDue))throw new Exception("提醒时间格式无效。");
+        var desired=new PendingItem{ReminderAt=reminderAt,RepeatRule=repeatRule};
         if(SameOutstandingReminder(expected,desired))return true;
         var task=hadOld?await Api("GET","/tasks/"+taskId,null):null;
         var shared=ReadShared(await ReadHistory(taskId));
@@ -366,7 +418,7 @@ internal sealed partial class FloatingWindow {
         InvalidateReminderSnapshot();
         if(!hadOld || shared.Items.Any(item=>item.Id!=expected.Id && SameOutstandingReminder(item,expected)))return true;
         var taskValues=TaskReminderValues(task);
-        int match=taskValues.FindIndex(value=>IsAbsoluteReminder(value) && SameReminderTime(value,oldDue) && RepeatValue(value)==(expected.RepeatRule??""));
+        int match=taskValues.FindIndex(value=>IsAbsoluteReminder(value) && SameReminderTime(value,oldDue,expected.ReminderAt) && FloatingReminderRepeatRule.Same(RepeatValue(value),expected.RepeatRule));
         if(match<0)return true;
         taskValues.RemoveAt(match);
         // A failed clean-up of an old task-level mirror must not undo the shared edit.
@@ -385,13 +437,14 @@ internal sealed partial class FloatingWindow {
                 var shared=ReadShared(await ReadHistory(target.TaskId));
                 var item=shared.Items.FirstOrDefault(value=>value.Id==target.ItemId);
                 // A newer reminder replaced the one shown in this popup. Do not delete it.
-                if(item==null||!String.IsNullOrWhiteSpace(item.RepeatRule)||!SameReminderTime(item.ReminderAt,target.Due))return;
+                if(item==null||!String.IsNullOrWhiteSpace(item.RepeatRule)||!SameReminderTime(item.ReminderAt,target.Due,target.RawDue))return;
                 if(!await SaveOutstandingReminderCore(target.TaskId,item,null))status.Text="遗留事项提醒已移除，请检查任务中的旧提醒。";
                 return;
             }
             var task=await Api("GET","/tasks/"+target.TaskId,null);
             var values=TaskReminderValues(task);
-            int index=values.FindIndex(value=>SameReminderTime(value,target.Due)&&String.IsNullOrWhiteSpace(RepeatValue(value)));
+            int index=values.FindIndex(value=>SameReminderTime(value,target.Due,target.RawDue) && String.IsNullOrWhiteSpace(RepeatValue(value)) &&
+                RelativeReminderKey(value)==(target.RelativeKey??""));
             if(index<0)return;
             values.RemoveAt(index);
             await PatchTaskReminders(target.TaskId,task,values);
@@ -479,11 +532,12 @@ internal sealed partial class FloatingWindow {
 
             Func<bool> stageEditor=delegate {
                 try {
+                    var choice=list.SelectedItem as ReminderChoice;
+                    if(choice!=null && UnsupportedRule(RepeatValue(choice.Value)))throw new Exception(UnsupportedReminderRule);
                     var rule=repeatFields.ReadRule(date.Value,time.Value);
                     var selected=rule==null?date.Value.Date.AddHours(time.Value.Hour).AddMinutes(time.Value.Minute):rule.FirstDate();
                     var replacement=AbsoluteReminder(selected);
                     replacement["repeat_rule"]=rule==null?"":rule.Serialize();
-                    var choice=list.SelectedItem as ReminderChoice;
                     int index=choice==null?-1:values.IndexOf(choice.Value);
                     if(itemId!=null){values.Clear();values.Add(replacement);}
                     else if(index>=0)values[index]=replacement;
@@ -500,7 +554,9 @@ internal sealed partial class FloatingWindow {
             add.Click+=delegate {stageEditor();};
             remove.Click+=delegate {
                 var choice=list.SelectedItem as ReminderChoice;
-                if(choice==null || !values.Remove(choice.Value))return;
+                if(choice==null)return;
+                if(UnsupportedRule(RepeatValue(choice.Value))){feedback.Text=UnsupportedReminderRule;return;}
+                if(!values.Remove(choice.Value))return;
                 listChanged=true;refreshList(null);loadEditor(null);updateFeedback();
             };
             FloatingSaveOperation saveOperation=null;

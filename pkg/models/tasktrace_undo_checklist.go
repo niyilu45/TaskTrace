@@ -71,7 +71,7 @@ func taskTraceUndoListOf(body string) (taskTraceUndoList, bool) {
 	}
 	// Only rebase a standalone checklist with unique, stable item IDs. A
 	// legacy daily report can also contain list items and must stay intact.
-	doc, nodes := taskTraceTeamOutstandingNodes(body)
+	doc, nodes := taskTraceTeamRawOutstandingNodes(body, false)
 	if doc == nil {
 		return taskTraceUndoList{}, false
 	}
@@ -130,11 +130,7 @@ func taskTraceUndoItemValue(before, after, live string) (string, bool) {
 		if value == saved.fields[i] && (i != itemCompletion || old.completedAt == saved.completedAt) {
 			continue
 		}
-		if (i == itemNote || i == itemBody) && current.fields[i] != saved.fields[i] {
-			planner := taskTracePlanItemNote
-			if i == itemBody {
-				planner = taskTracePlanTitle
-			}
+		if planner := taskTraceItemPlanner(i); planner != nil && current.fields[i] != saved.fields[i] {
 			merged, ok := taskTraceUndoText(value, saved.fields[i], current.fields[i], planner)
 			if !ok {
 				return "", false

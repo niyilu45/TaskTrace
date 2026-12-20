@@ -9,6 +9,7 @@ import {dataUrlAsFile, fileAsDataUrl, readTaskTraceDraft, deleteTaskTraceDraft, 
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
 import {autoSaveSettings} from '@/helpers/autoSave'
 
+vi.mock('vue-i18n', async original => ({...await original<typeof import('vue-i18n')>(), useI18n: () => ({t: (key: string) => key})}))
 vi.mock('@/client/generated', () => ({
 	taskAttachmentsDownload: vi.fn(),
 	taskAttachmentsList: vi.fn(),
@@ -231,6 +232,141 @@ describe('concurrent outstanding item actions', () => {
 		await flushPromises()
 		expect(update).not.toHaveBeenCalled()
 		expect(history[0].comment).toContain(`data-completed-at="${time}"`)
+	})
+})
+
+describe('shared reminders across devices', () => {
+	const stamp = '2026-12-18T08:00:00Z'
+	const sameStamp = '2026-12-18T16:00:00.0000000+08:00'
+	const rule = {weekdays: [1, 5], startDate: '2026-12-18', endDate: '2026-12-28', time: '16:00', times: {1: '08:00'}}
+	const weekly = JSON.stringify(rule)
+	const equivalent = JSON.stringify({times: {5: '16:00', 1: '08:00'}, time: rule.time, startDate: rule.startDate, endDate: rule.endDate, weekdays: [5, 1, 5]}, null, 1)
+	const row = (at = stamp, repeat = weekly, text = '事项') => `<li data-id="one" data-reminder="${at}" data-reminder-repeat='${repeat}'>${text}</li>`
+	const editor = () => wrapper.getComponent({name: 'ReminderDetail'})
+	const mirror = {reminder: sameStamp, repeat_rule: equivalent}
+
+	beforeEach(async () => {
+		history = [{id: 1, comment: shared(row())}]
+		vi.mocked(tasksRead).mockResolvedValue({data: {reminders: [mirror]}} as never)
+		vi.mocked(patchTasksRead).mockResolvedValue({} as never)
+		await open()
+	})
+
+	it('clears an equivalent rule after a peer edits the row and preserves its new content', async () => {
+		update.mockImplementationOnce(async () => {
+			history[0].comment = shared(row(sameStamp, equivalent, '<p>同事改名</p><aside data-tasktrace-outstanding-note="true">备注</aside>'))
+			throw {status: 409, code: 4097}
+		})
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledTimes(2)
+		expect(history[0].comment).toContain('同事改名')
+		expect(history[0].comment).toContain('备注')
+		expect(history[0].comment).not.toContain('data-reminder')
+		expect(patchTasksRead).toHaveBeenCalledWith(expect.objectContaining({body: [
+			{op: 'test', path: '/reminders', value: [mirror]},
+			{op: 'replace', path: '/reminders', value: []},
+		]}))
+	})
+
+	it('keeps a mirror when a sibling has an equivalent schedule', async () => {
+		vi.mocked(tasksRead).mockResolvedValue({data: {reminders: [{reminder: stamp, repeat_rule: weekly}]}} as never)
+		history[0].comment = shared(row() + row(sameStamp, equivalent).replace('"one"', '"two"'))
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledOnce()
+		expect(patchTasksRead).not.toHaveBeenCalled()
+	})
+
+	it('leaves a task mirror alone when a rejected edit was already applied by a peer', async () => {
+		vi.mocked(tasksRead).mockResolvedValue({data: {reminders: [{reminder: stamp, repeat_rule: weekly}]}} as never)
+		update.mockImplementationOnce(async () => {
+			history[0].comment = shared('<li data-id="one">已清除</li>')
+			throw {status: 409, code: 4097}
+		})
+		await click('移除提醒')
+		expect(update).toHaveBeenCalledOnce()
+		expect(patchTasksRead).not.toHaveBeenCalled()
+		expect(wrapper.text()).toContain('已清除')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+	})
+
+	it('accepts a re-encoded receipt with an intervening peer edit after a lost reply', async () => {
+		history[0].comment = shared('<li data-id="one">原文</li>')
+		await refreshItem()
+		update.mockImplementationOnce(async () => {
+			history[0].comment = shared(row(sameStamp, equivalent, '新内容'))
+			throw new TaskSaveTimeoutError()
+		})
+		editor().vm.$emit('update:modelValue', {reminder: new Date(stamp), repeatRule: weekly})
+		await flushPromises()
+		expect(update).toHaveBeenCalledOnce()
+		expect(wrapper.text()).toContain('新内容')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+	})
+
+	async function openWeeklyEditor() {
+		wrapper.unmount()
+		wrapper = mount(SharedOutstanding, {props: {taskId: 42}, attachTo: root, global: {
+			mocks: {$t: (key: string) => key},
+			directives: {tooltip: () => {}},
+			stubs: {
+				Popup: {
+					data: () => ({open: false}),
+					methods: {
+						toggle() { this.open = !this.open; this.$emit('update:open', this.open) },
+					},
+					template: '<div><slot name="trigger" :toggle="toggle" /><slot v-if="open" name="content" :is-open="open" :close="toggle" /></div>',
+				},
+				Card: {template: '<div><slot /></div>'},
+				SimpleButton: {template: '<button><slot /></button>'},
+				XButton: {template: '<button><slot /></button>'},
+			},
+		}})
+		await flushPromises()
+		await wrapper.get('.outstanding-actions button').trigger('click')
+		await wrapper.get('.weekly-reminder input[type=time]').setValue('12:30')
+	}
+
+	it('keeps the open editor through content and encoding changes, then warns on a real change', async () => {
+		await openWeeklyEditor()
+		history[0].comment = shared(row(sameStamp, equivalent, '新内容'))
+		await refreshItem()
+		expect(wrapper.get<HTMLInputElement>('.weekly-reminder input[type=time]').element.value).toBe('12:30')
+		expect(wrapper.text()).toContain('新内容')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		history[0].comment = shared(row('2026-12-18T08:00:00.0000001Z'))
+		await refreshItem()
+		expect(wrapper.find('.weekly-reminder').exists()).toBe(false)
+		expect(wrapper.get('[role="alert"]').text()).toContain('提醒')
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it('keeps the confirmed reminder on the trigger when a proposed change is rejected', async () => {
+		await openWeeklyEditor()
+		update.mockRejectedValueOnce({status: 403, message: 'read only'})
+		await click('misc.confirm')
+		expect(wrapper.get('[role="alert"]').text()).toContain('提醒保存失败')
+		expect(wrapper.get('.outstanding-actions button').text()).toContain('16:00')
+		expect(wrapper.get('.outstanding-actions button').text()).not.toContain('12:30')
+	})
+
+	it.each([
+		['2026-12-18T08:00:00.0000001Z', weekly],
+		[stamp, JSON.stringify({...rule, times: {1: '08:01'}})],
+		[stamp, JSON.stringify({...rule, endDate: '2026-12-29'})],
+		[stamp, JSON.stringify({...rule, timezone: 'UTC'})],
+		[stamp, 'invalid'],
+	])('refuses a stale edit after a real change to %s %s', async (at, repeat) => {
+		update.mockImplementationOnce(async () => {
+			history[0].comment = shared(row(at, repeat))
+			throw {status: 409, code: 4097}
+		})
+		editor().vm.$emit('update:modelValue', {reminder: new Date('2026-12-19T00:00:00Z')})
+		await flushPromises()
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment).toBe(shared(row(at, repeat)))
+		expect(patchTasksRead).not.toHaveBeenCalled()
+		expect(wrapper.get('[role="alert"]').text()).toContain('已修改')
 	})
 })
 

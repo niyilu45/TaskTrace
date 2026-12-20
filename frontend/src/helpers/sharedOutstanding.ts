@@ -1,6 +1,8 @@
 import {manualCompletion, effectiveCompletion} from './tasktraceCompletion'
 import {undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {taskCommentsList, taskCommentsCreate, taskCommentsUpdate, taskCommentsDelete, type TaskComment} from '@/client/generated'
+import {repeatRuleKey} from './reminderRepeat'
+import {instantKey} from './time/outstandingTime'
 import {sortProgressNotes} from './progressNotes'
 import {deduplicateHtmlImages} from './tasktraceImages'
 import {isOutstandingComment, outstandingHeading, outstandingType, outstandingTypeAttribute} from './tasktraceCommentTypes'
@@ -61,12 +63,27 @@ export function sharedOutstanding(history: TaskComment[]): {id: number | undefin
 		const doc = new DOMParser().parseFromString(record.comment || '', 'text/html')
 		const list = doc.querySelector('h3 + ul') || Array.from(doc.querySelectorAll('ul')).find(candidate => candidate.querySelector(':scope > li[data-id]'))
 		const entries = list ? Array.from(list.children).filter(child => child.tagName === 'LI') : []
+		// Reserve explicit IDs first, as in the floating editor and team sync.
+		const reserved = new Set<string>()
+		const ids = entries.map(li => {
+			const id = li.getAttribute('data-id')
+			if (!id || reserved.has(id)) return ''
+			reserved.add(id)
+			return id
+		})
 		return {
 			id: record.id,
 			items: entries.map((li, index) => {
 				const content = outstandingContent(li)
+				let id = ids[index]
+				if (!id) {
+					const prefix = `item-${index}`
+					id = prefix
+					for (let suffix = 1; reserved.has(id); suffix++) id = `${prefix}-${suffix}`
+					reserved.add(id)
+				}
 				return {
-					id: li.getAttribute('data-id') || `item-${index}`,
+					id,
 					...content,
 					done: li.getAttribute('data-done') === 'true',
 					priority: priority(li.getAttribute('data-priority')),
@@ -153,15 +170,29 @@ function outstandingComment(items: OutstandingItem[]) {
 	}).join('')}</ul>`
 }
 
-export function sameOutstandingItem(previous: OutstandingItem, current: OutstandingItem) {
-	return outstandingComment([previous]) === outstandingComment([current])
+export function outstandingScheduleKey(item: Pick<OutstandingItem, 'reminderAt' | 'repeatRule'>) {
+	return JSON.stringify([instantKey(item.reminderAt), repeatRuleKey(item.repeatRule)])
 }
 
-// A new draft does not set progress. A peer may already have checked it
-// off or changed its percentage before the creator receives a reply.
+export function sameOutstandingItem(previous: OutstandingItem, current: OutstandingItem) {
+	if (outstandingScheduleKey(previous) !== outstandingScheduleKey(current)) return false
+	return outstandingComment([{...previous, reminderAt: current.reminderAt, repeatRule: current.repeatRule}]) === outstandingComment([current])
+}
+
+// A peer may set progress or a reminder before the creator receives a reply.
+// Only ignore fields that the append itself did not set.
 export function matchesOutstandingAppend(current: OutstandingItem, submitted: OutstandingItem) {
-	if (submitted.done || submitted.completedAt || manualCompletion(submitted.completion)) return sameOutstandingItem(current, submitted)
-	return sameOutstandingItem(current, {...submitted, done: current.done, completedAt: current.completedAt, completion: current.completion})
+	const expected = {...submitted}
+	if (!submitted.done && !submitted.completedAt && !manualCompletion(submitted.completion)) {
+		expected.done = current.done
+		expected.completedAt = current.completedAt
+		expected.completion = current.completion
+	}
+	if (!submitted.reminderAt && !submitted.repeatRule) {
+		expected.reminderAt = current.reminderAt
+		expected.repeatRule = current.repeatRule
+	}
+	return sameOutstandingItem(current, expected)
 }
 
 function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>, items: OutstandingItem[]) {
@@ -180,7 +211,7 @@ function receiptFor(before: OutstandingItem[], submitted: OutstandingItem[]) {
 	return (current: ReturnType<typeof sharedOutstanding>) => outstandingChangeApplied(current, submitted)
 }
 
-export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[]) => OutstandingItem[], headers = undoGroupHeaders()) {
+export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[], pendingWrite: boolean) => OutstandingItem[], headers = undoGroupHeaders()) {
 	let pending: ReturnType<typeof receiptFor> | undefined
 	for (let attempt = 0; ; attempt++) {
 		let history: TaskComment[]
@@ -193,7 +224,7 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 		}
 		const current = sharedOutstanding(history)
 		if (pending?.(current)) return current.items
-		const items = change(current.items)
+		const items = change(current.items, !!pending)
 		if (outstandingChangeApplied(current, items)) return current.items
 		try {
 			if (current.id) {
@@ -220,7 +251,7 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 			pending = receiptFor(current.items, items)
 			let receipt: ReturnType<typeof sharedOutstanding> | undefined
 			try { receipt = sharedOutstanding(await readTaskHistory(taskId, {fresh: true})) } catch { /* Preserve the original write error. */ }
-			if (receipt && (pending(receipt) || outstandingChangeApplied(receipt, change(receipt.items)))) return receipt.items
+			if (receipt && (pending(receipt) || outstandingChangeApplied(receipt, change(receipt.items, true)))) return receipt.items
 			if (attempt >= 2 || cause instanceof TaskSaveTimeoutError) throw cause
 			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
 		}

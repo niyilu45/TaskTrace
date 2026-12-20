@@ -807,18 +807,76 @@ func taskTraceTeamIsOutstanding(body string) bool {
 	return err == nil && taskTraceIsOutstandingDocument(doc)
 }
 
-func taskTraceTeamOutstandingNodes(body string) (*html.Node, []*html.Node) {
+// Undo needs the original IDs, and priority stripping must also visit nested
+// bullets. Neither operation should infer the identities of shared items.
+func taskTraceTeamRawOutstandingNodes(body string, includeUnnamed bool) (*html.Node, []*html.Node) {
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		return nil, nil
 	}
-	nodes := []*html.Node{}
-	taskTraceWalk(doc, func(node *html.Node) {
-		if node.Type == html.ElementNode && node.Data == "li" && taskTraceAttribute(node, "data-id") != "" {
+	var nodes []*html.Node
+	for node := range doc.Descendants() {
+		if node.Type == html.ElementNode && node.Data == "li" && (includeUnnamed || taskTraceAttribute(node, "data-id") != "") {
 			nodes = append(nodes, node)
 		}
-	})
+	}
 	return doc, nodes
+}
+
+func taskTraceTeamOutstandingNodes(body string) (*html.Node, []*html.Node) {
+	doc, nodes := taskTraceTeamRawOutstandingNodes(body, true)
+	if len(nodes) == 0 {
+		return doc, nodes
+	}
+	list := taskTraceOutstandingListInDocument(doc, taskTraceFirstHeading(doc))
+	if list == nil {
+		// Older snapshots and the state parser also pass bare LI fragments.
+		list = nodes[0].Parent
+	}
+	// A heading or the first tagged bullet may be inside an item's rich note.
+	for parent := range list.Ancestors() {
+		if parent.Type == html.ElementNode && parent.Data == "li" {
+			list = parent.Parent
+		}
+	}
+
+	return doc, taskTraceOutstandingRows(list, nodes[:0], true)
+}
+
+// Both editors use item-N for unnamed rows. Reserve every explicit ID
+// first so an earlier unnamed row cannot overwrite a later named one.
+// Share this rule with moves and local reads before the first team sync.
+func taskTraceOutstandingRows(list *html.Node, nodes []*html.Node, repairIDs bool) []*html.Node {
+	reserved := make(map[string]*html.Node, cap(nodes))
+	for child := range list.ChildNodes() {
+		if child.Type != html.ElementNode || child.Data != "li" {
+			continue
+		}
+		nodes = append(nodes, child)
+		if id := taskTraceAttribute(child, "data-id"); id != "" && reserved[id] == nil {
+			reserved[id] = child
+		}
+	}
+	if !repairIDs {
+		return nodes
+	}
+	for index, node := range nodes {
+		if reserved[taskTraceAttribute(node, "data-id")] == node {
+			continue
+		}
+		prefix := "item-" + strconv.Itoa(index)
+		id := prefix
+		for suffix := 1; reserved[id] != nil; suffix++ {
+			id = prefix + "-" + strconv.Itoa(suffix)
+		}
+		reserved[id] = node
+		node.Attr = slices.DeleteFunc(node.Attr, func(attr html.Attribute) bool { return attr.Key == "data-id" })
+		node.Attr = append(node.Attr, html.Attribute{
+			Key: "data-id",
+			Val: id,
+		})
+	}
+	return nodes
 }
 
 func taskTraceTeamRenderDocument(doc *html.Node) string {
@@ -999,7 +1057,7 @@ func taskTraceTeamStripOutstandingPriorities(body string) string {
 	if !strings.Contains(body, "data-priority") {
 		return body
 	}
-	doc, nodes := taskTraceTeamOutstandingNodes(body)
+	doc, nodes := taskTraceTeamRawOutstandingNodes(body, true)
 	for _, node := range nodes {
 		attributes := node.Attr[:0]
 		for _, attribute := range node.Attr {
@@ -1973,6 +2031,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	var paragraphs []taskTraceParagraphEdit
 	var paragraphAuthors []string
 	concurrentWithCanonical := false
+	var unverified, verified bool
 	for _, snapshot := range snapshots {
 		if requiredResolution != "" && snapshot.ResolutionAcks[key] != requiredResolution {
 			continue
@@ -2002,6 +2061,15 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 			snapshotBaseCanonical = taskTraceTeamCanonicalFieldValue(task, field, snapshotBaseValue)
 		}
 		if canonical != snapshotBaseCanonical {
+			// A missing legacy baseline was filled with the current shared
+			// value for permission filtering. It is not evidence the writer
+			// actually edited that version. Keep new rows and explicit removals
+			// on their usual paths.
+			if snapshot.Base[node].inferred && baseValue != "" && (!strings.HasPrefix(field, "outstanding:") || canonical != "") {
+				unverified = true
+			} else {
+				verified = true
+			}
 			if field == "description" {
 				// An older peer with no explicit baseline cannot prove that
 				// only a particular paragraph changed.
@@ -2029,6 +2097,9 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	}
 	if len(values) == 0 {
 		return base, nil, false
+	}
+	if len(values) == 1 && unverified && !verified {
+		concurrentWithCanonical = true
 	}
 	if len(values) == 1 && !concurrentWithCanonical {
 		for _, grouped := range values {

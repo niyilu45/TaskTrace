@@ -1,21 +1,23 @@
 import {patchTasksRead, tasksRead, type TaskReminder} from '@/client/generated'
 import {taskSaveStatus, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
+import {repeatRuleKey} from '@/helpers/reminderRepeat'
+import {instantKey} from '@/helpers/time/outstandingTime'
 import {undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import type {ITaskReminder} from '@/modelTypes/ITaskReminder'
-import TaskReminderModel from '@/models/taskReminder'
+import TaskReminderModel, {reminderStamp} from '@/models/taskReminder'
 
 function serialize(value: ITaskReminder): TaskReminder {
 	return {
 		relative_to: value.relativeTo || '',
 		relative_period: value.relativePeriod || 0,
 		repeat_rule: value.repeatRule || '',
-		reminder: value.reminder?.toISOString(),
+		reminder: reminderStamp(value.reminder),
 	}
 }
 
 function toModel(value: TaskReminder) {
 	return new TaskReminderModel({
-		reminder: value.reminder ? new Date(value.reminder) : null,
+		reminder: value.reminder,
 		relativeTo: (value.relative_to || null) as ITaskReminder['relativeTo'],
 		relativePeriod: value.relative_period ?? 0,
 		repeatRule: value.repeat_rule || '',
@@ -24,8 +26,8 @@ function toModel(value: TaskReminder) {
 
 // Relative reminders are recalculated when the due/start/end date changes.
 function key(value: TaskReminder) {
-	return JSON.stringify([value.relative_to || '', value.relative_period || 0, value.repeat_rule || '',
-		value.relative_to || !value.reminder ? null : Date.parse(value.reminder)])
+	return JSON.stringify([value.relative_to || '', value.relative_period || 0, repeatRuleKey(value.repeat_rule),
+		value.relative_to || !value.reminder ? null : instantKey(value.reminder)])
 }
 
 // The editor emits the entire list for each single addition, edit or removal.

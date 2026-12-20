@@ -157,8 +157,8 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 		if !slices.Contains(fields, name) {
 			continue
 		}
-		if part == itemBody || part == itemNote {
-			value, ok := taskTraceReapplyRichChoice(before, after, part, selected.fields[part])
+		if taskTraceItemPlanner(part) != nil {
+			value, ok := taskTraceReapplyPartChoice(before, after, part, selected.fields[part])
 			if !ok {
 				return "", false
 			}
@@ -175,15 +175,12 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 	return merged.render(), true
 }
 
-// An independent picture or caption can change every alternative while
+// An independent picture, caption or weekday can change every option while
 // the reviewer is deciding. Require exactly the same edit to apply in both
 // directions to every version. A withdrawn, replaced or ambiguous choice
 // must still be reviewed. Always return the current, authorized version.
-func taskTraceReapplyRichChoice(before, after []teamItemParts, part int, selected string) (string, bool) {
-	planner := taskTracePlanItemNote
-	if part == itemBody {
-		planner = taskTracePlanTitle
-	}
+func taskTraceReapplyPartChoice(before, after []teamItemParts, part int, selected string) (string, bool) {
+	planner := taskTraceItemPlanner(part)
 	oldBase, newBase := before[0].fields[part], after[0].fields[part]
 	replays := func(from, to, current, want string) bool {
 		if from == to {

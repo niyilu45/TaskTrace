@@ -54,12 +54,7 @@ func parseTeamItemParts(value string) teamItemParts {
 			parts.completedAt = taskTraceAttribute(li, "data-completed-at")
 		}
 		parts.fields[itemProgress] = taskTraceAttribute(li, "data-progress")
-		// The time and recurrence rule describe one schedule.
-		for _, key := range []string{"data-reminder", "data-reminder-repeat"} {
-			if v := taskTraceAttribute(li, key); v != "" {
-				parts.fields[itemReminder] += " " + key + `="` + html.EscapeString(v) + `"`
-			}
-		}
+		parts.fields[itemReminder] = taskTraceComparableSchedule(li)
 	}
 	return parts
 }
@@ -98,6 +93,19 @@ func (p teamItemParts) changed(part int, before teamItemParts) bool {
 	return errA == nil && errB == nil && !a.Equal(b)
 }
 
+func taskTraceItemPlanner(part int) func(string, []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
+	switch part {
+	case itemBody:
+		return taskTracePlanTitle
+	case itemNote:
+		return taskTracePlanItemNote
+	case itemReminder:
+		return taskTracePlanWeeklyTimes
+	default:
+		return nil
+	}
+}
+
 // Compare each writer with their own baseline, including a writer who has
 // missed intermediate syncs. New entries and deletions still use the existing
 // item identity and removal checks.
@@ -112,9 +120,9 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		before, after teamItemParts
 	}
 	var edits []edit
-	knownBases := [itemFields]bool{itemBody: true, itemNote: true}
+	knownBases := [itemFields]bool{itemBody: true, itemNote: true, itemReminder: true}
 	var disputed [itemFields]bool
-	var concurrent [itemFields]bool
+	var concurrent, unverified, verified [itemFields]bool
 	for _, snapshot := range snapshots {
 		task := taskTraceTeamTaskMap(snapshot)[node]
 		current := taskTraceTeamFieldValue(task, field)
@@ -131,7 +139,7 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		before := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(previous, base)))
 		after := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(current, base)))
 		if snapshot.Base[node].inferred {
-			for _, part := range []int{itemBody, itemNote} {
+			for _, part := range []int{itemBody, itemNote, itemReminder} {
 				if before.fields[part] != after.fields[part] {
 					knownBases[part] = false
 				}
@@ -141,6 +149,11 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		for i, value := range after.fields {
 			if !after.changed(i, before) || !after.changed(i, shared) {
 				continue
+			}
+			if snapshot.Base[node].inferred {
+				unverified[i] = true
+			} else {
+				verified[i] = true
 			}
 			if shared.changed(i, before) {
 				// Both writers checked the item. Keep the published time.
@@ -161,14 +174,18 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 			merged.copyField(i, after)
 		}
 	}
-	for _, part := range []int{itemBody, itemNote} {
+	// The replacement baseline does not prove that an old client changed
+	// a particular field. Still merge independent edits with a known origin.
+	for i := range unverified {
+		if unverified[i] && !verified[i] && !disputed[i] {
+			disputed[i], concurrent[i] = true, true
+		}
+	}
+	for _, part := range []int{itemBody, itemNote, itemReminder} {
 		if !disputed[part] || !knownBases[part] {
 			continue
 		}
-		planner := taskTracePlanItemNote
-		if part == itemBody {
-			planner = taskTracePlanTitle
-		}
+		planner := taskTraceItemPlanner(part)
 		var changes []taskTraceParagraphEdit
 		var writers []int
 		for i, change := range edits {
@@ -261,11 +278,7 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
 	for i, value := range after.fields {
 		if after.changed(i, before) && (value != result.fields[i] || (i == itemCompletion && !result.changed(i, before))) {
-			if (i == itemBody || i == itemNote) && paragraphs {
-				planner := taskTracePlanItemNote
-				if i == itemBody {
-					planner = taskTracePlanTitle
-				}
+			if planner := taskTraceItemPlanner(i); paragraphs && planner != nil {
 				plan, ok := planner(result.fields[i], []taskTraceParagraphEdit{{before.fields[i], value}})
 				if ok && !plan.disputed && plan.base == result.fields[i] {
 					partial = true

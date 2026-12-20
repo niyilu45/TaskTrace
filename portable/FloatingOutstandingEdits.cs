@@ -38,7 +38,7 @@ internal sealed partial class FloatingWindow {
     }
     static bool SameOutstandingItem(PendingItem a,PendingItem b){return SameProgressEditorContent(a.Html,b.Html) && SameProgressEditorContent(a.NoteHtml,b.NoteHtml) && a.Priority==b.Priority && a.Completion==b.Completion && SameOutstandingState(a,b.Done,b.CompletedAt) && SameOutstandingReminder(a,b);}
     static bool SameOutstandingReminder(PendingItem a,PendingItem b) {
-        return (a.RepeatRule??"")==(b.RepeatRule??"") && (a.ReminderAt==b.ReminderAt || SameReminderValue(a.ReminderAt,b.ReminderAt));
+        return FloatingReminderRepeatRule.Same(a.RepeatRule,b.RepeatRule) && (a.ReminderAt==b.ReminderAt || SameReminderValue(a.ReminderAt,b.ReminderAt));
     }
     static bool SameOutstandingList(List<PendingItem> a,List<PendingItem> b) {
         return a!=null && a.Count==b.Count && a.Zip(b,(left,right)=>left.Id==right.Id && SameOutstandingItem(left,right)).All(same=>same);

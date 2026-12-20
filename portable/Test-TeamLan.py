@@ -4790,6 +4790,200 @@ def test_superseded_progress_replay(server):
                   f"{peer.name}: obsolete retry changed shared progress")
 
 
+def test_shared_item_reminder_edits(server):
+    """Equivalent weekly rules, independent changes and explicit decisions across restarts."""
+    import html
+
+    due = "2030-01-07T01:00:00.000Z"
+    weekly = dict(weekdays=[1, 3, 5], startDate="2030-01-07", endDate="2030-03-31", time="09:00")
+    equivalent = dict(time="09:00", weekdays=[5, 1, 3], endDate="2030-03-31",
+                      startDate="2030-01-07", times={"5": "09:00"})
+
+    def schedule(rule, stamp=due):
+        return f' data-reminder="{stamp}" data-reminder-repeat="{html.escape(json.dumps(rule))}"'
+
+    def change(peer, value, before, after, *, undo=False):
+        old = peer.current_list()["comment"]
+        row = re.sub(' data-reminder(?:-repeat)?="[^"]*"', "", old)
+        row = row.replace('data-id="entry"', 'data-id="entry"' + value)
+        peer.replace_list(old, row.replace(before, after), undo=undo)
+
+    def read(row):
+        value = re.search(' data-reminder-repeat="([^"]*)"', row)
+        return json.loads(html.unescape(value[1])) if value else None
+
+    for mode in ("equivalent", "clear", "days", "first", "review", "clear_vs_edit"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            initial = "" if mode == "equivalent" else schedule(weekly)
+            entry = item("entry", "Heading", "Note").replace('data-id="entry"', 'data-id="entry"' + initial)
+            owner.post(checklist(entry, item("keep", "Neighbor")))
+            exchange(*peers)
+            left = schedule(dict(weekly, times={"3": "10:00"}))
+            right = schedule(dict(weekly, times={"5": "11:00"}))
+            expected = dict(weekly, times={"3": "10:00", "5": "11:00"})
+            if mode in ("equivalent", "clear"):
+                left = schedule(weekly) if mode == "equivalent" else ""
+                right = schedule(equivalent, "2030-01-07T09:00:00+08:00")
+                expected = weekly if left else None
+            if mode == "first":
+                left = schedule(dict(weekly, times={"1": "10:00"}), "2030-01-07T02:00:00Z")
+                expected = dict(weekly, times={"1": "10:00", "5": "11:00"})
+            if mode == "review":
+                right = schedule(dict(weekly, times={"3": "11:00"}))
+                expected = dict(weekly, times={"3": "11:00", "5": "15:00"})
+            if mode == "clear_vs_edit":
+                right, expected = "", None
+            change(owner, left, "Heading", "Edited", undo=mode == "days")
+            change(writer, right, "Note", "Updated")
+            if mode == "days":
+                step = owner.request("GET", "/tasktrace/undo")["id"]
+            if mode in ("review", "clear_vs_edit"):
+                owner.sync()
+                writer.sync(conflicts=1)
+                conflict, = reviewer.sync(conflicts=1)["conflicts"]
+                selected, = [o["value"] for o in conflict["options"] if o["author"] == writer.name]
+                if mode == "review":
+                    change(owner, schedule(dict(weekly, times={"3": "10:00", "5": "15:00"})), "Edited", "Edited")
+                    owner.sync(conflicts=1)
+                resolve_choice(reviewer, conflict, selected)
+            else:
+                first, second = (writer, owner) if mode == "first" else (owner, writer)
+                first.sync()
+                second.sync()
+            for round_id in range(2):
+                if round_id:
+                    reviewer.stop()
+                    reviewer.start()
+                exchange(*peers)
+                for peer in peers:
+                    row = peer.current_list()["comment"]
+                    check(all(row.count(v) == 1 for v in ("Edited", "Updated", "Neighbor")),
+                          f"{mode} {peer.name}: lost independent text or duplicated rows")
+                    check(read(row) == expected, f"{mode} {peer.name}: wrong weekly rule {read(row)}")
+                    if mode == "first":
+                        check("T02:00:00" in row, "first occurrence detached from weekday")
+                    if not expected:
+                        check("data-reminder" not in row, "cleared reminder returned")
+            if mode == "days":
+                owner.request("POST", "/tasktrace/undo", {"id": step})
+                exchange(*peers)
+                for peer in peers:
+                    row = peer.current_list()["comment"]
+                    check(read(row) == dict(weekly, times={"5": "11:00"}) and "Updated" in row and "Heading" in row,
+                          f"{peer.name}: undo lost the peer's weekday change or note")
+
+
+def test_legacy_missing_item_baseline(server):
+    """Dropping a previously synchronized baseline must not republish yesterday's fields."""
+    for partial in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, legacy, reviewer = peers
+            old = ' data-reminder="2030-01-07T01:00:00Z"'
+            new = ' data-reminder="2030-01-07T03:00:00Z"'
+            owner.post(checklist(item("entry", "Original", "Memo").replace('data-id="entry"', 'data-id="entry"' + old)))
+            exchange(*peers)
+            path = owner.folder / "actors" / legacy.name / (legacy.state["device_id"] + ".json")
+            snapshot = read_json(path)
+            owner.replace_list(old, new)
+            owner.replace_list("Memo", "Edited note")
+            change_task(owner, title="Revised")
+            owner.sync()
+            if partial:
+                del snapshot["base"]["root"]
+            else:
+                del snapshot["base"]
+            write_json(path, snapshot)
+            for peer in (reviewer, owner, reviewer):
+                peer.sync()
+                row = peer.current_list()["comment"]
+                check(new in row and "Edited note" in row, "replayed legacy snapshot replaced an accepted edit")
+                check_task(peer, title="Revised")
+            exchange(*peers)
+            check(new in legacy.current_list()["comment"], "legacy reconnect restored a stale reminder")
+
+
+def test_unverified_legacy_edits(server):
+    """No receipt matches a new baseless edit. Preserve both versions for review."""
+    with clients(server, "bob", "carol") as peers:
+        owner, legacy, reviewer = peers
+        old = ' data-reminder="2030-01-07T01:00:00Z"'
+        new = ' data-reminder="2030-01-07T03:00:00Z"'
+        owner.post(checklist(item("entry", "Original", "Memo").replace('data-id="entry"', 'data-id="entry"' + old)))
+        exchange(*peers)
+        path = owner.folder / "actors" / legacy.name / (legacy.state["device_id"] + ".json")
+        snapshot = read_json(path)
+        del snapshot["base"]["root"]
+        current = next(t for t in snapshot["tasks"] if t["node_id"] == "root")
+        current["outstanding"] = current["outstanding"].replace(old, new)
+        write_json(path, snapshot)
+        reviewer.replace_list("Memo", "New memo")
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        values = [o["value"] for o in conflict["options"]]
+        check(len(values) == 2 and all("New memo" in v for v in values),
+              "independent memo lost or legacy edit silently accepted")
+        chosen, = [v for v in values if new in v]
+        check(any(old in v for v in values), "missing the current reminder")
+        resolve_choice(reviewer, conflict, chosen)
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                row = peer.current_list()["comment"]
+                check(new in row and "New memo" in row, "unverified reminder decision reverted")
+
+
+def test_legacy_checklist_rows(server):
+    """Nested bullets stay inside rich notes. Legacy IDs survive subsequent edits."""
+    from html import escape
+    from xml.etree import ElementTree
+
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        rule = dict(weekdays=[1, 3], startDate="2030-01-01", endDate="2030-12-31",
+                    time="09:00", times={"1": "10:30"})
+        stamp = "2030-01-02T01:00:00Z"
+        attrs = f'data-reminder="{stamp}" data-reminder-repeat="{escape(json.dumps(rule))}"'
+        nested = ('<aside data-tasktrace-outstanding-note="true" hidden><p>Memo</p><ul>'
+                  '<li data-id="entry" data-priority="1">Nested</li><li data-id="bullet">Bullet</li></ul></aside>')
+        owner.post(checklist(
+            f'<li data-priority="4" {attrs}>Unnamed</li>',
+            item("item-0", "Named"),
+            f'<li data-id="entry" data-priority="3" {attrs}>Original{nested}</li>',
+            item("entry", "Duplicate"),
+            '<li data-id="">Empty ID</li>',
+        ))
+
+        def verify(legacy, heading, memo):
+            for peer in peers:
+                body = peer.current_list()["comment"]
+                rows = ElementTree.fromstring(f"<div>{body}</div>").findall("./ul/li")
+                ids = [row.get("data-id") for row in rows]
+                check(ids == ["item-0-1", "item-0", "entry", "item-3", "item-4"],
+                      f"{peer.name}: lost row, unstable ID or promoted a nested bullet: {ids}")
+                check([row.text for row in rows] == [legacy, "Named", heading, "Duplicate", "Empty ID"],
+                      f"{peer.name}: overwritten checklist entry")
+                check(rows[2].findtext("./aside/p") == memo and
+                      [n.text for n in rows[2].findall("./aside/ul/li")] == ["Nested", "Bullet"],
+                      f"{peer.name}: lost the nested note")
+                for index, priority in ((0, "4"), (2, "3")):
+                    check(rows[index].get("data-reminder") == stamp and
+                          json.loads(rows[index].get("data-reminder-repeat", "{}")) == rule,
+                          f"{peer.name}: lost weekly schedule")
+                    check(rows[index].get("data-priority") == (priority if peer is owner else None),
+                          f"{peer.name}: copied or lost local priority")
+
+        exchange(*peers)
+        verify("Unnamed", "Original", "Memo")
+        writer.replace_list("Unnamed", "Revised")
+        writer.replace_list("Memo", "New note")
+        owner.replace_list("Original", "New title")
+        exchange(*peers)
+        writer.stop()
+        writer.start()
+        exchange(*peers)
+        verify("Revised", "New title", "New note")
+
+
 def test_review_title_photo(server):
     """A title decision survives an independent photo edit, and vice versa."""
     for mode in ("drop", "rename", "keep"):
@@ -7301,6 +7495,10 @@ def main():
         test_note_lost_picture_gap,
         test_undo_reconnected_progress,
         test_superseded_progress_replay,
+        test_shared_item_reminder_edits,
+        test_legacy_missing_item_baseline,
+        test_unverified_legacy_edits,
+        test_legacy_checklist_rows,
         test_review_title_photo,
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,

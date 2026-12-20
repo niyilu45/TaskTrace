@@ -222,6 +222,10 @@ func taskTraceReadOutstanding(s *xorm.Session, taskID int64) (*taskTraceOutstand
 	return taskTraceParseOutstanding(comments)
 }
 func taskTraceParseOutstanding(comments []*TaskComment) (*taskTraceOutstandingList, error) {
+	return taskTraceParseOutstandingRows(comments, true)
+}
+
+func taskTraceParseOutstandingRows(comments []*TaskComment, repairIDs bool) (*taskTraceOutstandingList, error) {
 	result := &taskTraceOutstandingList{items: []taskTraceOutstandingItem{}}
 	type note struct {
 		comment      *TaskComment
@@ -245,10 +249,7 @@ func taskTraceParseOutstanding(comments []*TaskComment) (*taskTraceOutstandingLi
 			if list == nil {
 				return result, nil
 			}
-			for item := list.FirstChild; item != nil; item = item.NextSibling {
-				if item.Type != html.ElementNode || item.Data != "li" {
-					continue
-				}
+			for _, item := range taskTraceOutstandingRows(list, nil, repairIDs) {
 				id := taskTraceAttribute(item, "data-id")
 				if id == "" {
 					id = fmt.Sprintf("item-%d", len(result.items))

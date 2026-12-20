@@ -10,7 +10,7 @@
 			<template #trigger="{toggle}">
 				<SimpleButton
 					ref="trigger"
-					v-tooltip="reminder.reminder ? reminderText : null"
+					v-tooltip="modelValue.reminder ? reminderText : null"
 					:disabled="disabled"
 					@click.prevent.stop="toggle()"
 				>
@@ -104,7 +104,7 @@
 </template>
 
 <script setup lang="ts">
-import {computed, ref, watch} from 'vue'
+import {computed, onBeforeUnmount, ref, watch} from 'vue'
 import {SECONDS_A_DAY, SECONDS_A_HOUR} from '@/constants/date'
 import {type IReminderPeriodRelativeTo, REMINDER_PERIOD_RELATIVE_TO_TYPES} from '@/types/IReminderPeriodRelativeTo'
 import {useI18n} from 'vue-i18n'
@@ -117,7 +117,7 @@ import {formatDate} from '@/helpers/time/formatDate'
 
 import DatepickerInline from '@/components/input/DatepickerInline.vue'
 import ReminderWeekly from '@/components/tasks/partials/ReminderWeekly.vue'
-import {defaultRepeatRule, firstRepeatDate, parseRepeatRule, repeatRuleError, repeatRuleText, serializeRepeatRule} from '@/helpers/reminderRepeat'
+import {defaultRepeatRule, firstRepeatDate, parseRepeatRule, repeatRuleError, repeatRuleKey, repeatRuleText, serializeRepeatRule} from '@/helpers/reminderRepeat'
 import ReminderPeriod from '@/components/tasks/partials/ReminderPeriod.vue'
 import Popup from '@/components/misc/Popup.vue'
 
@@ -140,6 +140,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
+	'update:open': [open: boolean],
 	'update:modelValue': [value: ITaskReminder | undefined],
 }>()
 
@@ -182,15 +183,15 @@ const lockedRelativeTo = computed(() => {
 })
 
 const reminderText = computed(() => {
-	if (reminder.value.repeatRule) return repeatRuleText(reminder.value.repeatRule) || '周期提醒'
-	if (reminder.value.reminder !== null) {
+	if (props.modelValue.repeatRule) return repeatRuleText(props.modelValue.repeatRule) || '周期提醒'
+	if (props.modelValue.reminder !== null) {
 		return t('task.reminder.scheduledAt', {
-			date: formatDate(reminder.value.reminder, 'YYYY-MM-DD HH:mm'),
+			date: formatDate(props.modelValue.reminder, 'YYYY-MM-DD HH:mm'),
 		})
 	}
 
-	if (reminder.value.relativeTo !== null) {
-		return formatReminder(reminder.value)
+	if (props.modelValue.relativeTo !== null) {
+		return formatReminder(props.modelValue)
 	}
 
 	return t('task.addReminder')
@@ -204,9 +205,14 @@ function loadReminder() {
 		: null
 }
 
-watch(() => JSON.stringify(props.modelValue), loadReminder, {immediate: true})
+watch(() => JSON.stringify({...props.modelValue, repeatRule: repeatRuleKey(props.modelValue.repeatRule)}), loadReminder, {immediate: true})
+
+let popupOpen = false
+onBeforeUnmount(() => { if (popupOpen) emit('update:open', false) })
 
 function onOpenChange(open: boolean) {
+	popupOpen = open
+	emit('update:open', open)
 	showFormSwitch.value = null
 	if (open) loadReminder()
 }

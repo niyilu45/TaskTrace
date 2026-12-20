@@ -74,6 +74,39 @@ describe('saving only the edited task reminder', () => {
 		expect(api.patch).toHaveBeenCalledOnce()
 	})
 
+	it('recognizes a re-encoded weekly reminder when rebasing a task reminder edit', async () => {
+		const rule = {weekdays: [1, 5], startDate: '2030-02-01', endDate: '2030-02-15', time: '16:00'}
+		const before = new TaskReminderModel({...at(8), repeatRule: JSON.stringify(rule)})
+		const existing = {...row(8), repeat_rule: JSON.stringify({times: {1: '16:00'}, ...rule, weekdays: [5, 1, 5]})}
+		read([existing, row(7)])
+		const result = await saveTaskReminders(1, [before], [at(4)])
+		expect(result.error).toBe('')
+		expect(api.patch.mock.calls[0][0].body).toEqual([
+			{op: 'test', path: '/reminders', value: [existing, row(7)]},
+			{op: 'replace', path: '/reminders', value: [row(4), row(7)]},
+		])
+	})
+
+	it('does not delete a task reminder moved within the same millisecond', async () => {
+		read([{...row(8), reminder: '2030-02-01T08:00:00.0000001Z'}])
+		const result = await saveTaskReminders(1, [at(8)], [])
+		expect(result.error).toContain('其他地方')
+		expect(api.patch).not.toHaveBeenCalled()
+	})
+
+	it('allows an explicit retry against the exact newly confirmed task reminder time', async () => {
+		const latest = {...row(8), reminder: '2030-02-01T08:00:00.0000001Z'}
+		read([latest])
+		const conflict = await saveTaskReminders(1, [at(8)], [])
+		read([latest])
+		const retried = await saveTaskReminders(1, conflict.reminders, [])
+		expect(retried.error).toBe('')
+		expect(api.patch.mock.calls[0][0].body).toEqual([
+			{op: 'test', path: '/reminders', value: [latest]},
+			{op: 'replace', path: '/reminders', value: []},
+		])
+	})
+
 	it('does not retry a permission error', async () => {
 		read(null)
 		api.patch.mockRejectedValueOnce({status: 403})

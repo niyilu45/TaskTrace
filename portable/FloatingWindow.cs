@@ -385,12 +385,11 @@ internal sealed partial class FloatingWindow : Form {
         var record = notes.OrderByDescending(note => Convert.ToInt64(note["id"])).FirstOrDefault(note => IsSharedComment(Convert.ToString(note["comment"])));
         if(record != null) {
             list.CommentId = Convert.ToInt64(record["id"]);
-            int index=0;
+            var reservedIds=new HashSet<string>(StringComparer.Ordinal);
             foreach(var match in SharedItemMarkups((string)record["comment"])) {
                 string tag="<li "+match.Attrs+">";
                 string id=OutstandingAttribute(tag,"data-id");
-                if(String.IsNullOrEmpty(id))id="item-"+index;
-                index++;
+                if(String.IsNullOrEmpty(id) || !reservedIds.Add(id))id=null;
                 int value=7,parsed;
                 if(Int32.TryParse(OutstandingAttribute(tag,"data-priority"),out parsed))value=parsed;
                 string content=match.Body;var note=OutstandingNotePattern.Match(content);
@@ -398,6 +397,13 @@ internal sealed partial class FloatingWindow : Form {
                     Done=String.Equals(OutstandingAttribute(tag,"data-done"),"true",StringComparison.OrdinalIgnoreCase),
                     CompletedAt=OutstandingAttribute(tag,"data-completed-at"),ReminderAt=OutstandingAttribute(tag,"data-reminder"),RepeatRule=OutstandingAttribute(tag,"data-reminder-repeat"),
                     Completion=ManualCompletion(OutstandingAttribute(tag,"data-progress")),Priority=Math.Max(0,Math.Min(9,value))});
+            }
+            // Reserve named rows before assigning the same fallback IDs as the sync service.
+            for(int index=0;index<list.Items.Count;index++) {
+                if(list.Items[index].Id!=null)continue;
+                string prefix="item-"+index,id=prefix;
+                for(int suffix=1;!reservedIds.Add(id);suffix++)id=prefix+"-"+suffix;
+                list.Items[index].Id=id;
             }
         } else {
             var latest = DailyHistory(notes).FirstOrDefault();

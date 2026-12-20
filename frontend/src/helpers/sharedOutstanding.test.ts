@@ -37,6 +37,18 @@ describe('shared outstanding', () => {
 		expect(numberOutstandingItems([])).toEqual([])
 		expect(numberOutstandingItems(items.filter(item => item.done)).map(entry => entry.number)).toEqual([1])
 	})
+	it('assigns the same unique IDs as sync before the first save of a legacy list', () => {
+		const comment = '<h3>TaskTrace 遗留事项清单</h3><ul>' +
+			'<li data-progress="40">Unnamed</li><li data-id="item-0">Named</li><li data-id="item-0-1">Reserved</li>' +
+			'<li data-id="">Empty</li><li data-id="item-0">Duplicate<aside data-tasktrace-outstanding-note="true" hidden>' +
+			'<ul><li data-id="item-4">Nested</li></ul></aside></li></ul>'
+		const {items} = sharedOutstanding([{id: 4, comment}])
+		expect(items.map(item => item.id)).toEqual(['item-0-2', 'item-0', 'item-0-1', 'item-3', 'item-4'])
+		expect(items[0].completion).toBe(40)
+		expect(items[4].note).toContain('Nested')
+		expect(items.filter(item => item.id === 'item-0').map(item => item.html)).toEqual(['Named'])
+	})
+
 	it('recognizes the stable type marker when an editor rewrites the heading', () => {
 		const marked = {id: 4, comment: '<h3 data-tasktrace-comment-type="outstanding">已改写标题</h3><ul><li data-id="a"><p>事项</p><aside data-tasktrace-outstanding-note="true" hidden><p>备注</p></aside></li></ul>'}
 		expect(sharedOutstanding([marked]).items).toEqual([{id: 'a', html: '<p>事项</p>', note: '<p>备注</p>', done: false, priority: 7, completion: 0, completedAt: undefined, reminderAt: undefined}])

@@ -321,7 +321,9 @@ func (r *TaskTracePeriodReview) ReadOne(s *xorm.Session, a web.Auth) error {
 func (r *TaskTracePeriodReview) collectEntries(comments []*TaskComment, convert func(string) (string, error)) ([]taskTraceReviewEntry, error) {
 	// The current canonical list, including changes after Until, determines existence.
 	// Operation logs remain for audit and must not resurrect deleted or moved items.
-	current, err := taskTraceParseOutstanding(append([]*TaskComment(nil), comments...))
+	// Historical activity refers to the originally recorded IDs. A replayed
+	// ID is counted once even if the editor would repair the duplicate.
+	current, err := taskTraceParseOutstandingRows(append([]*TaskComment(nil), comments...), false)
 	if err != nil {
 		return nil, err
 	}

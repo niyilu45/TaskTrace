@@ -63,9 +63,11 @@
 				</div>
 				<div class="outstanding-actions">
 					<ReminderDetail
+						:key="outstandingScheduleKey(entry.item)"
 						:model-value="itemReminder(entry.item)"
 						:default-relative-to="null"
 						:disabled="blocked"
+						@update:open="trackReminder(entry.item, $event)"
 						@update:modelValue="setItemReminder(entry.item, $event)"
 					/>
 					<button
@@ -166,9 +168,11 @@
 				</div>
 				<div class="outstanding-actions">
 					<ReminderDetail
+						:key="outstandingScheduleKey(entry.item)"
 						:model-value="itemReminder(entry.item)"
 						:default-relative-to="null"
 						:disabled="blocked"
+						@update:open="trackReminder(entry.item, $event)"
 						@update:modelValue="setItemReminder(entry.item, $event)"
 					/>
 					<button
@@ -400,7 +404,7 @@ import {computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch} fr
 import {useTasktraceTaskChanges} from '@/composables/useTasktraceTaskChanges'
 import {useTasktraceUndoGuard, undoInProgress, undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {tasksRead, patchTasksRead, tasksPersonalPriorityUpdate} from '@/client/generated'
-import {sharedOutstanding, readTaskHistory, changeOutstanding, matchesOutstandingAppend, sameOutstandingItem, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
+import {sharedOutstanding, readTaskHistory, changeOutstanding, matchesOutstandingAppend, sameOutstandingItem, outstandingScheduleKey, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
 import {sameInstant} from '@/helpers/time/outstandingTime'
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
@@ -463,6 +467,7 @@ const draft = computed(() => {
 })
 const canSave = computed(() => !needsReview(draft.value) && (draft.value.images.length > 0 || !!draft.value.text.trim()))
 const noteImageCount = computed(() => countProgressImages(draft.value.note))
+let openReminder: OutstandingItem | undefined
 let loadVersion = 0
 let selectionVersion = 0
 let mounted = true
@@ -505,6 +510,13 @@ async function load() {
 				} else if (!draftChanged(key, value)) {
 					drafts.delete(key)
 					if (key === `${taskId}:${activeId.value}`) showComposer.value = false
+				}
+			}
+			if (openReminder) {
+				const latest = latestItems.find(item => item.id === openReminder?.id)
+				if (!latest || !sameSchedule(openReminder, latest)) {
+					error.value = latest ? '这条遗留事项的提醒已在其他窗口修改，请核对最新提醒后再设置。' : '正在编辑提醒的遗留事项已被移动或删除。'
+					openReminder = undefined
 				}
 			}
 			items.value = latestItems
@@ -843,12 +855,17 @@ function delayCompletedItem(id: string) {
 	}, 5000))
 }
 
+function trackReminder(item: OutstandingItem, open: boolean) {
+	if (open) openReminder = item
+	else if (openReminder?.id === item.id) openReminder = undefined
+}
+
 function itemReminder(item: OutstandingItem) {
-	return new TaskReminderModel({reminder: item.reminderAt ? new Date(item.reminderAt) : null, repeatRule: item.repeatRule || ''})
+	return new TaskReminderModel({reminder: item.reminderAt, repeatRule: item.repeatRule})
 }
 
 function sameSchedule(a: OutstandingItem, b: OutstandingItem) {
-	return sameInstant(a.reminderAt, b.reminderAt) && (a.repeatRule || '') === (b.repeatRule || '')
+	return outstandingScheduleKey(a) === outstandingScheduleKey(b)
 }
 
 class OutstandingActionConflict extends Error {
@@ -865,7 +882,9 @@ function currentItem(items: OutstandingItem[], id: string) {
 
 async function setItemReminder(item: OutstandingItem, reminder: ITaskReminder | undefined) {
 	if (blocked.value) return
-	const desired = {...item, reminderAt: reminder?.reminder?.toISOString(), repeatRule: reminder?.repeatRule || undefined}
+	const at = reminder?.reminder
+	const reminderAt = at && item.reminderAt && at.getTime() === Date.parse(item.reminderAt) ? item.reminderAt : at?.toISOString()
+	const desired = {...item, reminderAt, repeatRule: reminder?.repeatRule || undefined}
 	if (sameSchedule(item, desired)) return
 	const taskId = props.taskId
 	busy.value = true
@@ -878,9 +897,13 @@ async function setItemReminder(item: OutstandingItem, reminder: ITaskReminder | 
 			? await withTaskSaveDeadline(signal => tasksRead({path: {task: taskId}, signal})).then(task => task.data.reminders || [], () => null)
 			: []
 		let submitted = false
-		const result = await changeOutstanding(taskId, existing => {
+		const result = await changeOutstanding(taskId, (existing, pendingWrite) => {
 			const current = currentItem(existing, item.id)
-			if (sameSchedule(current, desired)) return existing
+			if (sameSchedule(current, desired)) {
+				// A rejected version never owned this change. A lost reply still may have.
+				submitted = pendingWrite
+				return existing
+			}
 			if (!sameSchedule(current, item)) throw new OutstandingActionConflict(existing, '提醒')
 			submitted = true
 			return existing.map(candidate => candidate === current ? {...current, reminderAt: desired.reminderAt, repeatRule: desired.repeatRule} : candidate)
@@ -890,7 +913,7 @@ async function setItemReminder(item: OutstandingItem, reminder: ITaskReminder | 
 			if (!previous) cleanupFailed = true
 			else {
 				const index = previous.findIndex(value => !value.relative_to && !value.relative_period &&
-					sameInstant(value.reminder, item.reminderAt) && (value.repeat_rule || '') === (item.repeatRule || ''))
+					outstandingScheduleKey({reminderAt: value.reminder, repeatRule: value.repeat_rule}) === outstandingScheduleKey(item))
 				if (index >= 0) {
 					const reminders = previous.filter((_, i) => i !== index)
 					try {
@@ -1168,6 +1191,7 @@ async function remove(id: string) {
 }
 
 watch(() => props.taskId, () => {
+	openReminder = undefined
 	++selectionVersion
 	for (const id of completionTimers.keys()) clearCompletionTimer(id)
 	activeId.value = ''

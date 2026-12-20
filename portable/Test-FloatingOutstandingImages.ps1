@@ -70,7 +70,31 @@ internal sealed partial class FloatingWindow {
         Require(merge(weekdays,zone).ReminderAt==zone.ReminderAt,"A repeated save rewrote an equivalent reminder");
         Console.WriteLine("PASS reminder time and recurrence are atomic, including timestamps with equivalent offsets.");
     }
+    void OutstandingLegacyIdCases(){
+        string body="<h3 "+SharedTypeMarker+">"+SharedHeading+"</h3><ul>"+
+            "<li data-priority='4'>Unnamed</li><li data-id='item-0'>Named</li><li data-id='item-0-1'>Reserved</li>"+
+            "<li data-id=''>Empty</li><li data-id='item-0' data-reminder='2030-01-02T01:00:00Z'>Duplicate"+
+            "<aside data-tasktrace-outstanding-note='true' hidden><ul><li data-id='item-0-2'>Nested</li></ul></aside></li>"+
+            "<li data-id='Item-0'>Separate</li></ul>";
+        Func<string,SharedList> read=html=>ReadShared(new List<Dictionary<string,object>>{
+            new Dictionary<string,object>{{"id",42L},{"comment",html}}
+        });
+        var mine=read(body);var other=read(body);
+        string[] ids={"item-0-2","item-0","item-0-1","item-3","item-4","Item-0"};
+        Require(mine.OriginalItems.Select(row=>row.Id).SequenceEqual(ids),"Legacy IDs disagreed with the server before first sync");
+        mine.Items[0].Html="Revised";
+        mine.Items[4].ReminderAt="2030-01-02T03:00:00Z";
+        other.Items[1].Html="Updated named";
+        var merged=MergeOutstandingEdits(mine.OriginalItems,mine.Items,other.Items);
+        var saved=read(OutstandingListHtml(merged));
+        Require(saved.Items.Select(row=>row.Id).SequenceEqual(ids) && saved.Items[0].Priority==4 &&
+            saved.Items.Select(row=>row.Html).SequenceEqual(new[]{"Revised","Updated named","Reserved","Empty","Duplicate","Separate"}) &&
+            saved.Items[4].NoteHtml.Contains("Nested") && saved.Items.Single(row=>!String.IsNullOrEmpty(row.ReminderAt)).Id=="item-4" &&
+            saved.Items[4].ReminderAt=="2030-01-02T03:00:00Z","First save overwrote a legacy row, note or reminder");
+        Console.WriteLine("PASS legacy IDs survive independent edits before the first sync, including unnamed, duplicate and nested rows.");
+    }
     void OutstandingConcurrencyCases(){
+        OutstandingLegacyIdCases();
         OutstandingParagraphCases();
         const string img="<img src='/api/v1/tasks/42/attachments/3'>";
         var basis=new PendingItem{Id="mine",Html="<p>A</p>",NoteHtml="<p>first</p><p>second</p>",Priority=7,Completion=20,RepeatRule="mo"};

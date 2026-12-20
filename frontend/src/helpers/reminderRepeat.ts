@@ -26,6 +26,14 @@ export function parseRepeatRule(raw?: string): ReminderRepeatRule | null {
 		return repeatRuleError(rule) ? null : rule
 	} catch { return null }
 }
+// Only normalize rules we understand. An unknown field may affect future schedules.
+export function repeatRuleKey(raw?: string): string {
+	if (!raw) return ''
+	const rule = parseRepeatRule(raw)
+	if (!rule || Object.keys(rule).some(key => !['weekdays', 'startDate', 'endDate', 'time', 'times'].includes(key))) return raw
+	return serializeRepeatRule(rule)
+}
+
 export function reminderTimeOnDay(rule: ReminderRepeatRule, day: number): string {
 	return rule.times?.[day] ?? rule.time
 }
@@ -41,10 +49,10 @@ export function firstRepeatDate(rule: ReminderRepeatRule): Date | null {
 export function repeatRuleError(rule: ReminderRepeatRule): string {
 	if (!rule || !Array.isArray(rule.weekdays) || !rule.weekdays.length || rule.weekdays.some(day => !Number.isInteger(day) || day < 0 || day > 6)) return '请至少选择一个星期。'
 	for (const key of [rule.startDate, rule.endDate]) {
-		if (!/^\d{4}-\d{2}-\d{2}$/.test(key) || calendarDate(new Date(key + 'T12:00')) !== key) return '请选择有效的开始和结束日期。'
+		if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key) || calendarDate(new Date(key + 'T12:00')) !== key) return '请选择有效的开始和结束日期。'
 	}
 	if (rule.endDate < rule.startDate) return '结束日期不能早于开始日期。'
-	if (!validTime.test(rule.time)) return '请选择默认提醒时间。'
+	if (typeof rule.time !== 'string' || !validTime.test(rule.time)) return '请选择默认提醒时间。'
 	if (rule.times !== undefined && (!rule.times || typeof rule.times !== 'object' || Array.isArray(rule.times)
 		|| Object.entries(rule.times).some(([day, time]) => !/^[0-6]$/.test(day) || !rule.weekdays.includes(Number(day)) || typeof time !== 'string' || !validTime.test(time)))) {
 		return '请选择有效的各日提醒时间。'
