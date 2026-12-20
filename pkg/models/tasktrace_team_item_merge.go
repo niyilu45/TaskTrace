@@ -186,7 +186,7 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 	}
 	// A writer who saw the shared state can supersede it. If all writers
 	// now agree, an older baseline alone is no longer a conflict.
-	for _, part := range []int{itemCompletion, itemProgress} {
+	for part := range direct {
 		if direct[part] && !disputed[part] {
 			concurrent[part] = false
 		}

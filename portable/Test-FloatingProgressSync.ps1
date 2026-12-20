@@ -148,6 +148,16 @@ internal sealed partial class FloatingWindow {
         string lines="<p>A<br>B</p>",updated="<p>X<br>B</p>",appended="<p>A<br>B<br>C</p>";
         if(MergeOutstandingHtml(lines,updated,appended)!="<p>X<br>B<br>C</p>" ||
            MergeOutstandingHtml(lines,appended,updated)!="<p>X<br>B<br>C</p>")throw new Exception("Lost outstanding line");
+        string picture="<p>A"+a+"<br>B</p>",caption="<p>X<br>B<br>C</p>",combinedCaption="<p>X"+a+"<br>B<br>C</p>";
+        if(MergeOutstandingHtml(lines,picture,caption)!=combinedCaption ||
+            MergeOutstandingHtml(lines,caption,picture)!=combinedCaption ||
+            MergeOutstandingHtml(lines,picture,combinedCaption)!=combinedCaption)
+            throw new Exception("Independent caption, picture and extra line did not survive a retry");
+        foreach(string contestedCaption in new[]{"<p>Y"+a+"<br>B</p>","<p>A<br>B"+a+"</p>"}) {
+            bool review=false;
+            try {MergeOutstandingHtml(lines,contestedCaption,combinedCaption);} catch(Exception error) {review=error.GetType()==typeof(Exception);}
+            if(!review)throw new Exception("Competing caption or moved image was accepted");
+        }
         var edits=new[]{"<p>X<br>B<br>C</p>","<p>A<br>C</p>","<p>A<br>B<br>C<br>D</p>"};
         foreach(string order in new[]{"012","021","102","120","201","210"}) {
             if(MergeBranchBodies(order.Select(ch=>edits[ch-'0']),"<p>A<br>B<br>C</p>")!="<p>X<br>C<br>D</p>")

@@ -836,6 +836,37 @@ def test_reconnect_twice_same_route(server):
                   f"{peer.name}: the first visit's baseline caused a regression")
 
 
+def share_parent_for_notifications(owner, sync):
+    # Simulate sharing the previously private parent without an SMB permission prompt.
+    owner.stop()
+    with closing(sqlite3.connect(owner.database.as_uri() + "?mode=ro", uri=True)) as db:
+        ids = dict(db.execute("SELECT title, id FROM tasks WHERE project_id=?", (owner.project,)))
+    nodes = dict(parent="Private parent", shared="Shared", inner="Child", sibling="Private sibling")
+    mapping = {node: ids[title] for node, title in nodes.items()}
+    share = str(uuid.uuid4())
+    secret = secrets.token_urlsafe(32)
+    folder = owner.team / "tasks" / share
+    folder.mkdir(parents=True)
+    manifest = read_json(owner.folder / "manifest.json")
+    base = {key: dict(manifest["base"]["root"], title=title) for key, title in nodes.items()}
+    manifest.update(
+        share_id=share, root_node="parent", base=base,
+        token_hash=hashlib.sha256(secret.encode()).hexdigest(),
+        permissions={node: manifest["permissions"]["root"] for node in nodes},
+    )
+    write_json(folder / "manifest.json", manifest)
+    state = owner.state
+    state["bindings"].append(dict(
+        share_id=share, owner=owner.name, members=manifest["members"], secret=secret,
+        repository=str(owner.team), root_task_id=mapping["parent"], project_id=owner.project,
+        node_tasks=mapping, base=base, notify=True,
+    ))
+    write_json(owner.data / "team-sync.json", state)
+    owner.start()
+    parent, = [b for b in sync(owner)["bindings"] if b["share_id"] == share]
+    return share, folder, mapping, parent
+
+
 def test_overlapping_share_notifications(server):
     """A report on one task shared via both its own and its parent's link is one event."""
     def sync(peer):
@@ -846,33 +877,7 @@ def test_overlapping_share_notifications(server):
         return status
 
     with clients(server, "bob") as (owner, member):
-        # Simulate sharing the previously private parent without an SMB permission prompt.
-        owner.stop()
-        with closing(sqlite3.connect(owner.database.as_uri() + "?mode=ro", uri=True)) as db:
-            ids = dict(db.execute("SELECT title, id FROM tasks WHERE project_id=?", (owner.project,)))
-        nodes = dict(parent="Private parent", shared="Shared", inner="Child", sibling="Private sibling")
-        mapping = {node: ids[title] for node, title in nodes.items()}
-        share = str(uuid.uuid4())
-        secret = secrets.token_urlsafe(32)
-        folder = owner.team / "tasks" / share
-        folder.mkdir(parents=True)
-        manifest = read_json(owner.folder / "manifest.json")
-        base = {key: dict(manifest["base"]["root"], title=title) for key, title in nodes.items()}
-        manifest.update(
-            share_id=share, root_node="parent", base=base,
-            token_hash=hashlib.sha256(secret.encode()).hexdigest(),
-            permissions={node: manifest["permissions"]["root"] for node in nodes},
-        )
-        write_json(folder / "manifest.json", manifest)
-        state = owner.state
-        state["bindings"].append(dict(
-            share_id=share, owner=owner.name, members=manifest["members"], secret=secret,
-            repository=str(owner.team), root_task_id=mapping["parent"], project_id=owner.project,
-            node_tasks=mapping, base=base, notify=True,
-        ))
-        write_json(owner.data / "team-sync.json", state)
-        owner.start()
-        parent, = [b for b in sync(owner)["bindings"] if b["share_id"] == share]
+        share, folder, mapping, parent = share_parent_for_notifications(owner, sync)
 
         # Mark a report read before importing the other link.
         path = f'/tasks/{mapping["inner"]}/comments'
@@ -6185,6 +6190,259 @@ def test_direct_move_after_intermediate_decision(server):
                         check("Neighbor" in peer.current_list()["comment"], "lost neighboring entry")
 
 
+def test_notice_forwarded_edit(server):
+    """Forwarding a discussion edit to an overlapping link must not rename its editor."""
+    with clients(server, "bob", "carol") as (owner, member, reader):
+        def sync(peer):
+            status = peer.request("POST", SYNC)
+            for binding in status["bindings"]:
+                check(not binding.get("last_error"), f"{peer.name}: {binding.get('last_error')}")
+            return status
+
+        share, _, _, parent = share_parent_for_notifications(owner, sync)
+        for peer in (reader, member):
+            peer.request("POST", "/tasktrace/team/import", dict(link=parent["link"], project_id=peer.project))
+        peers = (member, owner, reader)
+        actions = "/tasktrace/team/notifications/delete"
+
+        def clear():
+            for peer in peers:
+                peer.request("POST", actions, {"ids": []})
+
+        def verify(source, text):
+            for peer in peers:
+                inbox = sync(peer)["notifications"]
+                check(len(inbox) == int(source is not peer),
+                      f"{peer.name}: wrong notices for {text}: {[(n['actor'], n['task_id']) for n in inbox]}")
+                if not inbox:
+                    continue
+                notice, = inbox
+                check(notice["actor"] == source.name and notice.get("comment_id"), "wrong editor or target")
+                rows = peer.request("GET", f"/tasks/{notice['task_id']}/comments")["items"]
+                row, = [r for r in rows if r["id"] == notice["comment_id"]]
+                check(text in row["comment"], "notification did not link to the local edit")
+            clear()
+
+        def edit(peer, task_id, text):
+            path = f"/tasks/{task_id}/comments"
+            row, = peer.request("GET", path)["items"]
+            peer.request("PUT", f'{path}/{row["id"]}', {"comment": f"<p>{text}</p>"}, previous=row["comment"])
+
+        member.post("<p>Original</p>")
+        for peer in peers:
+            sync(peer)
+        verify(member, "Original")
+
+        # Import via the child link, then publish through the parent.
+        change_task(owner, description="<p>Update before failed save</p>")
+        with (owner.data / "team-sync.json").open("rb"):
+            owner.request("POST", SYNC, status=500)
+        edit(member, member.task_id, "Member correction")
+        for peer in peers:
+            sync(peer)
+        verify(member, "Member correction")
+
+        # A change arriving on the second link needs to survive a restart
+        # before the first link has a chance to publish the imported change.
+        copied, = [b for b in member.state["bindings"] if b["share_id"] == share]
+        edit(member, copied["node_tasks"]["shared"], "Reverse link")
+        sync(member)
+        sync(owner)
+        owner.stop()
+        owner.start()
+        sync(owner)
+        verify(member, "Reverse link")
+
+        # The owner can still make an independent, legitimate correction.
+        edit(owner, owner.task_id, "Owner correction")
+        sync(owner)
+        verify(owner, "Owner correction")
+        check(not any(b.get("imported_notices") for b in owner.state["bindings"]), "obsolete receipt")
+
+
+def test_agree_after_task_completion(server):
+    """An edit made from the shared version can agree with a previously offline writer."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        change_task(owner, status="hold", percent_done=0.4)
+        owner.sync()
+        change_task(writer, status="done", percent_done=0.75, title="Offline title")
+        rows = writer.sync(conflicts=2)["conflicts"]
+        check({row["field"] for row in rows} == {"status", "percent_done"}, "expected two disagreements")
+        change_task(owner, status="done", percent_done=0.75)
+        owner.sync()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                check_task(peer, title="Offline title", status="done", done=True, percent_done=0.75)
+        change_task(observer, status="to-do", percent_done=0)
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, title="Offline title", status="to-do", done=False, percent_done=0)
+
+
+def test_overlapping_gallery_uploads(server):
+    """Overlapping photo batches keep their order, even across different image tags."""
+    images = {k: pixel((45, 52 + 30 * i, 91)) for i, k in enumerate("ZABC")}
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+        original = "<p>" + owner.upload(images["Z"]) + "</p>"
+        owner.post(checklist(item("empty", "First"), item("existing", "More" + original),
+                             item("copy", "Same" + original), item("order", "Order" + original)))
+        exchange(*peers)
+        for i, peer in enumerate((owner, writer)):
+            before = peer.current_list()["comment"]
+            base, = set(re.findall(r"<p><img[^>]*></p>", before))
+            tags = {k: peer.upload(images[k]) for k in "ABC"}
+
+            def batch(keys, caption=False):
+                group = ""
+                for key in keys:
+                    tag = tags[key]
+                    if caption:
+                        tag = tag.replace("<img ", f'<img alt="{peer.name}" ')
+                    group += tag if caption and i else "<p>" + tag + "</p>"
+                return group
+
+            peer.replace_list(before, checklist(
+                item("empty", "First" + batch(("AC", "ABC")[i])),
+                item("existing", "More" + base + batch(("AB", "BC")[i])),
+                item("copy", "Same" + base + batch("AB", True)),
+                item("order", "Order" + base + batch(("AB", "BA")[i])),
+            ))
+        reader.replace_list("More", "Renamed")
+        owner.sync()
+        writer.stop()
+        writer.start()
+        writer.sync(conflicts=1)
+        conflict, = reader.sync(conflicts=1)["conflicts"]
+        check(conflict["field"] == "outstanding:order", "review only the reversed photo order")
+        a, b = (hashlib.sha256(images[k]).hexdigest() for k in "AB")
+        choices = [option["value"] for option in conflict["options"]]
+        check(len(choices) == 2 and all(a in value and b in value for value in choices),
+              "missing the two photo orders")
+        chosen, = [value for value in choices if value.index(b) < value.index(a)]
+        resolve_choice(reader, conflict, chosen)
+        for _ in range(2):
+            exchange(*reversed(peers))
+            for peer in peers:
+                body = peer.current_list()["comment"]
+                check("Renamed" in body and "More" not in body, f"{peer.name}: lost the rename")
+                for key, expected in {"empty": "ABC", "existing": "ZABC", "copy": "ZAB", "order": "ZBA"}.items():
+                    row, = re.findall(f'<li [^>]*data-id="{key}"[^>]*>.*?</li>', body, re.S)
+                    tags = re.findall(r"<img\b[^>]*>", row)
+                    check(len(tags) == len(expected), f"{peer.name}: wrong number of photos in {key}")
+                    for tag, photo in zip(tags, expected):
+                        peer.check_image(tag, images[photo])
+                    if key == "copy":
+                        check(row.count('alt="alice"') == 2, "replaced the published image tags")
+
+
+def test_staggered_line_edits(server):
+    """A peer on a newer baseline contributes independently to an unresolved review."""
+    for seq, stale in enumerate((True, False, False, True)):
+        with clients(server, "bob", "carol", "eve") as peers:
+            owner, writer, late, reviewer = peers
+            def edit(peer, before, after):
+                change_task(peer, description=f"<p>{after}</p>")
+                peer.replace_list(before, after)
+
+            old, first, second = (v + "<br/>Tail" for v in ("Old", "First", "Second"))
+            change_task(owner, description=f"<p>{old}</p>")
+            owner.post(checklist(item("entry", "Review", old)))
+            exchange(*peers)
+            edit(owner, old, first)
+            exchange(owner, late)
+            edit(writer, old, second)
+            writer.sync(conflicts=2)
+            if stale:
+                initial = reviewer.sync(conflicts=2)["conflicts"]
+
+            def modify(value):
+                return (value + "<br/>Added", "Added<br/>" + value,
+                        value.replace("Tail", "Revised"), value.replace("<br/>Tail", ""))[seq]
+
+            edit(late, first, modify(first))
+            current = late.sync(conflicts=2)["conflicts"]
+            for row in current:
+                values = [option["value"] for option in row["options"]]
+                for version in (first, second):
+                    check(len(values) == 2 and sum(f"<p>{modify(version)}</p>" in v for v in values) == 1,
+                          f"staggered edit {seq}: incorrect choices {values}")
+            choices = []
+            for row in initial if stale else reviewer.sync(conflicts=2)["conflicts"]:
+                word = "First" if row["field"] == "description" else "Second"
+                value, = [o["value"] for o in row["options"] if word in o["value"]]
+                choices.append(dict(conflict_id=row["id"], value=value))
+            result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+            check(not result["conflicts"], "independent edit blocked review")
+            late.stop()
+            late.start()
+            for order in (reversed(peers), peers):
+                exchange(*order)
+                for peer in peers:
+                    check_task(peer, description=f"<p>{modify(first)}</p>")
+                    note, = re.findall(r"<aside[^>]*>(.*?)</aside>", peer.current_list()["comment"], re.S)
+                    check(note == f"<p>{modify(second)}</p>", f"{peer.name}: independent note edit lost: {note}")
+
+
+def test_changed_line_with_photo(server):
+    """An extra line must not turn an independent caption edit and image into competing versions."""
+    for photo_first in (True, False):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, late = peers
+            old = "Caption<br/>Tail"
+            owner.post(checklist(item("entry", "Review", old)))
+            exchange(*peers)
+            png = pixel((146, 191, 119))
+            img = owner.upload(png)
+            owner.replace_list("Caption", "Caption" + img)
+            writer.replace_list(old, "Updated<br/>Tail<br/>More")
+            late.replace_list(old, "Intro<br/>" + old)
+            first, second = (owner, writer) if photo_first else (writer, owner)
+            first.sync()
+            second.sync()
+            late.stop()
+            late.start()
+            for order in (peers, reversed(peers)):
+                exchange(*order)
+                for peer in peers:
+                    body, = re.findall(r"<aside[^>]*>(.*?)</aside>", peer.current_list()["comment"], re.S)
+                    check(re.sub(r"<img\b[^>]*>", "@", body) == "<p>Intro<br/>Updated@<br/>Tail<br/>More</p>",
+                          f"{peer.name}: wrong caption or missing picture: {body}")
+                    peer.check_image(body, png)
+
+
+def test_staggered_agreement(server):
+    """Matching explicit edits supersede the previous shared copy, even from different baselines."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, observer = peers
+        owner.post(checklist(item("entry", "Original title", "Original note")))
+        change_task(owner, description="<p>Original text</p>")
+        exchange(*peers)
+
+        def write_variant(peer, old, new):
+            change_task(peer, title=new, description=f"<p>{new} text</p>")
+            peer.replace_list(old, new)
+
+        write_variant(owner, "Original", "Interim")
+        owner.sync()
+        write_variant(writer, "Original", "Final")
+        conflicts = writer.sync(conflicts=3)["conflicts"]
+        check({row["field"] for row in conflicts} == {"title", "description", "outstanding:entry"},
+              "an offline save must not overwrite the published value")
+        write_variant(owner, "Interim", "Final")
+        owner.sync()
+        observer.stop()
+        observer.start()
+        for order in (peers, reversed(peers)):
+            exchange(*order)
+            for peer in peers:
+                check_task(peer, title="Final", description="<p>Final text</p>")
+                row = peer.current_list()["comment"]
+                check("Final title" in row and "Final note" in row, f"{peer.name}: wrong item after agreement")
+
+
 def test_shared_edge_lines(server):
     """Separate append and prepend operations survive late edits to the middle."""
     with clients(server, "bob", "carol") as peers:
@@ -9232,6 +9490,12 @@ def main():
         test_review_title_photo,
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,
+        test_notice_forwarded_edit,
+        test_agree_after_task_completion,
+        test_overlapping_gallery_uploads,
+        test_staggered_line_edits,
+        test_changed_line_with_photo,
+        test_staggered_agreement,
         test_shared_edge_lines,
         test_review_shared_line_insertions,
         test_stale_description_lines,

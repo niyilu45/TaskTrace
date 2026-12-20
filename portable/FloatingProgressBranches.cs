@@ -541,10 +541,10 @@ internal sealed partial class FloatingWindow {
         }
         return null;
     }
-    static string MergeProgressLines(string original,List<List<string>> choices) {
+    static string MergeProgressLines(string original,List<List<string>> choices,bool caption=false) {
         if(!CompleteProgressParagraph(original))return null;
         var opening=ProgressTags.Match(original);
-        if(!opening.Success || original.IndexOf('<',opening.Length)>=original.Length-4)return null;
+        if(!opening.Success || (!caption && original.IndexOf('<',opening.Length)>=original.Length-4))return null;
         var positions=new Dictionary<string,int>(StringComparer.Ordinal);
         var prior=ProgressLineSlots(original,opening.Value,positions);
         if(prior==null)return null;
@@ -573,7 +573,7 @@ internal sealed partial class FloatingWindow {
     }
     // A writer can add a line while another edits an earlier caption.
     // Use the same unique paragraph anchors as the outstanding editor.
-    static string MergeIndependentLines(string original,List<List<string>> choices) {
+    static string MergeIndependentLines(string original,List<List<string>> choices,bool mergeCaptions=false) {
         if(!CompleteProgressParagraph(original) || choices.Any(group=>group.Count!=1))return null;
         var opening=ProgressTags.Match(original);
         if(!opening.Success)return null;
@@ -609,6 +609,16 @@ internal sealed partial class FloatingWindow {
                 }
                 if(slots[i]==source[i] || slots[i]==merged[i])continue;
                 if(merged[i]==source[i]){merged[i]=slots[i];continue;}
+                // A plain caption and its edge images have independent slots.
+                // Never combine two conflicting captions or a missing line.
+                if(mergeCaptions && i%2==1 && AnchorProgressParagraph(source[i]) &&
+                    AnchorProgressParagraph(merged[i]) && AnchorProgressParagraph(slots[i])) {
+                    var versions=new List<List<string>>{new List<string>{merged[i]},new List<string>{slots[i]}};
+                    string line=MergeProgressLines(source[i],versions,true);
+                    if(line==null)return null;
+                    merged[i]=line;
+                    continue;
+                }
                 if(i!=0 && i!=slots.Length-1)return null;
                 string joined=JoinOutstandingInsertions(merged[i],slots[i],true);
                 if(joined==null)return null;

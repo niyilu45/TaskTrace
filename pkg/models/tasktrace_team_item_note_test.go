@@ -355,3 +355,47 @@ func TestTaskTraceTeamNotePublishedAppend(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskTraceStaggeredLines(t *testing.T) {
+	for _, planner := range []taskTraceBlockPlanner{taskTracePlanItemNote, taskTracePlanParagraphs} {
+		current := "<p>First<br/>Tail</p>"
+		offline := taskTraceParagraphEdit{"<p>Old<br/>Tail</p>", "<p>Second<br/>Tail</p>"}
+		extra := taskTraceParagraphEdit{current, "<p>Added<br/>First<br/>Tail</p>"}
+		for _, changes := range [][]taskTraceParagraphEdit{{offline, extra}, {extra, offline}} {
+			plan, ok := planner(current, changes)
+			require.True(t, ok && plan.disputed && plan.sharedChoice)
+			require.Equal(t, extra.after, plan.base)
+			require.ElementsMatch(t, []string{extra.after, "<p>Added<br/>Second<br/>Tail</p>"}, plan.choices)
+		}
+		// A stale writer removing a line that was replaced in the meantime
+		// may not erase the replacement even if someone else appends.
+		plan, ok := planner(current, []taskTraceParagraphEdit{
+			{"<p>First<br/>Old</p>", "<p>First</p>"},
+			{current, "<p>First<br/>Tail<br/>More</p>"},
+		})
+		require.True(t, ok && plan.disputed)
+		require.Equal(t, "<p>First<br/>Tail<br/>More</p>", plan.base)
+		require.Contains(t, plan.choices, "<p>First<br/>More</p>")
+	}
+}
+
+func TestTaskTraceNoteCaptionAndNewLine(t *testing.T) {
+	photo := `<img src="tasktrace-team-attachment:` + strings.Repeat("d", 64) + `"/>`
+	before := "<p>Caption<br/>Tail</p>"
+	photoEdit := taskTraceParagraphEdit{before, "<p>Caption" + photo + "<br/>Tail</p>"}
+	textEdit := taskTraceParagraphEdit{before, "<p>Revised<br/>Tail<br/>More</p>"}
+	for _, changes := range [][]taskTraceParagraphEdit{{textEdit, photoEdit}, {photoEdit, textEdit}} {
+		plan, ok := taskTracePlanItemNote(before, changes)
+		require.True(t, ok && !plan.disputed)
+		require.Equal(t, "<p>Revised"+photo+"<br/>Tail<br/>More</p>", plan.base)
+		plan, ok = taskTracePlanParagraphs(before, changes)
+		require.True(t, ok && plan.disputed, "description must keep its own merge rules")
+	}
+	for _, other := range []string{
+		"<p>Different" + photo + "<br/>Tail</p>",
+		"<p>Caption<br/>Tail" + photo + "</p>",
+	} {
+		plan, ok := taskTracePlanItemNote(other, []taskTraceParagraphEdit{{before, "<p>Revised" + photo + "<br/>Tail<br/>More</p>"}})
+		require.False(t, ok && !plan.disputed, "do not hide a different caption or moved picture")
+	}
+}

@@ -33,11 +33,16 @@ func (layout *taskTraceParagraphLayout) joinEdgeLines(slot int, published string
 	result := published
 	for _, edit := range edits {
 		before, next := layout.aligned[edit.before][slot], layout.aligned[edit.after][slot]
-		if before == next || strings.Contains(result, next) {
+		if before == next {
 			continue
 		}
+		// A changed, nonempty gap can include a deletion or replacement
+		// from a different baseline. It is not a new run of lines.
 		if before != "" {
 			return "", false
+		}
+		if strings.Contains(result, next) {
+			continue
 		}
 		if strings.Contains(next, result) {
 			result = next
@@ -81,13 +86,29 @@ func taskTraceMergeSoftLines(original string, choices [][]string) string {
 // Apply independent insertions and removals to every conflict choice, even
 // if the editor stored the whole note as a single paragraph.
 func taskTracePlanSoftLines(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
+	return taskTracePlanLines(shared, changes, nil)
+}
+
+// Only notes can identify a picture and its caption as independent edits.
+// Splitting a note into lines must not discard that information.
+func taskTracePlanLines(shared string, changes []taskTraceParagraphEdit, refine taskTraceBlockPlanner) (taskTraceParagraphPlan, bool) {
 	const br, boundary = "<br/>", "</p><p>"
 	if len(changes) == 0 || (!strings.Contains(shared, br) && !slices.ContainsFunc(changes, func(edit taskTraceParagraphEdit) bool {
 		return strings.Contains(edit.before, br) || strings.Contains(edit.after, br)
 	})) {
 		return taskTraceParagraphPlan{}, false
 	}
+	// Writers who synced at different times may start with different
+	// versions of the disputed line. Align them to the published layout,
+	// but compare each edit with its own starting point. With a common
+	// original, keep that layout so simultaneous appends use the same gap.
 	original := changes[0].before
+	for _, edit := range changes[1:] {
+		if edit.before != original {
+			original = shared
+			break
+		}
+	}
 	layout := taskTraceParagraphLayout{
 		positions: map[string]int{},
 		aligned:   map[string][]string{},
@@ -132,11 +153,11 @@ func taskTracePlanSoftLines(shared string, changes []taskTraceParagraphEdit) (ta
 		return taskTraceParagraphPlan{}, false
 	}
 	for _, edit := range changes {
-		if edit.before != original || align(edit.after) == nil {
+		if align(edit.before) == nil || align(edit.after) == nil {
 			return taskTraceParagraphPlan{}, false
 		}
 	}
-	plan, ok := layout.plan(shared, changes, nil)
+	plan, ok := layout.plan(shared, changes, refine)
 	if !ok {
 		return taskTraceParagraphPlan{}, false
 	}

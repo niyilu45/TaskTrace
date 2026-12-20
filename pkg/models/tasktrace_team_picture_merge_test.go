@@ -98,3 +98,50 @@ func TestTaskTraceSharedInlinePhotoChanges(t *testing.T) {
 		require.False(t, ok)
 	}
 }
+
+func TestTaskTraceOverlappingTitleGallery(t *testing.T) {
+	picture := func(id string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(id, 64) + `"/>`
+	}
+	a, b, c, d := picture("a"), picture("b"), picture("c"), picture("d")
+	alt := "<p>" + strings.Replace(b, "<img ", `<img alt="other" `, 1) + "</p>"
+	const title = "Photos"
+	for _, tc := range []struct {
+		name, base, shared, left, right, want string
+	}{
+		{"first overlap", "", a + c, a + c, a + b + c, a + b + c},
+		{"published overlap", a, a + b + c, a + b + c, a + c + d, a + b + c + d},
+		{"both unpublished", a, a, a + b + c, a + c + d, a + b + c + d},
+		{"mixed markup", a, a + b + c, a + b + c, a + alt + d, a + b + c + d},
+		{"subset", a, a + b + c + d, a + b + d, a + c + d, a + b + c + d},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edits := []taskTraceParagraphEdit{
+				{title + tc.base, title + tc.left},
+				{title + tc.base, title + tc.right},
+			}
+			for range 2 {
+				plan, ok := taskTracePlanTitle(title+tc.shared, edits)
+				require.True(t, ok)
+				require.False(t, plan.disputed)
+				require.Equal(t, title+tc.want, plan.base)
+				slices.Reverse(edits)
+			}
+		})
+	}
+
+	shared, reversed := title+a+b+c, title+a+c+alt
+	plan, ok := taskTracePlanTitle(shared, []taskTraceParagraphEdit{{title + a, reversed}})
+	require.True(t, ok)
+	require.True(t, plan.disputed)
+	require.True(t, plan.sharedChoice)
+	require.Equal(t, shared, plan.base)
+	require.Equal(t, []string{reversed}, plan.choices)
+
+	// The newer writer appended C after B, the older writer placed C
+	// before B. Count the existing prefix when checking for a reversal.
+	_, ok = taskTraceMergeTitleGallery(a+b, []taskTraceParagraphEdit{
+		{a, a + c + b}, {a + b, a + b + c},
+	})
+	require.False(t, ok)
+}

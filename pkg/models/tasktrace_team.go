@@ -174,6 +174,7 @@ type TaskTraceTeamBinding struct {
 	HiddenClean           map[string]string                 `json:"hidden_clean,omitempty"`
 	RestoreParents        map[string]int64                  `json:"restore_parents,omitempty"`
 	PendingNotices        []taskTracePendingNotice          `json:"pending_notices,omitempty"`
+	ImportedNotices       map[string]map[string]string      `json:"imported_notices,omitempty"`
 	WriterDeviceID        string                            `json:"writer_device_id,omitempty"`
 	PendingRootUID        string                            `json:"pending_root_uid,omitempty"`
 	DeniedRead            map[string]bool                   `json:"denied_read,omitempty"`
@@ -2138,7 +2139,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	key := node + ":" + field
 	var paragraphs []taskTraceParagraphEdit
 	var paragraphAuthors []string
-	concurrentWithCanonical := false
+	var concurrentWithCanonical, directTaskEdit bool
 	var unverified, verified bool
 	for _, snapshot := range snapshots {
 		if requiredResolution != "" && snapshot.ResolutionAcks[key] != requiredResolution {
@@ -2167,6 +2168,14 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 				snapshotBaseValue = taskTraceRetainOutstandingCompletion(snapshotBaseValue, base)
 			}
 			snapshotBaseCanonical = taskTraceTeamCanonicalFieldValue(task, field, snapshotBaseValue)
+			// An edit from the current shared state can confirm an offline
+			// writer's choice. Never count inferred or legacy defaults as proof.
+			if !snapshotBase.inferred && snapshotBaseCanonical == baseValue &&
+				(((field == "title" || field == "description") && baseValue != "" && canonical != "") ||
+					(field == "status" && snapshotBase.Status != "" && task.Status != "") ||
+					(field == "percent_done" && snapshotBase.CompletionKnown)) {
+				directTaskEdit = true
+			}
 		}
 		if canonical != snapshotBaseCanonical {
 			// A missing legacy baseline was filled with the current shared
@@ -2209,7 +2218,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	if len(values) == 1 && unverified && !verified {
 		concurrentWithCanonical = true
 	}
-	if len(values) == 1 && !concurrentWithCanonical {
+	if len(values) == 1 && (!concurrentWithCanonical || directTaskEdit) {
 		for _, grouped := range values {
 			return grouped.value, nil, false
 		}
@@ -3606,7 +3615,12 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		journal.Before.PendingNotices = binding.PendingNotices
 	}
 	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(final)
-	return taskTraceTeamFinishSync(s, checkpoint, binding, final, excluded, &journal)
+	binding.consumeImportedNotices(final, excluded)
+	if err := taskTraceTeamFinishSync(s, checkpoint, binding, final, excluded, &journal); err != nil {
+		return err
+	}
+	state.trackImportedNotices(binding, local, final, excluded)
+	return nil
 }
 
 func taskTraceTeamUpdateMembersLocked(s *xorm.Session, a web.Auth, state taskTraceTeamState, binding *TaskTraceTeamBinding, requested []string, actor string) (*TaskTraceTeamStatus, error) {

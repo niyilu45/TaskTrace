@@ -121,6 +121,65 @@ func taskTraceMergeGallery(shared string, changes []taskTraceParagraphEdit) (str
 	return result.String(), true
 }
 
+// Only merge batches added after an unchanged gallery. A common picture
+// anchors the preceding additions, even when its wrapper or alt differs.
+// Keep the published markup and ask for review if two orders disagree.
+func taskTraceMergeTitleGallery(shared string, changes []taskTraceParagraphEdit) (string, bool) {
+	var batches []string
+	for _, change := range changes {
+		if change.before == change.after {
+			continue
+		}
+		if !strings.HasPrefix(change.after, change.before) || !strings.HasPrefix(shared, change.before) {
+			return taskTraceMergeGallery(shared, changes)
+		}
+		// Keep the original prefix as an ordering constraint when another
+		// writer started from a shorter version of this same gallery.
+		batches = append(batches, change.after)
+	}
+	slices.Sort(batches)
+	var order []string
+	pictures := map[string]string{}
+	for _, batch := range append([]string{shared}, batches...) {
+		if batch == "" {
+			continue
+		}
+		blocks, ok := taskTraceDiscussionBlocks(batch)
+		if !ok {
+			return "", false
+		}
+		var merged, pending []string
+		for _, block := range blocks {
+			key := taskTraceGalleryImage(block)
+			if key == "" {
+				return "", false
+			}
+			if _, seen := pictures[key]; !seen {
+				pictures[key] = block
+				pending = append(pending, key)
+				continue
+			}
+			at := slices.Index(order, key)
+			if at < 0 {
+				return "", false
+			}
+			merged = append(merged, order[:at]...)
+			merged = append(merged, pending...)
+			merged = append(merged, key)
+			order = order[at+1:]
+			pending = pending[:0]
+		}
+		merged = append(merged, order...)
+		merged = append(merged, pending...)
+		order = merged
+	}
+	var result strings.Builder
+	for _, key := range order {
+		result.WriteString(pictures[key])
+	}
+	return result.String(), true
+}
+
 func taskTraceGalleryImage(block string) string {
 	if strings.HasPrefix(block, "<p>") && strings.HasSuffix(block, "</p>") {
 		block = block[3 : len(block)-4]
@@ -205,7 +264,7 @@ func taskTracePlanTitle(shared string, changes []taskTraceParagraphEdit) (taskTr
 		return plan, false
 	}
 	if disputed[1] {
-		if gallery, ok := taskTraceMergeGallery(base[1], fields[1]); ok {
+		if gallery, ok := taskTraceMergeTitleGallery(base[1], fields[1]); ok {
 			merged[1], disputed[1], competing[1] = gallery, false, false
 		}
 	}

@@ -40,7 +40,7 @@ func taskTracePlanNoteBlock(shared string, changes []taskTraceParagraphEdit) (ta
 	breaks := strings.Count(shared, br)
 	for _, edit := range changes {
 		if strings.Count(edit.before, br) != breaks || strings.Count(edit.after, br) != breaks {
-			return taskTracePlanSoftLines(shared, changes)
+			return taskTracePlanLines(shared, changes, taskTraceMergeNotePictures)
 		}
 	}
 	if breaks == 0 {

@@ -169,6 +169,7 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 				before := journal.Before
 				before.Repository, before.Secret, before.Notify = binding.Repository, binding.Secret, binding.Notify
 				before.OutstandingPriorities = binding.OutstandingPriorities
+				before.restoreImportedNotices(binding)
 				*binding = before
 				previous = journal.Previous
 				recovered = true

@@ -36,7 +36,11 @@ func (binding *TaskTraceTeamBinding) noticeChanges(previous *TaskTraceTeamSnapsh
 	if !binding.Notify || binding.LastSnapshotHash == "" {
 		return nil
 	}
-	return taskTraceTeamProgressChanges(previous, current, actor)
+	changes := taskTraceTeamProgressChanges(previous, current, actor)
+	return slices.DeleteFunc(changes, func(change taskTraceTeamProgressChange) bool {
+		digest := binding.ImportedNotices[change.NodeID][change.Comment.ID]
+		return digest != "" && digest == taskTraceTeamTokenHash(taskTraceTeamCommentContent(change.Comment.Body))
+	})
 }
 
 func taskTraceTeamPublishNotices(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, device, actor string, changes []taskTraceTeamProgressChange, published TaskTraceTeamSnapshot, suspended, delivered map[string]bool) map[string]bool {

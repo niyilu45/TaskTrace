@@ -147,7 +147,7 @@ internal sealed partial class FloatingWindow {
                 else if(Regex.IsMatch(left,@"<img\b",RegexOptions.IgnoreCase)!=Regex.IsMatch(right,@"<img\b",RegexOptions.IgnoreCase))
                     value=MergeProgressEdgeImages(before,new List<List<string>>{new List<string>{left},new List<string>{right}});
                 if(value==null && !inserted && left!="" && right!="")
-                    value=MergeIndependentLines(before,new List<List<string>>{new List<string>{right},new List<string>{left}});
+                    value=MergeIndependentLines(before,new List<List<string>>{new List<string>{right},new List<string>{left}},true);
                 if(value==null)return null;
             }
             mine[i]=value;

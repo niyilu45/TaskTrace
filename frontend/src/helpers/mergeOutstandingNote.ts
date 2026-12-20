@@ -87,13 +87,13 @@ function mergeInline(base: Block, mine: Block, live: Block) {
 	const after = additions(current.after, local.after, imageKey)
 	if (!before || !after) return
 	original.shell.append(...before, local.text === original.text ? current.text : local.text, ...after)
-	return original.shell.outerHTML
+	return original.shell
 }
 
 // Reuse the paragraph alignment for plain lines in a shared note or day.
 // Track the original image and text slots across all drafts so a move
 // cannot be mistaken for an independent deletion and insertion.
-export function mergeIndependentLines(base: string, choices: string[][]) {
+export function mergeIndependentLines(base: string, choices: string[][], mergeCaptions = false) {
 	if (!base.includes('<br>') && !choices.some(group => group[0]?.includes('<br>'))) return
 	const inputs = [base, ...choices.map(group => group.length === 1 ? group[0] : '')]
 	const positions = new Map<string, number>()
@@ -139,6 +139,14 @@ export function mergeIndependentLines(base: string, choices: string[][]) {
 				result[i] = slot
 				continue
 			}
+			// The note editor can preserve a picture alongside a corrected
+			// caption even if a different line was added or removed.
+			if (mergeCaptions && i % 2 === 1 && slot.length && result[i].length) {
+				const line = mergeInline(original[i][0], slot[0], result[i][0])
+				if (!line) return
+				result[i] = [{element: line, key: line.outerHTML}]
+				continue
+			}
 			// Append/prepend complete runs only. An insertion in the
 			// middle could belong to either of the surrounding lines.
 			if (i !== 0 && i !== slots.length - 1) return
@@ -182,8 +190,8 @@ export function mergeOutstandingNote(base: string, mine: string, live: string): 
 		} else if (b?.key === old.key) {
 			if (a) output.push(a.element.outerHTML)
 		} else {
-			const merged = a && b && (mergeInline(old, a, b) ||
-				mergeIndependentLines(old.element.outerHTML, [[b.element.outerHTML], [a.element.outerHTML]]))
+			const merged = a && b && (mergeInline(old, a, b)?.outerHTML ||
+				mergeIndependentLines(old.element.outerHTML, [[b.element.outerHTML], [a.element.outerHTML]], true))
 			if (!merged) return
 			output.push(merged)
 		}
