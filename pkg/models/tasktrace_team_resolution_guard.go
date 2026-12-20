@@ -66,7 +66,8 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 		key := record.NodeID + ":" + field
 		base := taskTraceTeamBaseValue(manifest.Base[record.NodeID], field)
 		versions := taskTraceTeamComparedVersions(current, record.NodeID, field, base, binding.ResolutionAcks[key])
-		if !slices.Equal(versions, record.Compared) {
+		// A line selection also depends on the exact order and authors of the options.
+		if record.lineChoice || !slices.Equal(versions, record.Compared) {
 			if !record.refreshReviewedDecision(binding, manifest, reviewed, current, local, base, binding.ResolutionAcks[key]) {
 				return errTaskTraceStaleResolution{}
 			}

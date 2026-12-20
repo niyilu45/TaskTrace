@@ -47,7 +47,8 @@
 					<div class="conflict-context">
 						<h3>{{ active.task_title }} · {{ conflictFieldLabel(active.field) }}</h3>
 						<p v-if="byField">
-							请为每个有差异的字段选择要保留的版本。已选 {{ selectedCount }} / {{ choices.groups.length }} 项
+							{{ byLine ? '逐行选择要保留的内容，其他行会自动保留。' : '请为每个有差异的字段选择要保留的版本。' }}
+							已选 {{ selectedCount }} / {{ choices.groups.length }} 项
 						</p>
 						<p v-else>
 							高亮处与上次同步不同。选择一个完整版本，然后保存这一项。
@@ -212,6 +213,7 @@ const active = computed(() => conflicts.value.find(item => item.id === activeId.
 const choices = computed(() => conflictChoices(active.value))
 const versions = computed(() => choices.value.versions)
 const byField = computed(() => choices.value.groups.length > 1)
+const byLine = computed(() => choices.value.groups.some(group => group.field.includes(':')))
 const selected = ref<Record<string, number>>({})
 const selectedCount = computed(() => choices.value.groups.filter(group =>
 	group.versions.some(version => version.index === selected.value[group.field]),
@@ -246,7 +248,7 @@ type Review = ReturnType<typeof conflictReview>
 function unchangedChoices(previous: Review, current: Review, selections: Record<string, number>) {
 	const {fields, values} = current
 	const before = previous.values
-	// Only a unique, multi-field item has a key and canonical field values.
+	// Only a unique target with independent choices has canonical field values.
 	// Keep an index only if its entire column, including the base and author
 	// order, is unchanged. A 409 without a visible difference needs a fresh review.
 	if (!current.key || current.key !== previous.key || !fields || !values || !before ||

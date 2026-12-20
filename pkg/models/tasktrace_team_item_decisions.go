@@ -80,15 +80,26 @@ func (conflict TaskTraceTeamConflict) resolveValue(choice TaskTraceTeamResolutio
 		}
 		return "", errors.New("invalid conflict resolution")
 	}
+	if choice.hasLineChoices() {
+		return conflict.resolveLines(choice)
+	}
 	names, versions := conflict.itemChoices()
 	if len(names) == 0 || choice.Value != "" || len(names) != len(choice.ItemChoices) {
 		return "", errors.New("invalid outstanding item selections")
 	}
+	merged, err := choice.selectItemFields(names, versions)
+	if err != nil {
+		return "", err
+	}
+	return merged.render(), nil
+}
+
+func (choice TaskTraceTeamResolution) selectItemFields(names []string, versions []teamItemParts) (teamItemParts, error) {
 	merged := versions[0]
 	for _, name := range names {
 		index, ok := choice.ItemChoices[name]
 		if !ok || index < 0 || index >= len(versions) {
-			return "", errors.New("missing or invalid outstanding item selection")
+			return teamItemParts{}, errors.New("missing or invalid outstanding item selection")
 		}
 		for part, label := range taskTraceItemChoiceNames {
 			if label == name {
@@ -97,7 +108,7 @@ func (conflict TaskTraceTeamConflict) resolveValue(choice TaskTraceTeamResolutio
 			}
 		}
 	}
-	return merged.render(), nil
+	return merged, nil
 }
 
 // Compare the choices the reviewer actually saw, rather than just the
@@ -228,5 +239,8 @@ func taskTraceReapplyChoice(before, after []string, planner taskTraceBlockPlanne
 			revised, found = fresh, true
 		}
 	}
-	return revised, found
+	if !found {
+		return taskTraceReapplyLines(before, after, selected)
+	}
+	return revised, true
 }

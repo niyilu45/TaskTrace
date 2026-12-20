@@ -26,7 +26,14 @@ func taskTraceTeamConflictPreviews(binding *TaskTraceTeamBinding) []TaskTraceTea
 			})
 		}
 		result[i] = conflict
-		result[i].ItemFields, _ = conflict.itemChoices()
+		fields, versions := conflict.itemDifferences()
+		result[i].ItemFields, result[i].LineFields = nil, nil
+		if len(fields) >= 2 {
+			result[i].ItemFields = fields
+		}
+		if len(binding.ConflictVersions[conflict.ID]) > 0 {
+			result[i].LineFields = conflict.lineReview(versions).numbers
+		}
 		result[i].BasePreview = preview(conflict.Base)
 		result[i].Options = append([]TaskTraceTeamConflictOption(nil), conflict.Options...)
 		for j := range result[i].Options {

@@ -6409,6 +6409,91 @@ def test_late_contributors(server):
                           f"{peer.name}: lost edits during review")
 
 
+def test_independent_line_decisions(server):
+    with clients(server, "bob", "carol", "dave", "eve") as peers:
+        owner, first, second, third, reviewer = peers
+
+        def body(a="Original", b="Before"):
+            return f"<p>{a}</p><p>Anchor</p><p>{b}</p>"
+
+        base = body()
+        change_task(owner, description=base)
+        owner.post(checklist(item("entry", "Title", base[3:-4])))
+        exchange(*peers)
+        for peer, text in ((owner, body("Alpha")), (first, body("Beta")),
+                           (second, body(b="Delta")), (third, body(b="Gamma"))):
+            change_task(peer, description=text)
+            peer.replace_list(base, text)
+        for peer in (owner, first, second, third):
+            peer.request("POST", SYNC)
+        status = reviewer.sync(conflicts=2)
+        for field, prefix, last in (("description", "description:", "Gamma"), ("outstanding:entry", "note:", "Delta")):
+            row = next(c for c in status["conflicts"] if c["field"] == field)
+            check(row.get("line_fields") == [1, 3], f"{field}: incorrect disputed lines")
+            choices = {prefix + number: next(i for i, option in enumerate(row["options"], 1) if text in option["value"])
+                       for number, text in (("1", "Beta"), ("3", last))}
+            selection = dict(conflict_id=row["id"], value="", item_choices=choices)
+            target = "root" if field == "description" else "root/outstanding/entry"
+            # The dialog was already open when write permission was withdrawn.
+            change_access(owner, reviewer, target, False)
+            reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[selection]), status=403)
+            change_access(owner, reviewer, target, True)
+            status = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[selection]), status=201)
+            check(len(status["conflicts"]) == (1 if field == "description" else 0), "wrong remaining disputes")
+        reviewer.stop()
+        reviewer.start()
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            for peer in peers:
+                check_task(peer, description=body("Beta", "Gamma"))
+                note, = re.findall(r"<aside[^>]*>(.*?)</aside>", peer.current_list()["comment"], re.S)
+                check(note == body("Beta", "Delta"), f"{peer.name}: lost chosen lines: {note}")
+
+
+def test_line_decision_with_late_edits(server):
+    """A new middle line survives review, but a changed disputed line requires a fresh choice."""
+    for stale in (False, True):
+        with clients(server, "bob", "carol", "dan", "eve") as peers:
+            owner, bob, carol, dan, reviewer = peers
+            owner.post(checklist(item("entry", "Caption-0", "North-0<br/>Middle<br/>South-0")))
+            exchange(*peers)
+            for peer in (owner, bob):
+                peer.replace_list("Caption-0", "Caption-" + peer.name)
+                peer.replace_list("North-0", "North-" + peer.name)
+            for peer in (carol, dan):
+                peer.replace_list("South-0", "South-" + peer.name)
+            for peer in (owner, bob, carol, dan):
+                peer.request("POST", SYNC)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            check(conflict.get("line_fields") == [1, 3], "wrong note lines offered for review")
+            variants = [conflict["base"], *[opt["value"] for opt in conflict["options"]]]
+            picks = {key: next(i for i, row in enumerate(variants) if text in row)
+                     for key, text in (("content", "Caption-bob"), ("note:1", "North-bob"), ("note:3", "South-dan"))}
+            choice = dict(conflict_id=conflict["id"], value="", item_choices=picks)
+            if stale:
+                dan.replace_list("South-dan", "South-revised")
+            else:
+                dan.replace_list("Middle", "Updated")
+            dan.sync(conflicts=1)
+            result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]),
+                                      status=409 if stale else 201)
+            if stale:
+                check(result["code"] == 4099, "wrong stale review error")
+                fresh, = reviewer.sync(conflicts=1)["conflicts"]
+                check(any("South-revised" in opt["value"] for opt in fresh["options"]),
+                      "revised alternative disappeared")
+                continue
+            check(not result["conflicts"], "independent note update reopened review")
+            reviewer.stop()
+            reviewer.start()
+            for group in (peers, reversed(peers)):
+                exchange(*group)
+                for peer in peers:
+                    row, = task_entries(peer, peer.task_id)
+                    check("Caption-bob" in row and "<p>North-bob<br/>Updated<br/>South-dan</p>" in row,
+                          f"{peer.name}: missing selected line or late revision")
+
+
 def test_staggered_line_agreement(server):
     """Agreement on a disputed line survives an independent addition by either writer."""
     for boundary, offline_adds, has_tail, prepend in (
@@ -9844,6 +9929,8 @@ def main():
         test_offline_revert_across_decisions,
         test_concurrent_agreement_after_neighbors_change,
         test_late_contributors,
+        test_independent_line_decisions,
+        test_line_decision_with_late_edits,
         test_staggered_line_agreement,
         test_notifications_via_parent,
         test_notice_forwarded_edit,

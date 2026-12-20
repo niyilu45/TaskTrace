@@ -3184,6 +3184,10 @@ export type TaskTraceTeamConflict = {
      * Independently selectable fields of a multi-field outstanding conflict.
      */
     readonly item_fields?: Array<string> | null;
+    /**
+     * One-based disputed text lines for description or outstanding note. Paragraphs and explicit line breaks both start a new line. Submit all line selections together.
+     */
+    readonly line_fields?: Array<number> | null;
     node_id?: string;
     options?: Array<TaskTraceTeamConflictOption> | null;
     share_id?: string;
@@ -3366,7 +3370,7 @@ export type TaskTraceTeamNotificationsDeleteRequest = {
      */
     readonly $schema?: string;
     /**
-     * Notification IDs to delete. An empty list deletes all existing notifications for the current user.
+     * Notification IDs to delete. An empty list clears all currently visible notifications for the current user.
      */
     ids?: Array<string> | null;
 };
@@ -3377,7 +3381,7 @@ export type TaskTraceTeamNotificationsReadRequest = {
      */
     readonly $schema?: string;
     /**
-     * Notification IDs to mark as read. An empty list marks all existing notifications read without deleting them.
+     * Notification IDs to mark as read. An empty list marks all currently visible notifications read without deleting them.
      */
     ids?: Array<string> | null;
 };
@@ -3478,7 +3482,7 @@ export type TaskTraceTeamRepositoryMember = {
 export type TaskTraceTeamResolution = {
     conflict_id?: string;
     /**
-     * For a multi-field item resolution leave value empty and select each item_fields entry by index. Zero selects the base, one selects the first option.
+     * Leave value empty and select each item_fields entry by index. For line_fields use description:N or replace note with note:N for each line N. Zero selects the base, one selects the first option.
      */
     item_choices?: {
         [key: string]: number;
@@ -5902,14 +5906,14 @@ export type TaskTraceTeamNotificationWritable = {
 
 export type TaskTraceTeamNotificationsDeleteRequestWritable = {
     /**
-     * Notification IDs to delete. An empty list deletes all existing notifications for the current user.
+     * Notification IDs to delete. An empty list clears all currently visible notifications for the current user.
      */
     ids?: Array<string> | null;
 };
 
 export type TaskTraceTeamNotificationsReadRequestWritable = {
     /**
-     * Notification IDs to mark as read. An empty list marks all existing notifications read without deleting them.
+     * Notification IDs to mark as read. An empty list marks all currently visible notifications read without deleting them.
      */
     ids?: Array<string> | null;
 };

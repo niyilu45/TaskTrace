@@ -133,9 +133,83 @@ function disputedValues(value: string, fields: string[]) {
 	return fields.map(field => parts[field])
 }
 
+// Number both complete paragraphs and soft breaks. Parse in an inert
+// template, never compose replacement HTML in the browser.
+function splitLines(value: string, note: boolean) {
+	const template = document.createElement('template')
+	template.innerHTML = value
+	const notes = template.content.querySelectorAll('aside[data-tasktrace-outstanding-note]')
+	const root = note ? notes[0] : template.content
+	if (!root || (note && (notes.length !== 1 || root.parentNode !== template.content))) return
+	const rows: {html: string, text: string, plain: boolean, paragraph: number}[] = []
+	for (const [paragraph, block] of Array.from(root.childNodes).entries()) {
+		if (block.nodeName !== 'P') return
+		const line = template.content.ownerDocument.createElement('div')
+		const finish = () => {
+			rows.push({html: line.innerHTML, text: line.textContent || '', plain: line.childElementCount === 0, paragraph})
+			line.replaceChildren()
+		}
+		for (const node of block.childNodes) {
+			if (node.nodeName === 'BR') finish()
+			else {
+				if (node.nodeType !== Node.TEXT_NODE && (node.nodeType !== Node.ELEMENT_NODE || (node as Element).querySelector('br'))) return
+				line.append(node.cloneNode(true))
+			}
+		}
+		finish()
+	}
+	return rows
+}
+
+function lineGroups(item?: TaskTraceTeamConflict) {
+	const numbers = item?.line_fields
+	if (!item || !numbers || numbers.length < 2 || !item.base || !item.options?.length) return
+	const note = !!item.field?.startsWith('outstanding:')
+	if (!note && item.field !== 'description') return
+	const kind = note ? 'note' : 'description'
+	const originalFields = item.item_fields?.length ? item.item_fields : [kind]
+	if (!originalFields.includes(kind) || new Set(originalFields).size !== originalFields.length ||
+		originalFields.some(field => field !== kind && (!note || !Object.keys(fieldLabels).includes(field)))) return
+
+	const versions = [item.base, ...item.options.map(option => option.value || '')]
+	const rows = versions.map(value => splitLines(value, note))
+	const base = rows[0]
+	if (!base || numbers.some((n, i) => !Number.isSafeInteger(n) || n < 1 || n > base.length || (i && n <= numbers[i - 1]))) return
+	const disputed = new Set(numbers)
+	if (!rows.every(lines => lines && lines.length === base.length && lines.every((line, i) =>
+		line.paragraph === base[i].paragraph && (disputed.has(i + 1) ? line.plain : line.html === base[i].html),
+	))) return
+
+	const lineKeys = numbers.map(n => `${kind}:${n}`)
+	const fields = originalFields.flatMap(field => field === kind ? lineKeys : [field])
+	const values: unknown[][] = []
+	for (const [index, version] of versions.entries()) {
+		const raw = note && originalFields.length > 1 ? disputedValues(version, originalFields) : []
+		if (!raw) return
+		values.push(originalFields.flatMap((field, i) => field === kind ? numbers.map(n => rows[index]![n - 1].html) : [raw[i]]))
+	}
+	const label = note ? '备注' : '描述'
+	const details = rows.map(lines => numbers.map((n, i) => {
+		const line = lines![n - 1]
+		return {key: lineKeys[i], label: `${label}第 ${n} 行`, text: line.text || '（空行）', comparison: line.html}
+	}))
+	const preview = item.base_preview && splitLines(item.base_preview, note)
+	const context = preview && preview.length === base.length && preview.every((line, i) => line.paragraph === base[i].paragraph) ? preview : base
+	const retained = context.length === numbers.length ? [] : [richDetail('context', `${label}中的其他行`,
+		context.map((line, i) => disputed.has(i + 1) ? `〔第 ${i + 1} 行待选择〕` : line.html).join('<br>'))]
+	return {fields, values, details, retained, source: note ? 'note' : 'content'}
+}
+
 export function conflictReview(item?: TaskTraceTeamConflict, conflicts?: TaskTraceTeamConflict[]) {
-	const key = item && conflictItemKey(item)
-	const fields = item?.item_fields?.slice()
+	const lines = lineGroups(item)
+	if (lines && item?.options && item.share_id && item.node_id && item.task_id &&
+		(!conflicts || conflicts.filter(row => row.share_id === item.share_id && row.node_id === item.node_id &&
+			row.task_id === item.task_id && row.field === item.field).length === 1)) {
+		return {key: JSON.stringify([item.share_id, item.node_id, item.task_id, item.field]), fields: lines.fields,
+			values: lines.values, authors: item.options.map(option => option.author)}
+	}
+	const key = !lines && item && conflictItemKey(item)
+	const fields = lines?.fields || item?.item_fields?.slice()
 	if (key && fields && item?.options && (!conflicts || conflicts.filter(other => conflictItemKey(other) === key).length === 1)) {
 		const values = [item.base, ...item.options.map(option => option.value)].map(value => disputedValues(value || '', fields))
 		if (values.every(Boolean)) return {key, fields, values, authors: item.options.map(option => option.author)}
@@ -174,18 +248,24 @@ function removalChoices(versions: ReturnType<typeof conflictVersions>) {
 
 export function conflictChoices(conflict?: TaskTraceTeamConflict) {
 	const versions = conflict ? conflictVersions(conflict) : []
-	const fields = [...new Set(conflict?.item_fields)]
+	const lines = lineGroups(conflict)
+	const fields = lines?.fields || [...new Set(conflict?.item_fields)]
+	if (lines) {
+		for (const version of versions) {
+			version.details = version.details.flatMap(detail => detail.key === lines.source ? lines.details[version.index] : [detail])
+		}
+	}
 	const item = conflict?.field?.startsWith('outstanding:')
 	const removal = item && versions.some(version => !version.value)
 	// Older servers, single-field conflicts and deletions use whole versions.
-	if (!item || fields.length < 2 || removal) {
+	if ((!item && !lines) || fields.length < 2 || removal) {
 		const choices = removal ? removalChoices(versions) : versions
 		return {versions, groups: [{field: 'whole', label: '选择此冲突要保留的版本', versions: choices}], retained: []}
 	}
 
 	// A preview can change when an attachment arrives. Use the original value
 	// for grouping, and keep its original index even if other rows collapse.
-	const originals = versions.map(version => {
+	const originals = lines?.values || versions.map(version => {
 		// The rendered label may hide meaningful differences such as a link
 		// target or inline formatting. Group by the same fields we submit.
 		const raw = disputedValues(version.value, fields)
@@ -205,8 +285,9 @@ export function conflictChoices(conflict?: TaskTraceTeamConflict) {
 				existing.author = combinedAuthors(existing.author, version.author)
 			}
 		}
-		return {field, label: fieldLabels[field] || field, versions: [...distinct.values()]}
+		return {field, label: fieldLabels[field] || versions[0].details.find(matches)?.label || field, versions: [...distinct.values()]}
 	})
 	const retained = versions[0].details.filter(detail => detail.key !== 'presence' && !fields.includes(itemField(detail)))
+	if (lines) retained.push(...lines.retained)
 	return {versions, groups, retained}
 }

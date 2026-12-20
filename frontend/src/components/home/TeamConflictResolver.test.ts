@@ -409,3 +409,56 @@ describe('resolve one conflict at a time', () => {
 		expect(wrapper!.text()).toContain('原冲突已处理或移除')
 	})
 })
+
+describe('review disputed lines', () => {
+	const common = {id: 'lines', share_id: 'share', node_id: 'node', task_id: 21, task_title: '方案', line_fields: [1, 3]}
+	const body = (first: string, last: string) => `<p>${first}<br/>已经合并的内容</p><p>${last}</p>`
+	const description = (last = '乙的结论'): TaskTraceTeamConflict => ({
+		...common, field: 'description', base: body('开头', '结尾'),
+		options: [{author: '甲', value: body('甲的计划', '结尾')}, {author: '乙', value: body('开头', last)}],
+	})
+
+	it('combines lines from different members and reviews only the revised line again', async () => {
+		mocks.store.status.conflicts = [description()]
+		await nextTick()
+		expect(wrapper!.text()).toContain('逐行选择')
+		expect(wrapper!.text()).toContain('描述第 3 行')
+		expect(wrapper!.text()).toContain('已经合并的内容')
+		await choose('description:1', 1)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+		await choose('description:3', 2)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [{...description('修改结论'), id: 'new'}]
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+		expect(wrapper!.get('[data-field="description:1"] input:checked').attributes('value')).toBe('1')
+		expect(wrapper!.find('[data-field="description:3"] input:checked').exists()).toBe(false)
+		await choose('description:3', 2)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{
+			conflict_id: 'new', value: '', item_choices: {'description:1': 1, 'description:3': 2},
+		}])
+	})
+
+	it.each([true, false])('saves the original note line indices, with concurrent title conflict %s', async withTitle => {
+		const row = (title: string, first: string, last: string) =>
+			`<span data-tasktrace-outstanding-state="true" hidden></span>${withTitle ? title : '标题'}<aside data-tasktrace-outstanding-note hidden>${body(first, last)}</aside>`
+		mocks.store.status.conflicts = [{
+			...common, field: 'outstanding:one', item_fields: withTitle ? ['content', 'note'] : undefined,
+			base: row('标题', '开头', '结尾'), options: [
+				{author: '甲', value: row('新标题', '甲的计划', '结尾')},
+				{author: '乙', value: row('标题', '开头', '乙的结论')},
+			],
+		}]
+		await nextTick()
+		expect(wrapper!.text()).toContain('备注第 1 行')
+		if (withTitle) await choose('content', 1)
+		await choose('note:1', 0)
+		await choose('note:3', 2)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{
+			conflict_id: 'lines', value: '', item_choices: {...(withTitle ? {content: 1} : {}), 'note:1': 0, 'note:3': 2},
+		}])
+	})
+})

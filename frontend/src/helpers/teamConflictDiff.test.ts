@@ -166,3 +166,43 @@ describe('team conflict differences', () => {
 		expect(versions.map(item => item.value)).toEqual(['Before', ''])
 	})
 })
+
+describe('independent text lines', () => {
+	const original = '<p>旧开头<br/><br/>旧结尾</p><p>原图<img src="tasktrace-team-attachment:picture"/></p>'
+	const item = {
+		field: 'description', line_fields: [1, 3], base: original,
+		base_preview: original.replace('tasktrace-team-attachment:picture', '/api/v1/tasks/1/attachments/7'),
+		options: [
+			{author: '甲', value: original.replace('旧开头', '新开头')},
+			{author: '乙', value: original.replace('旧结尾', '新结尾')},
+			{author: '丙', value: original.replace('旧结尾', '新结尾')},
+		],
+	}
+
+	it('counts blank lines and uses the original indices even when equal versions are grouped', () => {
+		const {groups, retained} = conflictChoices(item)
+		expect(groups.map(group => group.field)).toEqual(['description:1', 'description:3'])
+		expect(groups[0].versions.map(option => option.index)).toEqual([0, 1])
+		expect(groups[1].versions.map(option => [option.index, option.author])).toEqual([[0, ''], [2, '乙、丙']])
+		expect(groups[1].versions[1].details[0].text).toBe('新结尾')
+		expect(retained[0].images).toContain('/api/v1/tasks/1/attachments/7')
+		expect(retained[0].images).not.toContain('旧开头')
+	})
+
+	it.each([
+		original.replace('旧开头', '<strong>新开头</strong>'),
+		original.replace('旧开头', '新开头<br/>新行'),
+		original.replace('<br/>', '</p><p>'),
+		original.replace('原图', '换图'),
+		'',
+	])('keeps whole versions if a row cannot be independently verified (%s)', value => {
+		const {groups} = conflictChoices({...item, options: [...item.options, {value}]})
+		expect(groups.map(group => group.field)).toEqual(['whole'])
+	})
+
+	it('ignores invalid or absent line numbers', () => {
+		for (const line_fields of [[0, 3], [1, 5], [3, 1], [1, 1], [1], []]) {
+			expect(conflictChoices({...item, line_fields}).groups[0].field).toBe('whole')
+		}
+	})
+})

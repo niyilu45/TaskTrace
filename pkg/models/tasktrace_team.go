@@ -157,6 +157,7 @@ type TaskTraceTeamConflictOption struct {
 }
 
 type TaskTraceTeamConflict struct {
+	LineFields  []int                         `json:"line_fields,omitempty" readOnly:"true" doc:"One-based disputed text lines for description or outstanding note. Paragraphs and explicit line breaks both start a new line. Submit all line selections together."`
 	ID          string                        `json:"id"`
 	ShareID     string                        `json:"share_id"`
 	NodeID      string                        `json:"node_id"`
@@ -202,6 +203,7 @@ type TaskTraceTeamBinding struct {
 }
 
 type taskTraceTeamResolutionRecord struct {
+	lineChoice      bool
 	reviewedSources map[string]string
 	RemovedOrigin   *taskTraceRemovedItemOrigin `json:"removed_origin,omitempty"`
 	ReviewedDevices map[string]string           `json:"reviewed_devices"`
@@ -247,7 +249,7 @@ type TaskTraceTeamNotificationsDeleteRequest struct {
 type TaskTraceTeamResolution struct {
 	ConflictID  string         `json:"conflict_id"`
 	Value       string         `json:"value"`
-	ItemChoices map[string]int `json:"item_choices,omitempty" doc:"For a multi-field item resolution leave value empty and select each item_fields entry by index. Zero selects the base, one selects the first option."`
+	ItemChoices map[string]int `json:"item_choices,omitempty" doc:"Leave value empty and select each item_fields entry by index. For line_fields use description:N or replace note with note:N for each line N. Zero selects the base, one selects the first option."`
 }
 
 type TaskTraceTeamResolveRequest struct {
@@ -2111,8 +2113,13 @@ func taskTraceTeamSortConflictOptions(options []TaskTraceTeamConflictOption) {
 	})
 }
 
-func taskTraceTeamConflictID(shareID, node, field string, options []TaskTraceTeamConflictOption) string {
+func taskTraceTeamConflictID(shareID, node, field, base string, options []TaskTraceTeamConflictOption) string {
 	b, _ := json.Marshal(options)
+	// Index zero selects the reviewed base. Its text can change without changing any option.
+	if field == "description" || strings.HasPrefix(field, "outstanding:") {
+		b = append(b, 0)
+		b = append(b, base...)
+	}
 	sum := sha256.Sum256(append([]byte(shareID+"\x00"+node+"\x00"+field+"\x00"), b...))
 	return hex.EncodeToString(sum[:16])
 }
@@ -3379,7 +3386,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 					unresolvedBases[node][field] = taskTraceTeamCanonicalFieldValue(localTask, field, taskTraceTeamBaseValue(local.Base[node], field))
 				}
 				if !strings.HasPrefix(field, "outstanding:") || taskTraceTeamCan(&manifest, node, strings.TrimPrefix(field, "outstanding:"), actor, false) {
-					id := taskTraceTeamConflictID(binding.ShareID, node, field, options)
+					id := taskTraceTeamConflictID(binding.ShareID, node, field, value, options)
 					compared[id] = taskTraceTeamComparedVersions(snapshots, node, field, taskTraceTeamBaseValue(base, field), required)
 					conflicts = append(conflicts, TaskTraceTeamConflict{ID: id, ShareID: binding.ShareID, NodeID: node, TaskID: taskID, TaskTitle: stored.Title, Field: field, Base: value, Options: options})
 				}
@@ -4120,13 +4127,17 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 			return nil, err
 		}
 		versions := binding.ConflictVersions[conflict.ID]
+		byLine := choice.hasLineChoices()
+		if byLine && len(versions) == 0 {
+			return nil, errTaskTraceStaleResolution{}
+		}
 		if shared, exists := manifest.Base[node]; exists && len(versions) > 0 {
 			current := taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, conflict.Field, taskTraceTeamBaseValue(shared, conflict.Field))
 			if !slices.Contains(versions, taskTraceTeamVersion(current)) {
 				return nil, errTaskTraceStaleResolution{}
 			}
 		}
-		planned = append(planned, taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC(), Compared: versions})
+		planned = append(planned, taskTraceTeamResolutionRecord{lineChoice: byLine, ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC(), Compared: versions})
 	}
 	if len(planned) == 0 || len(planned) != len(choices) {
 		return nil, errTaskTraceStaleResolution{}
