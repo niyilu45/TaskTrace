@@ -170,6 +170,9 @@ type TaskTraceTeamConflict struct {
 }
 
 type TaskTraceTeamBinding struct {
+	incomingParents       map[string]string                 // New parent nodes awaiting local IDs during this sync only.
+	HiddenClean           map[string]string                 `json:"hidden_clean,omitempty"`
+	RestoreParents        map[string]int64                  `json:"restore_parents,omitempty"`
 	PendingNotices        []taskTracePendingNotice          `json:"pending_notices,omitempty"`
 	WriterDeviceID        string                            `json:"writer_device_id,omitempty"`
 	PendingRootUID        string                            `json:"pending_root_uid,omitempty"`
@@ -1324,6 +1327,9 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 			parentID = *task.TaskTraceSharedParentID
 		}
 		parentNode := taskTraceTeamNodeForTask(binding, parentID)
+		if incoming := binding.incomingParents[node]; incoming != "" {
+			parentNode = incoming
+		}
 		// Synchronization needs the complete state, not a UI page. A negative
 		// perPage still uses the default limit; page zero disables pagination.
 		// Omitting the canonical list here would publish a false deletion.
@@ -3006,6 +3012,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			if err := db.ReserveWrite(s); err != nil {
 				return err
 			}
+			binding.RestoreParents = nil
+			binding.HiddenClean = nil
 			binding.LastError = errTaskTraceMembershipRemoved.Error()
 			binding.Conflicts = nil
 			binding.ConflictVersions = nil
@@ -3040,6 +3048,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := taskTraceTeamPruneMissingTaskMappings(s, binding); err != nil {
 		return err
 	}
+	defer func() { binding.incomingParents = nil }()
 	snapshots, err := taskTraceTeamPrepareRestores(s, a, binding, &manifest, actor, binding.writerDevice(state.DeviceID))
 	if err != nil {
 		return fmt.Errorf("prepare restored collaboration data: %w", err)
@@ -3179,7 +3188,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if taskTraceCommitLocations(&manifest, &beforeProtection, moves, retainPending, resolutions, observedSnapshots) {
 		manifestBaseChanged = true
 	}
-	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, &manifest, snapshots)
+	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, &manifest, snapshots, actor)
 	if err != nil {
 		return err
 	}
@@ -3197,6 +3206,11 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := taskTraceTeamApplyVisibility(s, a, state, binding, &manifest, actor, hidden); err != nil {
 		return err
 	}
+	if len(binding.RestoreParents) != 0 {
+		if err := taskTraceTeamRestoreProjects(s, a, binding); err != nil {
+			return err
+		}
+	}
 	for node := range taskTraceTeamUnreadable(&manifest, actor, snapshots) {
 		excluded[node] = true
 	}
@@ -3206,6 +3220,13 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	deferredNodes, err := taskTraceTeamCreateMissingTasks(s, a, binding, snapshots, excluded)
 	if err != nil {
 		return fmt.Errorf("import shared tasks: %w", err)
+	}
+	for node, parent := range binding.incomingParents {
+		if id, target := binding.NodeTasks[node], binding.NodeTasks[parent]; id > 0 && target > 0 && !excluded[node] && !excluded[parent] {
+			if err := taskTraceTeamSetSharedParent(s, id, target); err != nil {
+				return err
+			}
+		}
 	}
 	if restoredRoot := binding.NodeTasks[manifest.RootNode]; restoredRoot != 0 {
 		binding.RootTaskID = restoredRoot
@@ -3853,7 +3874,7 @@ func taskTracePrepareImportedTree(s *xorm.Session, a web.Auth, binding *TaskTrac
 	if len(snapshots) == 0 {
 		return errors.New("the shared task has no data")
 	}
-	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, manifest, snapshots)
+	snapshots, err = taskTraceTeamApplyTaskStates(s, a, binding, manifest, snapshots, actor)
 	if err != nil {
 		return err
 	}

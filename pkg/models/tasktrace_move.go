@@ -399,9 +399,13 @@ func (m *TaskTraceMove) moveSubtreeToProject(s *xorm.Session, a web.Auth) error 
 			return ErrTaskTraceMoveInvalid{"The subtree changed during the move. Refresh and try again."}
 		}
 	}
+	return m.moveProjectRows(s, a, m.subtree)
+}
+
+func (m *TaskTraceMove) moveProjectRows(s *xorm.Session, a web.Auth, tasks []*Task) error {
 	moving := []*Task{}
 	projects := map[int64]bool{m.ProjectID: true}
-	for _, task := range m.subtree {
+	for _, task := range tasks {
 		if task.ProjectID == m.ProjectID {
 			continue
 		}

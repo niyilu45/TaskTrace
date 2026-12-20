@@ -237,10 +237,17 @@ func (orders taskTraceOrderChanges) merge(s *xorm.Session, manifest *TaskTraceTe
 		hash := taskTraceTeamVersion(id)
 		g.keys[hash[:24]], g.keys[hash[:19]] = id, id
 	}
+	_, before := taskTraceTeamOutstandingItems(baseline)
+	_, after := taskTraceTeamOutstandingItems(current)
+	crossed := taskTraceOrderCrossings(before, after)
+	dragged := make(map[string]bool, len(receipts))
 	for _, row := range receipts {
 		id := g.item(row)
-		if id != "" {
-			deferred := row.Generation[16] == 'a' || row.Generation[16] == 'b'
+		deferred := row.Generation[16] == 'a' || row.Generation[16] == 'b'
+		// After a permission loss the local list already shows the shared
+		// order. Only a fresh receipt can be retired as a canceled drag.
+		moved, known := crossed[id]
+		if id != "" && (deferred || !known || moved) {
 			if deferred {
 				g.parked = append(g.parked, row)
 			}
@@ -251,19 +258,21 @@ func (orders taskTraceOrderChanges) merge(s *xorm.Session, manifest *TaskTraceTe
 				}
 				continue
 			}
+			// Parked drags use their recorded anchor in reconcile.
+			if !deferred {
+				dragged[id] = true
+			}
 		}
 		if err := taskTraceDropRemovalCheckpoint(s, row.ID); err != nil {
 			return nil, false, err
 		}
 	}
-	_, before := taskTraceTeamOutstandingItems(baseline)
-	_, after := taskTraceTeamOutstandingItems(current)
 	if canWrite {
 		visible := after
 		if len(g.held) > 0 {
 			visible = slices.DeleteFunc(slices.Clone(after), func(id string) bool { return g.held[id] })
 		}
-		shared = taskTraceApplyOrderChanges(shared, before, visible)
+		shared = taskTraceApplyOrderChanges(shared, before, visible, dragged)
 	}
 	if len(g.fresh)+len(g.parked) > 0 {
 		if err := g.reconcile(s, manifest, node, actor, items, shared, before, after); err != nil {

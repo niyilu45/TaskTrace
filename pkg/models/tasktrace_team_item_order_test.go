@@ -39,7 +39,7 @@ func TestTaskTraceApplyOrderChanges(t *testing.T) {
 		{"badc", "abcd", "abcd", "badc"},
 		{"abcd", "", "bcda", "abcd"},
 	} {
-		got := taskTraceApplyOrderChanges(ids(tc.shared), ids(tc.before), ids(tc.after))
+		got := taskTraceApplyOrderChanges(ids(tc.shared), ids(tc.before), ids(tc.after), nil)
 		require.Equal(t, ids(tc.want), got, "%+v", tc)
 	}
 }
@@ -60,13 +60,57 @@ func TestTaskTraceAdjacentOrderChanges(t *testing.T) {
 						left := move(original, a, b)
 						right := move(original, c, d)
 						want := move(left, c, d)
-						require.Equal(t, want, taskTraceApplyOrderChanges(left, original, right))
-						require.Equal(t, want, taskTraceApplyOrderChanges(right, original, left))
+						require.Equal(t, want, taskTraceApplyOrderChanges(left, original, right, nil))
+						require.Equal(t, want, taskTraceApplyOrderChanges(right, original, left, nil))
 					}
 				}
 			}
 		}
 	}
+}
+
+func TestTaskTraceRecordedOrderChanges(t *testing.T) {
+	// Independent drags may cross the same rows or land on opposite
+	// sides of one anchor. Publishing them in either order must agree.
+	original := strings.Split("abcdef", "")
+	type drag struct {
+		row, anchor string
+		after       bool
+		order       []string
+	}
+	var moves []drag
+	for i, row := range original {
+		for j, anchor := range original {
+			if i != j {
+				order := taskTraceResumeOrder(slices.Clone(original), row, anchor, i < j)
+				moves = append(moves, drag{row, anchor, i < j, order})
+			}
+		}
+	}
+	for _, a := range moves {
+		for _, b := range moves {
+			if a.row == b.row || a.anchor == b.row || b.anchor == a.row || (a.anchor == b.anchor && a.after == b.after) {
+				continue
+			}
+			want := taskTraceResumeOrder(slices.Clone(a.order), b.row, b.anchor, b.after)
+			left := taskTraceApplyOrderChanges(a.order, original, b.order, map[string]bool{b.row: true})
+			right := taskTraceApplyOrderChanges(b.order, original, a.order, map[string]bool{a.row: true})
+			require.Equal(t, want, left, "%+v then %+v", a, b)
+			require.Equal(t, want, right, "%+v then %+v", b, a)
+		}
+	}
+
+	// A crossed B, B crossed A back, and D was then moved independently.
+	// The obsolete drag of A must not undo a peer inserting F before B.
+	after := strings.Split("abdcef", "")
+	crossed := taskTraceOrderCrossings(original, after)
+	require.False(t, crossed["a"])
+	require.True(t, crossed["d"])
+	got := taskTraceApplyOrderChanges(strings.Split("afbcde", ""), original, after, map[string]bool{"a": crossed["a"], "d": crossed["d"]})
+	require.Equal(t, "afbdce", strings.Join(got, ""))
+	all := map[string]bool{"a": true, "b": true, "c": true, "d": true, "e": true, "f": true}
+	got = taskTraceApplyOrderChanges(original, original, strings.Split("fedcba", ""), all)
+	require.Equal(t, "fedcba", strings.Join(got, ""))
 }
 
 func TestTaskTraceOrderAnchor(t *testing.T) {
@@ -89,6 +133,12 @@ func TestTaskTraceUndoReorderWithOtherChanges(t *testing.T) {
 	list := func(s string) taskTraceUndoList { return taskTraceUndoList{order: strings.Split(s, "")} }
 	for _, tc := range []struct{ id, before, saved, current, want string }{
 		{"b", "abcd", "bacd", "badc", "abdc"},
+		{"d", "abcdef", "abdcef", "afbdce", "afbcde"},
+		{"c", "abcdef", "abdcef", "afbdce", "afbcde"},
+		{"c", "abcdef", "acbdef", "eacbdf", "eabcdf"},
+		{"b", "abcdef", "bacdef", "fbacde", ""},
+		{"d", "abcdef", "abdcef", "afbdcex", "afbcdex"},
+		{"d", "abcdef", "abdcef", "abfdce", ""},
 		{"a", "abcd", "bacd", "badc", "abdc"},
 		{"b", "abcde", "acdeb", "acexb", "abcex"},
 		{"d", "abcd", "dabc", "dxbc", "xbcd"},

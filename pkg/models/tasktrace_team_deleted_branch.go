@@ -36,7 +36,11 @@ func taskTraceTeamPrepareRestores(s *xorm.Session, a web.Auth, binding *TaskTrac
 			break
 		}
 	}
-	if !pending {
+	recipient := !taskTraceTeamMembersEqual(manifest.Owner, actor)
+	if !recipient {
+		binding.RestoreParents = nil
+	}
+	if !pending && (!recipient || len(binding.NodeTasks) < 2) {
 		return nil, nil
 	}
 	snapshots, err := taskTraceTeamReadSnapshots(binding)
@@ -53,11 +57,16 @@ func taskTraceTeamPrepareRestores(s *xorm.Session, a web.Auth, binding *TaskTrac
 			restores[node] = state
 		}
 	}
-	if err := taskTraceTeamApplyStateRows(s, a, binding, restores); err != nil {
+	if err := taskTraceTeamApplyStateRows(s, a, binding, restores, false); err != nil {
 		return nil, err
 	}
 	for node, state := range restores {
 		binding.TaskStates[node] = state
+	}
+	if recipient {
+		if err := taskTraceTeamReceiveParents(s, binding, manifest, actor, snapshots, states); err != nil {
+			return nil, err
+		}
 	}
 	return snapshots, nil
 }
@@ -87,6 +96,9 @@ func taskTraceTeamSuspendedBranches(s *xorm.Session, binding *TaskTraceTeamBindi
 	}
 	for i := 0; i < len(queue); i++ {
 		for _, child := range children[queue[i]] {
+			if binding.incomingParents[child] != "" {
+				continue // the owner's live branch moved before this deletion
+			}
 			if !suspended[child] {
 				suspended[child] = true
 				queue = append(queue, child)

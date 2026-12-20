@@ -62,11 +62,28 @@ func (snap *taskTraceUndoCapture) restoreItemOrder(current taskTraceUndoState) e
 	return nil
 }
 
+// A row outside the drag may have moved from one side of the interval
+// to the other. Undo is still local if the entire crossed block and both
+// of its immediate boundaries (including list edges) remain intact.
+func taskTraceIntactOrderInterval(saved, live []string, last, to, from int) bool {
+	first, end := min(last, to), max(last, to)+1
+	start := max(0, first-1)
+	stop := min(len(saved), end+1)
+	offset := from - last
+	if start+offset < 0 || stop+offset > len(live) {
+		return false
+	}
+	if (first == 0 && offset != 0) || (end == len(saved) && stop+offset != len(live)) {
+		return false
+	}
+	return slices.Equal(saved[start:stop], live[start+offset:stop+offset])
+}
+
 func (list *taskTraceUndoList) undoReorder(id string, original, saved taskTraceUndoList) error {
 	from := slices.Index(list.order, id)
 	to := slices.Index(original.order, id)
 	last := slices.Index(saved.order, id)
-	if from < 0 || to < 0 || last < 0 {
+	if from < 0 || to < 0 || last < 0 || last == to || len(saved.order) != len(original.order) {
 		return taskTraceUndoConflict()
 	}
 	// A later drag across a surviving neighbor may have superseded this one.
@@ -77,14 +94,14 @@ func (list *taskTraceUndoList) undoReorder(id string, original, saved taskTraceU
 	}
 	for i, key := range saved.order {
 		if pos, ok := positions[key]; ok && (pos < from) != (i < last) {
-			return taskTraceUndoConflict()
+			if !taskTraceIntactOrderInterval(saved.order, list.order, last, to, from) {
+				return taskTraceUndoConflict()
+			}
+			break
 		}
 	}
 	// Undo only the interval crossed by this drag. Anchoring to an unrelated
 	// row just outside the interval would also undo part of a neighbor's move.
-	if last == to || len(saved.order) != len(original.order) {
-		return taskTraceUndoConflict()
-	}
 	target := -1
 	if last < to {
 		for _, key := range original.order[last:to] {

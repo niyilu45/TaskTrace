@@ -24,6 +24,34 @@ import (
 	"xorm.io/xorm"
 )
 
+func TestTaskTraceIncomingBranch(t *testing.T) {
+	manifest := &TaskTraceTeamManifest{
+		Owner: "alice", RootNode: "root", Members: []string{"alice", "bob"},
+		Permissions: map[string][]TaskTraceTeamMemberPermission{},
+	}
+	parents := map[string]string{"leaf": "new", "new": "root", "root": ""}
+	states := map[string]TaskTraceTeamTaskState{"old": {Deleted: true}}
+	visible := func() bool { return taskTraceIncomingBranch("leaf", parents, states, manifest, "bob") }
+
+	require.True(t, visible())
+	manifest.Permissions["new"] = []TaskTraceTeamMemberPermission{{Username: "bob"}}
+	require.False(t, visible())
+	manifest.Permissions["new"][0].Read = true
+	require.True(t, visible())
+	parents["new"] = "missing"
+	require.False(t, visible())
+	parents["new"] = "old"
+	parents["old"] = "root"
+	require.False(t, visible())
+	parents["new"] = "leaf"
+	require.False(t, visible())
+	parents["new"] = "p1"
+	parents["p1"], parents["p2"] = "p2", "root"
+	require.True(t, visible())
+	parents["p2"], parents["p3"] = "p3", "root"
+	require.False(t, visible())
+}
+
 func TestTaskTraceTeamMovedSubtaskPermissionInheritance(t *testing.T) {
 	peers := taskTraceLifecyclePeers(t)
 	member := peers[1]

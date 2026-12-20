@@ -88,7 +88,7 @@ func taskTraceTeamTaskStatesFromSnapshots(binding *TaskTraceTeamBinding, manifes
 	return states
 }
 
-func taskTraceTeamApplyStateRows(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, states map[string]TaskTraceTeamTaskState) error {
+func taskTraceTeamApplyStateRows(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, states map[string]TaskTraceTeamTaskState, recipient bool) error {
 	for node, state := range states {
 		id := binding.NodeTasks[node]
 		if id == 0 {
@@ -110,6 +110,11 @@ func taskTraceTeamApplyStateRows(s *xorm.Session, a web.Auth, binding *TaskTrace
 		}
 		var deletedAt any
 		if state.Deleted {
+			if recipient {
+				if err := binding.rememberRestoreParent(s, node, &task); err != nil {
+					return err
+				}
+			}
 			deletedAt = state.Updated
 			if state.Updated.IsZero() {
 				deletedAt = time.Now().UTC()
@@ -131,9 +136,10 @@ func taskTraceTeamApplyStateRows(s *xorm.Session, a web.Auth, binding *TaskTrace
 	return nil
 }
 
-func taskTraceTeamApplyTaskStates(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot) ([]TaskTraceTeamSnapshot, error) {
+func taskTraceTeamApplyTaskStates(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot, actor string) ([]TaskTraceTeamSnapshot, error) {
 	states := taskTraceTeamTaskStatesFromSnapshots(binding, manifest, snapshots)
-	if err := taskTraceTeamApplyStateRows(s, a, binding, states); err != nil {
+	recipient := !taskTraceTeamMembersEqual(manifest.Owner, actor)
+	if err := taskTraceTeamApplyStateRows(s, a, binding, states, recipient); err != nil {
 		return nil, err
 	}
 	binding.TaskStates = states

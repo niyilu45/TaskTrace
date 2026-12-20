@@ -256,3 +256,79 @@ func TestTaskTraceNotePictureReviewKeepsIndependentChanges(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskTraceTeamNoteParagraphEdits(t *testing.T) {
+	image := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c := image("a"), image("b"), image("c")
+	for _, boundary := range []string{"</p><p>", "<br/>"} {
+		note := func(first, last string) string { return "<p>" + first + boundary + last + "</p>" }
+		before := note("Memo"+a, "Tail")
+		for _, pictures := range []string{"", b, a + b} {
+			caption := taskTraceParagraphEdit{before, note("New"+a, "Tail")}
+			photo := taskTraceParagraphEdit{before, note("Memo"+pictures, "Footer")}
+			for _, edits := range [][]taskTraceParagraphEdit{{caption, photo}, {photo, caption}} {
+				for _, tc := range []struct {
+					shared  string
+					pending []taskTraceParagraphEdit
+				}{{before, edits}, {edits[0].after, edits[1:]}} {
+					plan, ok := taskTracePlanItemNote(tc.shared, tc.pending)
+					require.True(t, ok && !plan.disputed)
+					require.Equal(t, note("New"+pictures, "Footer"), plan.base)
+				}
+			}
+		}
+
+		// Only the replacement is disputed. Project both independent edits
+		// onto the published option and the other writer's replacement.
+		left, right := note("Memo"+b, "Tail"), note("Memo"+c, "Tail")
+		extra := note("New"+a, "Footer")
+		plan, ok := taskTracePlanItemNote(left, []taskTraceParagraphEdit{{before, right}, {before, extra}})
+		require.True(t, ok && plan.disputed && plan.sharedChoice)
+		require.Equal(t, note("New"+b, "Footer"), plan.base)
+		require.Equal(t, []string{note("New"+c, "Footer"), plan.base}, plan.choices)
+		// Descriptions have their own merge rules and must not inherit the note refinement.
+		plan, ok = taskTracePlanParagraphs(left, []taskTraceParagraphEdit{{before, extra}})
+		require.True(t, ok && plan.disputed)
+	}
+	for _, tc := range []struct{ original, left, right string }{
+		{"Memo", "Left", "Right"},
+		{"First<br/>Second", "First<br/>New<br/>Second", "First<br/>Updated"},
+		{"First<br/>Second", "Second<br/>First", "First<br/>Updated"},
+		{"Same<br/>Same", "New<br/>Same", "Same<br/>Updated"},
+		{"<b>First<br/>Second</b>", "<b>New<br/>Second</b>", "<b>First<br/>Updated</b>"},
+	} {
+		wrap := func(line string) string { return "<p>Heading</p><p>" + line + "</p>" }
+		plan, ok := taskTracePlanItemNote(wrap(tc.left), []taskTraceParagraphEdit{{wrap(tc.original), wrap(tc.right)}})
+		require.False(t, ok && !plan.disputed, "ambiguous note merged: %s", tc.original)
+	}
+}
+
+func TestTaskTraceTeamNotePublishedAppend(t *testing.T) {
+	image := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c, old := image("a"), image("b"), image("c"), image("d")
+	note := func(images string) string { return "<p>Heading</p><p>Memo" + images + "<br/>Tail</p>" }
+	event := func(id, after string) TaskTraceTeamComment {
+		return TaskTraceTeamComment{ID: id, Body: `<p data-tasktrace-comment-type="item-activity" data-item-id="entry"></p>` +
+			`<section data-tasktrace-review-change="1"><div data-review-field="before">` + note(old) +
+			`</div><div data-review-field="after">` + note(after) + `</div></section>`}
+	}
+	for _, tc := range []struct{ name, addition, live, want string }{
+		{"append", old + c, a + c, b + c},
+		{"removed", old + c, a, b},
+		{"another replacement", c, a + c, b},
+		{"reordered", old + c, c + a, b},
+		{"unproven", old + c, a + image("e"), b},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := taskTraceParagraphPlan{disputed: true, base: note(tc.live), choices: []string{note(b)}}
+			task := TaskTraceTeamTask{NodeID: "root", Comments: []TaskTraceTeamComment{event("1", a), event("2", tc.addition)}}
+			snapshots := []TaskTraceTeamSnapshot{{Tasks: []TaskTraceTeamTask{task}}}
+			taskTraceKeepPublishedPictures(&plan, snapshots, "root", "outstanding:entry", []taskTraceParagraphEdit{{note(old), note(b)}})
+			require.Equal(t, []string{note(tc.want)}, plan.choices)
+		})
+	}
+}

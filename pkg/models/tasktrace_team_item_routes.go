@@ -49,6 +49,41 @@ func (r taskTraceItemRoute) shiftBase(bases map[string]TaskTraceTeamBase) {
 	bases[r.From], bases[r.To] = old, next
 }
 
+func (r *taskTraceItemRoute) prepareSource(manifest *TaskTraceTeamManifest, local *TaskTraceTeamSnapshot, origin string) bool {
+	source := manifest.Base[r.From]
+	original := taskTraceTeamBaseValue(source, r.field())
+	if original == "" {
+		if manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, r.From, r.Item)] != "removed" {
+			return false
+		}
+		original = taskTraceTeamBaseValue(local.Base[origin], r.field())
+		if original == "" {
+			return false
+		}
+		for _, prior := range manifest.ItemRoutes {
+			if prior.To != r.From || prior.Item != r.Item {
+				continue
+			}
+			// Deletion at a prior destination competes with edits from all
+			// earlier locations. Keep that choice at the latest task even
+			// when another drag arrives before the review is resolved.
+			if taskTraceTeamBaseValue(manifest.Base[r.To], r.field()) != "" {
+				return false
+			}
+			manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, r.To, r.Item)] = "removed"
+			return true
+		}
+		// A delete at the original location can arrive before the move.
+		// The mover still has the exact source baseline.
+		old := taskTraceTeamTaskMap(*local)[r.From]
+		original = taskTraceTeamCanonicalAttachmentPaths(original, old.Attachments)
+		taskTraceTeamSetBaseValue(&source, r.field(), original)
+		manifest.Base[r.From] = source
+	}
+	r.Original = taskTraceTeamVersion(taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, r.field(), original))
+	return true
+}
+
 // Serialize location changes under the share lock. Moving from a stale
 // source redirects earlier writers too, without forking their content.
 // Flatten chains so moving back never builds a cycle.
@@ -58,7 +93,8 @@ func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, local *TaskTraceT
 		if pending[m.from] || pending[m.to] || m.from == m.to || m.deleted {
 			continue
 		}
-		key := taskTraceTeamPermissionKey(m.from, m.id)
+		origin := m.from
+		key := taskTraceTeamPermissionKey(origin, m.id)
 		if prior, ok := manifest.ItemRoutes[key]; ok {
 			if prior.To == m.to {
 				continue
@@ -72,25 +108,9 @@ func taskTraceCommitLocations(manifest *TaskTraceTeamManifest, local *TaskTraceT
 		if r.acceptDecision(manifest, local, decisions, observed) {
 			changed = true
 		}
-		source := manifest.Base[r.From]
-		original := taskTraceTeamBaseValue(source, r.field())
-		if original == "" {
-			// A concurrent delete may arrive before this device publishes its
-			// move. The source is then absent, but offline editors still have
-			// that exact baseline. Redirect their edits to the one surviving row.
-			if manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, r.From, r.Item)] != "removed" {
-				continue
-			}
-			original = taskTraceTeamBaseValue(local.Base[r.From], r.field())
-			if original == "" {
-				continue
-			}
-			old := taskTraceTeamTaskMap(*local)[r.From]
-			original = taskTraceTeamCanonicalAttachmentPaths(original, old.Attachments)
-			taskTraceTeamSetBaseValue(&source, r.field(), original)
-			manifest.Base[r.From] = source
+		if !r.prepareSource(manifest, local, origin) {
+			continue
 		}
-		r.Original = taskTraceTeamVersion(taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, r.field(), original))
 		if manifest.ItemRoutes == nil {
 			manifest.ItemRoutes = map[string]taskTraceItemRoute{}
 		}
@@ -336,10 +356,10 @@ func taskTraceMergeItemOrder(shared []string, current, previous string) []string
 	}
 	_, after := taskTraceTeamOutstandingItems(current)
 	_, before := taskTraceTeamOutstandingItems(previous)
-	return taskTraceApplyOrderChanges(shared, before, after)
+	return taskTraceApplyOrderChanges(shared, before, after, nil)
 }
 
-func taskTraceApplyOrderChanges(shared, before, after []string) []string {
+func taskTraceApplyOrderChanges(shared, before, after []string, dragged map[string]bool) []string {
 	if len(before) == 0 || slices.Equal(before, after) || slices.Equal(shared, after) {
 		return shared
 	}
@@ -372,23 +392,49 @@ func taskTraceApplyOrderChanges(shared, before, after []string) []string {
 			continue
 		}
 		if pos < last {
-			return taskTraceReorderVisible(shared, requested, index, visible)
+			return taskTraceReorderVisible(shared, requested, index, visible, dragged)
 		}
 		last = pos
 	}
 	return shared
 }
 
+// A swap alone cannot say which neighbor moved. Keep explicit drag
+// receipts only for rows that still cross another surviving row. Two
+// local drags can cancel, leaving a stale receipt for the first one.
+func taskTraceOrderCrossings(before, after []string) map[string]bool {
+	index := make(map[string]int, len(before))
+	for i, id := range before {
+		index[id] = i + 1
+	}
+	crossed := make(map[string]bool, len(after))
+	high, low := 0, len(before)+1
+	for _, id := range after {
+		if pos := index[id]; pos != 0 {
+			crossed[id] = pos < high
+			high = max(high, pos)
+		}
+	}
+	for i := len(after) - 1; i >= 0; i-- {
+		id := after[i]
+		if pos := index[id]; pos != 0 {
+			crossed[id] = crossed[id] || pos > low
+			low = min(low, pos)
+		}
+	}
+	return crossed
+}
+
 // Stable rows form a longest increasing subsequence of original positions.
 // Reinsert moved blocks next to the rows they crossed while keeping all
 // stable rows in the order already published by the other writers.
-func taskTraceReorderVisible(shared, requested []string, index map[string]int, visible map[string]bool) []string {
+func taskTraceReorderVisible(shared, requested []string, index map[string]int, visible, dragged map[string]bool) []string {
 	tails := make([]int, 0, len(requested))
 	ends := make([]int, 0, len(requested))
 	previous := make([]int, len(requested))
 	for i, id := range requested {
 		pos := index[id]
-		if pos == 0 {
+		if pos == 0 || dragged[id] {
 			continue
 		}
 		slot, _ := slices.BinarySearch(tails, pos)
@@ -404,6 +450,10 @@ func taskTraceReorderVisible(shared, requested []string, index map[string]int, v
 		}
 	}
 	if len(ends) == 0 {
+		if len(dragged) > 0 {
+			// All anchors moved. Fall back to the ordinary sequence comparison.
+			return taskTraceReorderVisible(shared, requested, index, visible, nil)
+		}
 		return shared
 	}
 	// A downwards drag belongs after the last row it crossed. Tying it to

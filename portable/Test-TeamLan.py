@@ -3695,6 +3695,434 @@ def verify_item_order(peer, expected):
     check(actual == list(expected), f"{peer.name}: expected {expected}, got {actual}")
 
 
+def test_interleaved_drags(server):
+    """An adjacent swap must identify which item crossed the stationary neighbor."""
+    for first, expected, undo in (("ac", "fbacde", False), ("ce", "afbdce", True), ("dc", "afbdce", True)):
+        for reverse in (False, True):
+            with clients(server, "bob", "carol") as peers:
+                owner, writer, reader = peers
+                owner.post(checklist(*(item(k, "item-" + k) for k in "abcdef")))
+                exchange(*peers)
+                reorder_item(owner, *first, undo=True)
+                step = owner.request("GET", "/tasktrace/undo")["id"]
+                reorder_item(writer, "f", "b")
+                reader.replace_list("item-c", "Independent edit")
+                if reverse:
+                    writer.sync()
+                    owner.stop()
+                    owner.start()
+                for peer in reversed(peers) if reverse else peers:
+                    peer.sync()
+                exchange(*peers)
+                for peer in peers:
+                    verify_item_order(peer, expected)
+                    check("Independent edit" in peer.current_list()["comment"], "drag lost another writer's edit")
+                # If the original block started at the edge, the new F before
+                # it makes the user's old position ambiguous. Never guess it.
+                owner.request("POST", "/tasktrace/undo", {"id": step}, status=201 if undo else 409)
+                exchange(*peers)
+                for peer in peers:
+                    verify_item_order(peer, "afbcde" if undo else expected)
+                    check("Independent edit" in peer.current_list()["comment"], "undo replaced another writer's edit")
+
+
+def test_canceled_drag_after_grant(server):
+    """A second drag can cancel the first even though it used a different row."""
+    for independent in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, other = peers
+            owner.post(checklist(*(item(k, "item-" + k) for k in "abcdef")))
+            exchange(*peers)
+            reorder_item(writer, "a", "c")
+            reorder_item(writer, "b", "c")
+            verify_item_order(writer, "abcdef")
+            if independent:
+                reorder_item(writer, "d", "c")
+            change_access(owner, writer, "root/outstanding/a", False)
+            reorder_item(other, "a", "")
+            other.sync()
+            writer.sync()
+            writer.stop()
+            owner.sync()
+            expected = "bdcefa" if independent else "bcdefa"
+            verify_item_order(owner, expected)
+            change_access(owner, writer, "root/outstanding/a", True)
+            writer.start()
+            exchange(*peers)
+            for peer in peers:
+                verify_item_order(peer, expected)
+
+
+def test_concurrent_move_after_destination_removal(server):
+    """A late second drag must not split edits across a deleted and a new destination."""
+    for edit_first, discard, again in ((False, False, False), (True, False, False), (True, True, True)):
+        with clients(server, "bob", "carol", "dave") as peers:
+            owner, mover, editor, limited = peers
+            owner.task("Other", owner.task_id)
+            original, extra = pixel((61, 51, 81)), pixel((62, 52, 82))
+            owner.post(checklist(item("entry", "Title", "Memo" + owner.upload(original)), item("keep", "Neighbor")))
+            owner.sync()
+            change_access(owner, limited, "root/outstanding/entry", False, readable=False)
+            exchange(*peers)
+            other, = set(owner.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+
+            transfer(owner, owner.task_id, node_id(owner, "child"))
+            owner.task_id = node_id(owner, "child")
+            owner.sync()
+            remove_item(owner, "entry")
+            owner.sync()
+            transfer(mover, mover.task_id, node_id(mover, other))
+            mover.task_id = node_id(mover, other)
+            mover.replace_list("Memo", "Changed" + mover.upload(extra))
+            stamp = "2026-12-18T11:11:11Z"
+            editor.replace_list('data-id="entry"', f'data-id="entry" data-done="true" data-completed-at="{stamp}"')
+            entry, = task_entries(editor, editor.task_id)
+            editor.replace_list(entry, entry.replace('data-progress="0"', 'data-progress="65"'))
+            first, second = (editor, mover) if edit_first else (mover, editor)
+            first.sync(conflicts=1)
+            second.sync(conflicts=1)
+            destination = other
+            if again:
+                # A further drag during review must not implicitly choose to keep the item.
+                destination = "root"
+                transfer(mover, mover.task_id, node_id(mover, destination))
+                mover.sync(conflicts=1)
+            limited.sync()
+            conflict, = owner.sync(conflicts=1)["conflicts"]
+            values = [opt["value"] for opt in conflict["options"]]
+            check(conflict["node_id"] == destination and len(values) == 2 and "" in values,
+                  "expected deletion vs one combined item at the last destination")
+            kept, = [value for value in values if value]
+            expected = ("Changed", stamp, 'data-done="true"', 'data-progress="65"')
+            check(all(v in kept for v in expected) and kept.count("<img") == 2, "incomplete review option")
+            resolve_choice(owner, conflict, "" if discard else kept)
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    for node in {"root", "child", other} - {destination}:
+                        check(not task_entries(peer, node_id(peer, node)), "retired copy returned")
+                    peer.task_id = node_id(peer, "root")
+                    check("Neighbor" in peer.current_list()["comment"], "unrelated row lost")
+                    target = node_id(peer, destination)
+                    rows = task_entries(peer, target)
+                    if peer is limited:
+                        check(not peer.request("GET", f"/tasks/{target}").get("attachments"), "private photo exposed")
+                    if discard or peer is limited:
+                        check(not rows, "deleted or hidden item became visible")
+                        continue
+                    row, = rows
+                    check(all(v in row for v in expected), f"{peer.name}: missing independent updates")
+                    paths = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", row)
+                    check(len(paths) == 2 and all(p.startswith(f"/tasks/{target}/") for p in paths) and
+                          {peer.request("GET", p) for p in paths} == {original, extra}, "moved photos lost or misrouted")
+
+
+def test_multiline_note_edits(server):
+    """A late independent picture or caption must survive either choice and the next sync."""
+    pictures = {key: pixel((72, 23 + i * 31, 148)) for i, key in enumerate("ABC")}
+    hashes = {hashlib.sha256(data).hexdigest(): key for key, data in pictures.items()}
+    # Initial, Alice, Bob, Carol (during review), expected after selecting Bob.
+    cases = {
+        "inline": ("Draft@AEnd|Tail", "New@AEnd|Tail", "Draft@BEnd|Tail", "Draft@AFinal|Tail", "New@BFinal|Tail"),
+        "append": ("Draft|Tail", "New|Tail", "Draft@B|Tail", "Draft|Footer", "New@B|Footer"),
+        "remove": ("Draft@A|Tail", "New@A|Tail", "Draft|Tail", "Draft@A|Footer", "New|Footer"),
+        "lines": ("One~Two|Tail", "First~Two|Tail", "One~Second|Tail", "One~Two|Footer", "First~Second|Footer"),
+        "caption": ("Draft@A|Tail", "Left@A|Tail", "Right@A|Tail", "Draft@C|Footer", "Right@C|Footer"),
+        "photo": ("Draft@A~End|Tail", "Draft@C~End|Tail", "Draft@B~End|Tail", "New@A~Last|Tail", "New@B~Last|Tail"),
+    }
+
+    def draft(tags, index):
+        def render(key):
+            value = cases[key][index].replace("|", "</p><p>").replace("~", "<br/>")
+            return re.sub(r"@([ABC])", lambda match: tags[match[1]], value)
+        return checklist(*(item(key, key, render(key)) for key in cases))
+
+    def note(value):
+        body, = re.findall(r"<aside[^>]*><p>(.*?)</p></aside>", value, re.S)
+        return body.replace("</p><p>", "|").replace("<br/>", "~")
+
+    with clients(server, "bob", "carol", "eve") as peers:
+        owner, writer, late, reviewer = peers
+        owner.post(draft({"A": owner.upload(pictures["A"])}, 0))
+        exchange(*peers)
+        for index, peer in enumerate((owner, writer, late), 1):
+            html = peer.current_list()["comment"]
+            key = "CBC"[index - 1]
+            tags = {"A": re.search(r"<img\b[^>]*>", html)[0], key: peer.upload(pictures[key])}
+            peer.replace_list(html, draft(tags, index))
+            peer.sync(conflicts=0 if peer is owner else 2)
+            if peer is writer:
+                reviewer.sync(conflicts=2)
+
+        choices = []
+        for conflict in reviewer.sync(conflicts=2)["conflicts"]:
+            key = conflict["field"].removeprefix("outstanding:")
+            versions = {}
+            for option in conflict["options"]:
+                value = option["value"]
+                actual = re.sub(r'<img\b[^>]*src="tasktrace-team-attachment:([a-f0-9]{64})"[^>]*>',
+                                lambda match: "@" + hashes[match[1]], note(value))
+                versions[actual] = value
+            expected = cases[key][-1]
+            other = {"caption": "Left@C|Footer", "photo": "New@C~Last|Tail"}[key]
+            check(set(versions) == {expected, other}, f"{key}: lost independent edit during review: {list(versions)}")
+            choices.append(dict(conflict_id=conflict["id"], value=versions[expected]))
+        result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+        check(not result["conflicts"], "note review did not settle")
+        for cycle in range(2):
+            if cycle:
+                late.stop()
+                late.start()
+                owner.replace_list("First", "Followup")
+                writer.replace_list("Second", "Checked")
+            exchange(*reversed(peers))
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                for key, versions in cases.items():
+                    row, = re.findall(f'<li [^>]*data-id="{key}"[^>]*>(.*?)</li>', html, re.S)
+                    expected = "Followup~Checked|Footer" if cycle and key == "lines" else versions[-1]
+                    images = re.findall(r"<img\b[^>]*>", row)
+                    check(re.sub(r"<img\b[^>]*>", "@", note(row)) == re.sub(r"@[ABC]", "@", expected),
+                          f"{peer.name}: wrong text or image position in {key}")
+                    for tag, letter in zip(images, re.findall(r"@([ABC])", expected)):
+                        peer.check_image(tag, pictures[letter])
+
+
+def test_multiline_published_note_pictures(server):
+    """Keep a separately published append when an offline caption and picture arrive."""
+    pictures = {key: pixel((17, 40 + i * 21, 115)) for i, key in enumerate("ABCD")}
+    hashes = {hashlib.sha256(data).hexdigest(): key for key, data in pictures.items()}
+
+    def draft(first, replacement, caption="Memo"):
+        return checklist(item("first", "First", "Heading</p><p>" + caption + first + "<br/>Tail"),
+                         item("replace", "Replace", caption + replacement + "</p><p>Tail"))
+
+    with clients(server, "bob", "carol", "eve") as peers:
+        owner, writer, offline, reviewer = peers
+        owner.post(draft("", owner.upload(pictures["D"])))
+        exchange(*peers)
+        for peer, caption, key in ((owner, "Left", "A"), (offline, "Right", "B")):
+            tag = peer.upload(pictures[key])
+            peer.replace_list(peer.current_list()["comment"], draft(tag, tag, caption))
+        html = writer.current_list()["comment"]
+        old, = re.findall(r"<img\b[^>]*>", html)
+        extra = writer.upload(pictures["C"])
+        writer.replace_list(html, draft(extra, old + extra))
+        owner.sync()
+        writer.sync()
+        exchange(owner, writer, reviewer)
+        offline.sync(conflicts=2)
+        choices = []
+        for conflict in reviewer.sync(conflicts=2)["conflicts"]:
+            options = {}
+            for option in conflict["options"]:
+                keys = re.findall(r"tasktrace-team-attachment:([a-f0-9]{64})", option["value"])
+                options["".join(hashes[digest] for digest in keys)] = option["value"]
+            check(set(options) == {"AC", "BC"}, f"missing independent photo: {list(options)}")
+            choices.append(dict(conflict_id=conflict["id"], value=options["BC"]))
+        result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+        check(not result["conflicts"], "published picture conflict persisted")
+        exchange(*peers)
+        html = writer.current_list()["comment"]
+        tags = re.findall(r"<img\b[^>]*>", html)
+        check(len(tags) == 4 and html.count("Right") == 2, "lost selected captions or pictures")
+        writer.check_image(tags[1], pictures["C"])
+        writer.replace_list(tags[1], "")
+        for _ in range(2):
+            exchange(*reversed(peers))
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                tags = re.findall(r"<img\b[^>]*>", html)
+                check(len(tags) == 2 and html.count("Right") == 2, f"{peer.name}: removed picture restored")
+                for tag in tags:
+                    peer.check_image(tag, pictures["B"])
+
+
+def test_hidden_branch_after_restore(server):
+    """Undoing a parent deletion must not invent an unsent edit on a restricted copy."""
+    for edited in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, restricted = peers
+            leaf = owner.task("Leaf", node_id(owner, "child"))
+            owner.sync()
+            exchange(*peers)
+            node, = set(owner.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+            local = node_id(restricted, node)
+            if edited:
+                restricted.request("PATCH", f"/tasks/{local}", {"status": "hold"})
+            move_tree(owner, leaf, owner.task_id)
+            owner.request("DELETE", f"/tasks/{node_id(owner, 'child')}", undo=True)
+            undo = owner.request("GET", "/tasktrace/undo")["id"]
+            writer.request("PATCH", f"/tasks/{node_id(writer, node)}", {"title": "Updated leaf"})
+            change_access(owner, restricted, node, False, readable=False)
+            owner.sync()
+            writer.sync()
+            restricted.sync(pending=edited)
+            restricted.stop()
+            owner.request("POST", "/tasktrace/undo", {"id": undo})
+            owner.sync()
+            restricted.start()
+            for _ in range(2):
+                restricted.sync(pending=edited)
+                restricted.request("GET", f"/tasks/{local}", status=404)
+            change_access(owner, restricted, node, True)
+            exchange(*peers)
+            for peer in peers:
+                row = peer.request("GET", f"/tasks/{node_id(peer, node)}")
+                check(row["title"] == "Updated leaf", "remote change lost after grant")
+                check(row["status"] == ("hold" if edited else "to-do"), "wrong pending status after grant")
+                check(not peer.state["bindings"][0].get("hidden_clean"), "stale receipt after grant")
+
+
+def test_move_under_new_parent_before_removal(server):
+    """The owner's move and new parent may arrive in the same publication as a deletion."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, other = peers
+        leaf = owner.task("Leaf", node_id(owner, "child"))
+        exchange(*peers)
+        node, = set(owner.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+        ids = {peer: node_id(peer, node) for peer in peers}
+        target = owner.task("Just created", owner.task_id)
+        move_tree(owner, leaf, target)
+        owner.request("DELETE", f"/tasks/{node_id(owner, 'child')}", undo=True)
+        member.request("PATCH", f"/tasks/{ids[member]}", {"title": "Member update"})
+        other.request("PATCH", f"/tasks/{ids[other]}", {"description": "Second update"})
+        owner.sync()
+        member.sync()
+        row = member.request("GET", f"/tasks/{ids[member]}")
+        check(row["title"] == "Member update", "first sync hid the moved task")
+        other.sync()
+        row = other.request("GET", f"/tasks/{ids[other]}")
+        check(row["title"] == "Member update" and "Second update" in row["description"],
+              "updates were stranded before the new parent had a local id")
+        owner.sync()
+        member.stop()
+        member.start()
+        exchange(*peers)
+        for peer in peers:
+            row = peer.request("GET", f"/tasks/{ids[peer]}")
+            check(row["title"] == "Member update" and "Second update" in row["description"], "moved branch regressed")
+            check(len(peer.state["bindings"][0]["node_tasks"]) == 4, "moved task duplicated")
+            peer.request("GET", f"/tasks/{node_id(peer, 'child')}", status=404)
+
+
+def test_owner_move_before_parent_removal(server):
+    """A moved branch stays live after its former shared parent disappears."""
+    with clients(server, "bob", "carol", "dave") as peers:
+        owner, member, editor, restricted = peers
+        leaf = owner.task("Leaf", node_id(owner, "child"))
+        owner.sync()
+        exchange(*peers)
+        node, = set(owner.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+        original = {p: node_id(p, node) for p in peers}
+        project = member.request("POST", "/projects", {"title": "Personal project"})["id"]
+        private = member.request("POST", f"/projects/{project}/tasks", {"title": "My folder"})["id"]
+        move_tree(member, original[member], private, project=project)
+
+        move_tree(owner, leaf, owner.task_id)
+        owner.request("DELETE", f'/tasks/{node_id(owner, "child")}', undo=True)
+        undo = owner.request("GET", "/tasktrace/undo")["id"]
+        member.request("PATCH", f"/tasks/{original[member]}", {"title": "Updated leaf"})
+        editor.request("PATCH", f"/tasks/{original[editor]}", {"description": "Independent edit"})
+        change_access(owner, restricted, node, False, readable=False)
+        owner.sync()
+        for peer in peers[1:]:
+            peer.sync()
+            peer.request("GET", f'/tasks/{node_id(peer, "child")}', status=404)
+
+        exchange(*peers)
+        restricted.request("GET", f"/tasks/{original[restricted]}", status=404)
+        for peer in (owner, member, editor):
+            ids = peer.state["bindings"][0]["node_tasks"]
+            check(len(ids) == 3 and ids[node] == original[peer], "lost, duplicated or shared a private task")
+            expected = project if peer is member else peer.project
+            rows = peer.request("GET", f"/projects/{expected}/tasks?per_page=100")["items"]
+            row, = [row for row in rows if row["id"] == ids[node]]
+            check(row["title"] == "Updated leaf" and "Independent edit" in row["description"],
+                  f"{peer.name}: edits stranded under the old parent")
+            check(row["project_id"] == expected, "project changed")
+            if peer is member or peer is owner:
+                parents = [p["id"] for p in (row["related_tasks"] or {}).get("parenttask", [])]
+                check(parents == [private if peer is member else peer.task_id], "personal parent changed")
+
+        change_access(owner, restricted, node, True)
+        restricted.sync()
+        row = restricted.request("GET", f"/tasks/{original[restricted]}")
+        check(row["title"] == "Updated leaf" and "Independent edit" in row["description"], "stale after grant")
+        added = editor.task("Child of the moved task", original[editor])
+        editor.sync()
+        exchange(*peers)
+        owner.request("POST", "/tasktrace/undo", {"id": undo})
+        owner.sync()
+        exchange(*peers)
+        child, = set(editor.state["bindings"][0]["node_tasks"]) - {"root", "child", node}
+        check(node_id(editor, child) == added, "new child replaced")
+        for peer in peers:
+            row = peer.request("GET", f"/tasks/{node_id(peer, child)}")
+            parents = [p["id"] for p in (row["related_tasks"] or {}).get("parenttask", [])]
+            check(parents == [original[peer]] and row["title"] == "Child of the moved task",
+                  f"{peer.name}: new child attached to the wrong parent")
+            check(row["project_id"] == (project if peer is member else peer.project), "wrong local project")
+
+
+def test_restore_after_local_project_move(server):
+    """Restoring a deleted branch follows the recipient's current local parent."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, other = peers
+        branch = owner.task("Branch", node_id(owner, "child"))
+        leaf = owner.task("Leaf", branch)
+        independent = owner.task("Separate leaf", branch)
+        owner.sync()
+        exchange(*peers)
+        ids = owner.state["bindings"][0]["node_tasks"]
+        top, = [key for key, value in ids.items() if value == branch]
+        bottom, = [key for key, value in ids.items() if value == leaf]
+        independent_node, = [key for key, value in ids.items() if value == independent]
+        before = {p: p.state["bindings"][0]["node_tasks"] for p in peers}
+        separate = other.request("POST", "/projects", {"title": "Separate"})["id"]
+        move_tree(other, before[other][top], 0, project=separate)
+        filed = member.request("POST", "/projects", {"title": "Independently filed"})["id"]
+        member.request("PATCH", f"/tasks/{before[member][independent_node]}", {"project_id": filed})
+        member.request("PATCH", f"/tasks/{before[member][bottom]}", {"description": "Saved offline"})
+        owner.request("DELETE", f"/tasks/{branch}", undo=True)
+        undo = owner.request("GET", "/tasktrace/undo")["id"]
+        for peer in peers:
+            peer.sync()
+            peer.request("GET", f"/tasks/{before[peer][bottom]}", status=404)
+        target = member.request("POST", "/projects", {"title": "Destination"})["id"]
+        move_tree(member, node_id(member, "child"), 0, project=target)
+        def positions(task):
+            with closing(sqlite3.connect(member.database.as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute("SELECT v.project_id, v.id, p.position FROM task_positions p "
+                                  "JOIN project_views v ON v.id = p.project_view_id "
+                                  "WHERE p.task_id = ? ORDER BY v.id", (task,)).fetchall()
+        member.sync()
+        parent_order = positions(node_id(member, "child"))
+        member.stop()
+        owner.request("POST", "/tasktrace/undo", {"id": undo})
+        owner.sync()
+        member.start()
+        exchange(*peers)
+        exchange(*peers)
+        check(parent_order and positions(node_id(member, "child")) == parent_order, "existing ordering changed")
+        check(member.request("GET", f"/tasks/{before[member][independent_node]}")["project_id"] == filed,
+              "an intentional cross-project link was overwritten")
+        for node in (top, bottom):
+            order = positions(before[member][node])
+            check(order and {row[0] for row in order} == {target}, "stale project view after restore")
+        for peer in peers:
+            check(peer.state["bindings"][0]["node_tasks"] == before[peer], "changed task identities")
+            expected = {owner: owner.project, member: target, other: separate}[peer]
+            for node, parent in ((top, "child"), (bottom, top)):
+                task = peer.request("GET", f"/tasks/{before[peer][node]}")
+                check(task["project_id"] == expected, f"{peer.name}: restored into wrong project")
+                parents = [p["id"] for p in (task["related_tasks"] or {}).get("parenttask", [])]
+                want = [] if peer is other and node == top else [before[peer][parent]]
+                check(parents == want, f"{peer.name}: incorrect local parent after restore")
+                if node == bottom:
+                    check("Saved offline" in task["description"], "offline change lost during project move")
+
+
 def test_adjacent_order_changes(server):
     """Moving the next row elsewhere must not drag either adjacent block along with it."""
     for first, anchor, second, other, expected, restored in (
@@ -8290,6 +8718,15 @@ def main():
         test_move_permissions,
         test_move_and_edit,
         test_concurrent_item_moves,
+        test_interleaved_drags,
+        test_canceled_drag_after_grant,
+        test_concurrent_move_after_destination_removal,
+        test_multiline_note_edits,
+        test_multiline_published_note_pictures,
+        test_hidden_branch_after_restore,
+        test_move_under_new_parent_before_removal,
+        test_owner_move_before_parent_removal,
+        test_restore_after_local_project_move,
         test_adjacent_order_changes,
         test_order_after_access_change,
         test_block_order_after_access_change,

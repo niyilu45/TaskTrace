@@ -22,17 +22,57 @@ import (
 	"golang.org/x/net/html"
 )
 
-// Try the normal paragraph merge first. A single note paragraph may contain
-// separate edits to a caption and to one or more groups of inline pictures.
+// Refine only overlapping paragraphs. A note may have independent edits
+// to a caption, an inline picture and the text in neighboring paragraphs.
 func taskTracePlanItemNote(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
-	plan, ok := taskTracePlanParagraphs(shared, changes)
-	if ok && !plan.disputed || len(changes) == 0 {
+	plan, ok := taskTracePlanBlocks(shared, changes, taskTracePlanNoteBlock)
+	if ok || len(changes) == 0 {
 		return plan, ok
 	}
-	if merged, safe := taskTraceMergeNotePictures(shared, changes); safe {
-		return merged, true
+	// A first gallery has no original paragraph to align against.
+	return taskTraceMergeNotePictures(shared, changes)
+}
+
+// A soft break is a boundary only if every version keeps the same number
+// of lines. Use the same alignment rules as complete paragraphs, so moved
+// lines stay together and duplicate lines still require review.
+func taskTracePlanNoteBlock(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
+	const br, boundary = "<br/>", "</p><p>"
+	breaks := strings.Count(shared, br)
+	if breaks == 0 {
+		return taskTraceMergeNotePictures(shared, changes)
 	}
-	return plan, ok
+	lines := func(block string) string {
+		if !strings.HasPrefix(block, "<p>") || !strings.HasSuffix(block, "</p>") || strings.Count(block, br) != breaks {
+			return ""
+		}
+		for _, line := range strings.Split(block[len("<p>"):len(block)-len("</p>")], br) {
+			if taskTraceNoteSlots("<p>"+line+"</p>") == nil {
+				return ""
+			}
+		}
+		return strings.ReplaceAll(block, br, boundary)
+	}
+	current := lines(shared)
+	if current == "" {
+		return taskTraceParagraphPlan{}, false
+	}
+	edits := make([]taskTraceParagraphEdit, len(changes))
+	for i, change := range changes {
+		edits[i] = taskTraceParagraphEdit{lines(change.before), lines(change.after)}
+		if edits[i].before == "" || edits[i].after == "" {
+			return taskTraceParagraphPlan{}, false
+		}
+	}
+	plan, ok := taskTracePlanBlocks(current, edits, taskTraceMergeNotePictures)
+	if !ok {
+		return taskTraceParagraphPlan{}, false
+	}
+	plan.base = strings.ReplaceAll(plan.base, boundary, br)
+	for i, choice := range plan.choices {
+		plan.choices[i] = strings.ReplaceAll(choice, boundary, br)
+	}
+	return plan, true
 }
 
 // Even slots contain plain text and odd slots contain contiguous images.
@@ -202,7 +242,7 @@ func taskTraceMergeNotePictures(shared string, changes []taskTraceParagraphEdit)
 		// A reviewer choosing between two replacements must keep an
 		// independent caption edit (and conversely) in every alternative.
 		parts := taskTraceParagraphLayout{aligned: layout}
-		plan.choices = parts.choices(result, disputed, changes)
+		plan.choices = parts.choices(result, disputed, changes, nil)
 		if plan.choices == nil {
 			return plan, false
 		}
@@ -368,10 +408,50 @@ func taskTraceNoteHistory(snapshots []TaskTraceTeamSnapshot, node, item string) 
 	return events
 }
 
+// Only consider a single picture line with unchanged surroundings. History
+// must match the entire old note, not just a caption that might occur twice.
+type taskTracePictureLine struct {
+	prefix, suffix string
+}
+
+func taskTraceFindPictureLine(body string) (taskTracePictureLine, bool) {
+	if !strings.HasPrefix(body, "<p>") || !strings.HasSuffix(body, "</p>") {
+		return taskTracePictureLine{}, false
+	}
+	inner := body[len("<p>") : len(body)-len("</p>")]
+	lines := strings.Split(strings.ReplaceAll(inner, "<br/>", "</p><p>"), "</p><p>")
+	var scope taskTracePictureLine
+	for _, line := range lines {
+		if taskTraceNoteSlots("<p>"+line+"</p>") == nil {
+			return taskTracePictureLine{}, false
+		}
+		if !strings.Contains(line, "<img ") {
+			continue
+		}
+		if scope.prefix != "" {
+			return taskTracePictureLine{}, false
+		}
+		scope.prefix, scope.suffix, _ = strings.Cut(body, line)
+	}
+	return scope, scope.prefix != ""
+}
+
+func (scope taskTracePictureLine) slots(value string) []string {
+	content, ok := strings.CutPrefix(value, scope.prefix)
+	if !ok {
+		return nil
+	}
+	content, ok = strings.CutSuffix(content, scope.suffix)
+	if !ok {
+		return nil
+	}
+	return taskTraceNoteSlots("<p>" + content + "</p>")
+}
+
 // Reconstruct an independent addition only when the originating edits
 // explain every published picture. Never copy HTML from history: the live
 // paragraph determines the pictures, their attributes and their order.
-func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before string, shared []string) (string, bool) {
+func (scope taskTracePictureLine) publishedPictures(events map[string]TaskTraceTeamComment, original string, before, shared []string) (string, bool) {
 	const (
 		separate = 1
 		paired   = 2
@@ -379,18 +459,19 @@ func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before s
 	sources := map[string]int{}
 	for _, event := range events {
 		added, fields, ok := taskTraceReviewSnapshot(event.Body)
-		if !ok || added || fields["before"] != "<p>"+before+"</p>" {
+		if !ok || added || fields["before"] != original {
 			continue
 		}
-		slots := taskTraceNoteSlots(fields["after"])
+		slots := scope.slots(fields["after"])
 		if !taskTraceSamePictureEdge(slots, shared) {
 			continue
 		}
 		var kind int
-		switch slots[0] + slots[2] {
-		case before:
+		caption := slots[0] + slots[2]
+		switch {
+		case caption == before[0]+before[2] && strings.HasPrefix(slots[1], before[1]):
 			kind = separate
-		case shared[0] + shared[2]:
+		case caption == shared[0]+shared[2]:
 			kind = paired
 		default:
 			continue
@@ -408,8 +489,16 @@ func taskTracePublishedPictures(events map[string]TaskTraceTeamComment, before s
 	for _, block := range blocks {
 		switch sources[taskTracePictureSource(block)] {
 		case separate:
+			// With a pre-existing image only a proven append to the
+			// original may follow the one-for-one replacement.
+			if before[1] != "" && !hasPair {
+				return "", false
+			}
 			extra.WriteString(block)
 		case paired:
+			if before[1] != "" && hasPair {
+				return "", false
+			}
 			hasPair = true
 		default:
 			return "", false // Unknown or reused in two different revisions.
@@ -426,10 +515,27 @@ func taskTraceKeepPublishedPictures(plan *taskTraceParagraphPlan, snapshots []Ta
 	if !plan.disputed || len(changes) == 0 || len(plan.choices) != len(changes) || !strings.Contains(plan.base, "<img ") {
 		return
 	}
-	shared := taskTraceNoteSlots(plan.base)
-	before := taskTraceNoteSlots(changes[0].before)
-	if len(shared) != 3 || len(before) != 1 || (shared[0] != "" && shared[2] != "") || shared[0]+shared[2] == before[0] {
+	scope, ok := taskTraceFindPictureLine(plan.base)
+	if !ok {
 		return
+	}
+	shared := scope.slots(plan.base)
+	before := scope.slots(changes[0].before)
+	if len(shared) != 3 || (shared[0] != "" && shared[2] != "") {
+		return
+	}
+	if len(before) == 1 {
+		if shared[0]+shared[2] == before[0] {
+			return
+		}
+		before = []string{before[0], "", ""}
+	} else {
+		if !taskTraceSamePictureEdge(before, shared) || strings.Count(shared[1], "<img ") < 2 {
+			return
+		}
+		if source := taskTracePictureSource(before[1]); source == "" || strings.Contains(shared[1], source) {
+			return
+		}
 	}
 	competingPictures := false
 	captionOnly := make([]bool, len(changes))
@@ -437,34 +543,37 @@ func taskTraceKeepPublishedPictures(plan *taskTraceParagraphPlan, snapshots []Ta
 		if change.before != changes[0].before {
 			return // No common original caption.
 		}
-		parts := taskTraceNoteSlots(change.after)
-		captionOnly[i] = len(parts) == 1
+		parts := scope.slots(change.after)
+		captionOnly[i] = before[1] == "" && len(parts) == 1
 		if taskTraceSamePictureEdge(parts, shared) && parts[1] != shared[1] {
 			caption := parts[0] + parts[2]
-			competingPictures = competingPictures || (caption != before[0] && caption != shared[0]+shared[2])
+			competingPictures = competingPictures || (caption != before[0]+before[2] && caption != shared[0]+shared[2])
 		}
 	}
 	if !competingPictures && strings.Count(plan.base, "<img ") < 2 {
 		return
 	}
 	events := taskTraceNoteHistory(snapshots, node, strings.TrimPrefix(field, "outstanding:"))
-	extra, known := taskTracePublishedPictures(events, before[0], shared)
+	extra, known := scope.publishedPictures(events, changes[0].before, before, shared)
 	if !known {
 		return
 	}
 	for i, choice := range plan.choices {
-		parts := taskTraceNoteSlots(choice)
+		parts := scope.slots(choice)
 		if !taskTraceSamePictureEdge(parts, shared) {
+			continue
+		}
+		if before[1] != "" && (taskTracePictureSource(parts[1]) == "" || parts[1] == before[1]) {
 			continue
 		}
 		// A late caption-only alternative must not silently inherit the
 		// picture bound to the published caption. Keep stand-alone additions.
 		if competingPictures && parts[1] == shared[1] && captionOnly[i] {
-			plan.choices[i] = "<p>" + parts[0] + extra + parts[2] + "</p>"
+			plan.choices[i] = scope.prefix + parts[0] + extra + parts[2] + scope.suffix
 			continue
 		}
 		if pictures, ok := taskTraceMergeGallery(parts[1], []taskTraceParagraphEdit{{after: extra}}); ok {
-			plan.choices[i] = "<p>" + parts[0] + pictures + parts[2] + "</p>"
+			plan.choices[i] = scope.prefix + parts[0] + pictures + parts[2] + scope.suffix
 		}
 	}
 }

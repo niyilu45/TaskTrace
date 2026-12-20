@@ -19,6 +19,7 @@ package models
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"code.vikunja.io/api/pkg/web"
 	"xorm.io/xorm"
@@ -41,6 +42,11 @@ func taskTraceTeamUnreadable(manifest *TaskTraceTeamManifest, actor string, snap
 }
 
 func taskTraceTeamApplyVisibility(s *xorm.Session, a web.Auth, state *taskTraceTeamState, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor string, hidden map[string]bool) error {
+	for node := range binding.HiddenClean {
+		if binding.NodeTasks[node] == 0 || taskTraceTeamCan(manifest, node, "", actor, false) {
+			delete(binding.HiddenClean, node)
+		}
+	}
 	binding.DeniedRead = map[string]bool{}
 	for key := range manifest.Permissions {
 		node, item, found := strings.Cut(key, taskTraceTeamOutstandingPermissionSeparator)
@@ -97,6 +103,15 @@ func taskTraceOtherReadableBinding(state *taskTraceTeamState, binding *TaskTrace
 	return false
 }
 
+// A deleted ancestor can temporarily remove a hidden task from our published
+// snapshot. Remember a local digest only after comparing with a known copy.
+// The digest controls only the warning, never visibility or publication.
+func taskTraceHiddenContentDigest(task TaskTraceTeamTask) string {
+	task.ParentNode = ""
+	task.Updated = time.Time{}
+	return taskTraceTeamSnapshotHash(TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{task}})
+}
+
 // Do not apply a filtered snapshot over a local save that was allowed when
 // written. Keep the last published row and its original three-way merge base
 // until access returns. Other tasks in the same share can still synchronize.
@@ -134,9 +149,20 @@ func taskTraceProtectPendingEdits(raw, filtered TaskTraceTeamSnapshot, previous 
 				continue
 			}
 		} else if taskTraceSamePublishedTask(task, allowed) {
+			if !visible && !taskTraceTeamCan(manifest, node, "", raw.Actor, false) {
+				if binding.HiddenClean == nil {
+					binding.HiddenClean = map[string]string{}
+				}
+				binding.HiddenClean[node] = taskTraceHiddenContentDigest(task)
+			}
 			continue
 		}
 		pending[node] = true
+		if !known && !visible && binding.DeniedRead[node] && !taskTraceTeamCan(manifest, node, "", raw.Actor, false) {
+			if digest := binding.HiddenClean[node]; digest != "" && digest == taskTraceHiddenContentDigest(task) {
+				continue
+			}
+		}
 		blocked = true
 	}
 	return blocked

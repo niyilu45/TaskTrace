@@ -219,6 +219,14 @@ func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *
 // Compare every writer to their own original and to the same published
 // state, independently of the order of the snapshots.
 func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
+	return taskTracePlanBlocks(shared, changes, nil)
+}
+
+type taskTraceBlockPlanner func(string, []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool)
+
+// Only callers that know the structure inside a paragraph can refine its
+// conflicts. Pass each writer's own original and keep their projected choices.
+func taskTracePlanBlocks(shared string, changes []taskTraceParagraphEdit, refine taskTraceBlockPlanner) (taskTraceParagraphPlan, bool) {
 	var plan taskTraceParagraphPlan
 	layout := taskTraceAlignParagraphs(shared, changes)
 	if layout == nil {
@@ -247,6 +255,7 @@ func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (t
 			proposed[i] = true
 		}
 	}
+	variants := map[int][]string{}
 	for i, conflict := range disputed {
 		if !conflict {
 			continue
@@ -262,6 +271,19 @@ func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (t
 				merged[i], disputed[i] = pictures, false
 				continue
 			}
+			if refine != nil {
+				edits := make([]taskTraceParagraphEdit, len(changes))
+				for j, change := range changes {
+					edits[j] = taskTraceParagraphEdit{layout.aligned[change.before][i], layout.aligned[change.after][i]}
+				}
+				if part, ok := refine(current[i], edits); ok {
+					merged[i], disputed[i], changedShared[i] = part.base, part.disputed, part.sharedChoice
+					if !part.disputed {
+						continue
+					}
+					variants[i] = part.choices
+				}
+			}
 		}
 		plan.disputed = true
 		plan.sharedChoice = plan.sharedChoice || changedShared[i]
@@ -271,7 +293,7 @@ func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (t
 		return taskTraceParagraphPlan{}, false
 	}
 	if plan.disputed {
-		plan.choices = layout.choices(merged, disputed, changes)
+		plan.choices = layout.choices(merged, disputed, changes, variants)
 		if plan.choices == nil {
 			return taskTraceParagraphPlan{}, false
 		}
@@ -280,13 +302,15 @@ func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (t
 }
 
 // Apply every independent edit to all choices, including the shared copy.
-func (layout *taskTraceParagraphLayout) choices(merged []string, disputed []bool, changes []taskTraceParagraphEdit) []string {
+func (layout *taskTraceParagraphLayout) choices(merged []string, disputed []bool, changes []taskTraceParagraphEdit, variants map[int][]string) []string {
 	choices := make([]string, len(changes))
 	for writer, change := range changes {
 		before, after := layout.aligned[change.before], layout.aligned[change.after]
 		choice := slices.Clone(merged)
 		for i, value := range after {
-			if disputed[i] && before[i] != value {
+			if options := variants[i]; options != nil {
+				choice[i] = options[writer]
+			} else if disputed[i] && before[i] != value {
 				choice[i] = value
 			}
 		}
