@@ -478,12 +478,23 @@ internal sealed partial class FloatingWindow {
         var values=Regex.Matches(style??"",@"(?:^|;)\s*(margin-left|padding-left|text-indent)\s*:\s*(-?\d+(?:\.\d+)?(?:px|pt|em|rem))\s*(?=;|$)",RegexOptions.IgnoreCase).Cast<Match>().Select(match=>match.Groups[1].Value.ToLowerInvariant()+":"+match.Groups[2].Value.ToLowerInvariant());
         string safe=String.Join(";",values);return safe==""?"":" style=\""+safe+"\"";
     }
+    static readonly Regex InlineImageData=new Regex(@"^data:image/(?<type>png|jpe?g|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$",RegexOptions.IgnoreCase);
     async Task<string> PrepareInlineEditorHtml(long taskId,string html,bool description,bool allowOtherTaskAttachments=false) {
         string safe=description?TaskDescriptionEditorHtml(html):ProgressSnapshotHtml(html??"",taskId);var output=new StringBuilder();int cursor=0;
-        foreach(Match image in Regex.Matches(safe,@"<img\b[^>]*>",RegexOptions.IgnoreCase)) {
+        foreach(Match image in EditorImageTag.Matches(safe)) {
             output.Append(safe.Substring(cursor,image.Index-cursor));cursor=image.Index+image.Length;
-            string source=ReferenceAttribute(image.Value,"data-src")??ReferenceAttribute(image.Value,"src")??"";
-            string retained=AttachmentPath(source);if(retained==null || (!allowOtherTaskAttachments && !Regex.IsMatch(retained,@"^/api/v2/tasks/"+taskId+@"/attachments/[1-9][0-9]*$")))continue;
+            string retained=null;
+            foreach(string source in EditorImageSources(image.Value)) {
+                retained=AttachmentPath(source);
+                if(retained!=null)break;
+                // A legacy note can contain an inline picture without a server ID.
+                // Keep it in place for the normal upload on the next note edit.
+                if(allowOtherTaskAttachments && InlineImageData.IsMatch(source)) {
+                    output.Append("<img src=\"").Append(WebUtility.HtmlEncode(source)).Append("\">");
+                    break;
+                }
+            }
+            if(retained==null || (!allowOtherTaskAttachments && !Regex.IsMatch(retained,@"^/api/v2/tasks/"+taskId+@"/attachments/[1-9][0-9]*$")))continue;
             try {
                 byte[] bytes=await DownloadImage(retained);
                 output.Append("<img src=\"data:image/png;base64,").Append(Convert.ToBase64String(bytes)).Append("\" data-tasktrace-src=\"").Append(WebUtility.HtmlEncode(retained.Replace("/api/v2/","/api/v1/"))).Append("\" alt=\"").Append(description?"任务描述图片":"进展图片").Append("\">");
@@ -508,14 +519,14 @@ internal sealed partial class FloatingWindow {
     async Task<string> PersistInlineEditorImages(long taskId,string html,bool description,Dictionary<string,long> uploaded=null) {
         html=await PersistInlineEditorFiles(taskId,html??"",uploaded);
         var output=new StringBuilder();int cursor=0;
-        foreach(Match image in Regex.Matches(html??"",@"<img\b[^>]*>",RegexOptions.IgnoreCase)) {
+        foreach(Match image in EditorImageTag.Matches(html??"")) {
             output.Append((html??"").Substring(cursor,image.Index-cursor));cursor=image.Index+image.Length;
             string retained=ReferenceAttribute(image.Value,"data-tasktrace-src")??"";
             if(Regex.IsMatch(retained,@"^/api/v[12]/tasks/"+taskId+@"/attachments/[1-9][0-9]*$")) {
                 output.Append("<img src=\"").Append(WebUtility.HtmlEncode(retained.Replace("/api/v2/","/api/v1/"))).Append("\" alt=\"").Append(description?"任务描述图片":"进展图片").Append("\">");continue;
             }
             string source=ReferenceAttribute(image.Value,"src")??"";
-            var dataImage=Regex.Match(source,@"^data:image/(?<type>png|jpe?g|gif|bmp);base64,(?<data>[A-Za-z0-9+/=\s]+)$",RegexOptions.IgnoreCase);
+            var dataImage=InlineImageData.Match(source);
             if(!dataImage.Success && AttachmentPath(retained)!=null)
                 throw new Exception("引用的其他任务图片尚未加载，已保留输入。请恢复连接后再保存，或移除该图片。");
             if(dataImage.Success) {

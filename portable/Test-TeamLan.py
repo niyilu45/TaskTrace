@@ -4984,6 +4984,139 @@ def test_legacy_checklist_rows(server):
         verify("Revised", "New title", "New note")
 
 
+def test_legacy_item_metadata(server):
+    """An LI from a newer client may have only some of an older peer's state."""
+    import html
+    from xml.etree import ElementTree
+
+    rule = dict(weekdays=[1, 3], startDate="2030-01-01", endDate="2030-12-31", time="09:00")
+    marker = (
+        '<span data-tasktrace-outstanding-state="true" hidden data-done="true" '
+        'data-completed-at="2026-12-01T09:00:00Z" data-progress="60" '
+        'data-reminder="2030-01-02T01:00:00Z" '
+        f'data-reminder-repeat="{html.escape(json.dumps(rule))}"></span>'
+    )
+
+    def verify(peer, edited=False):
+        body = peer.current_list()["comment"]
+        rows = ElementTree.fromstring(f"<div>{body}</div>").findall("./ul/li")
+        check([row.get("data-id") for row in rows] == ["entry", "open", "once"],
+              f"{peer.name}: lost or duplicated a checklist row")
+        for row in rows:
+            key = row.get("data-id")
+            done = key != "open"
+            check((row.get("data-done") == "true") == done, f"{peer.name}: done {key}")
+            expected_time = "2026-12-01T09:00:00Z" if done else None
+            check(row.get("data-completed-at") == expected_time, f"{peer.name}: completed {key}")
+            check(row.get("data-progress") == ("0" if key == "entry" else "60"),
+                  f"{peer.name}: progress {key}")
+            if key == "once":
+                check(row.get("data-reminder") == "2030-01-03T01:00:00Z" and not row.get("data-reminder-repeat"),
+                      f"{peer.name}: old repeat reappeared")
+            else:
+                check(row.get("data-reminder") == "2030-01-02T01:00:00Z" and
+                      json.loads(row.get("data-reminder-repeat", "null")) == rule,
+                      f"{peer.name}: lost recurrence {key}")
+        if edited:
+            check("New title" in body and "New memo" in body, f"{peer.name}: lost edit")
+
+    with clients(server, "bob", "carol") as peers:
+        owner, first, second = peers
+        owner.post(checklist(
+            f'<li data-id="entry" data-progress="0">{marker}Old title'
+            '<aside data-tasktrace-outstanding-note="true" hidden><p>Old memo</p></aside></li>',
+            f'<li data-id="open" data-done="false">{marker}Open</li>',
+            f'<li data-id="once" data-reminder="2030-01-03T01:00:00Z">{marker}Once</li>',
+        ))
+        owner.sync()
+        exchange(*peers)
+        for peer in peers:
+            verify(peer)
+        first.replace_list("Old title", "New title")
+        second.replace_list("Old memo", "New memo")
+        exchange(*peers)
+        for peer in peers:
+            verify(peer, edited=True)
+
+
+def test_note_ownership(server):
+    """Concurrent title and memo edits must not promote copied child notes to the parent."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        owner.post(checklist(
+            '<li data-id="entry">Old title<aside data-tasktrace-outstanding-note="true" hidden>'
+            '<p>Old memo</p><ul><li>Bullet<aside data-tasktrace-outstanding-note="true" hidden>'
+            'Inside child</aside></li></ul><p>End</p></aside></li>',
+            '<li data-id="other">Old subject<aside data-tasktrace-outstanding-note hidden>Original</aside></li>',
+        ))
+        exchange(*peers)
+        for peer in peers:
+            check("Old title" in peer.current_list()["comment"], f"{peer.name}: activity replaced list")
+        writer.replace_list("Old title", "New title")
+        writer.replace_list("Old subject", "New subject")
+        reviewer.replace_list("Old memo", "New memo")
+        reviewer.replace_list("Original", "Revised")
+        exchange(*peers)
+        exchange(*reversed(peers))
+        for peer in peers:
+            body = peer.current_list()["comment"]
+            check(body.count('<li data-id=') == 2, f"{peer.name}: nested bullet promoted to an item")
+            activity = [row for row in peer.history() if 'data-tasktrace-comment-type="item-activity"' in row]
+            check(len(activity) == 6, f"{peer.name}: expected six distinct item history entries, got {len(activity)}")
+            for part in ("New title", "New subject", "New memo", "Inside child", "End", "Revised"):
+                check(body.count(part) == 1, f"{peer.name}: lost or duplicated {part}")
+
+
+def test_nested_checklist_undo(server):
+    """Nested note bullets may reuse row IDs. Only undo changes to actual checklist rows."""
+    from xml.etree import ElementTree
+
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        nested = ('<aside data-tasktrace-outstanding-note="true" hidden><p>Memo</p><ul>'
+                  '<li data-id="entry">Bullet</li><li data-id="item-0">Point</li>'
+                  '<li>Plain</li></ul></aside>')
+        owner.post(checklist(
+            '<li>First</li>',
+            item("item-0", "Second"),
+            f'<li data-id="entry" data-priority="3">Original{nested}</li>',
+            item("entry", "Duplicate"),
+        ))
+        exchange(*peers)
+
+        def verify(title, bullet):
+            for peer in peers:
+                body = peer.current_list()["comment"]
+                rows = ElementTree.fromstring(f"<div>{body}</div>").findall("./ul/li")
+                check([row.get("data-id") for row in rows] == ["item-0-1", "item-0", "entry", "item-3"],
+                      f"{peer.name}: ambiguous row ID after undo")
+                check([row.text for row in rows] == ["First", "Second", title, "Revised"],
+                      f"{peer.name}: undo lost a shared edit")
+                check([row.text for row in rows[2].findall("./aside/ul/li")] == [bullet, "Point", "Plain"],
+                      f"{peer.name}: undo affected a nested bullet")
+                check(rows[2].get("data-priority") == ("3" if peer is owner else None),
+                      f"{peer.name}: copied or lost local priority")
+
+        owner.replace_list("Original", "Draft", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        writer.replace_list("Bullet", "Edited")
+        reviewer.replace_list("Duplicate", "Revised")
+        exchange(*peers)
+        verify("Draft", "Edited")
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        verify("Original", "Edited")
+
+        owner.replace_list("Edited", "Mine", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        writer.replace_list("Mine", "Newer")
+        exchange(*peers)
+        owner.request("POST", "/tasktrace/undo", {"id": step}, status=409)
+        exchange(*peers)
+        verify("Original", "Newer")
+
+
 def test_review_title_photo(server):
     """A title decision survives an independent photo edit, and vice versa."""
     for mode in ("drop", "rename", "keep"):
@@ -7336,6 +7469,30 @@ def test_removal_after_writer_downgrade(server):
             check(html.count("<li ") == 1 and "Unrelated" in html, f"{peer.name}: late edit resurfaced")
 
 
+def test_mixed_quoted_history(server, legacy):
+    """A peer that treats copied notes as lists must not tombstone their activity."""
+    with clients(server, "bob", "carol") as peers:
+        owner, older, writer = peers
+        older.stop()
+        older.server = legacy
+        older.start()
+        owner.post(checklist(
+            item("entry", "Title", 'Memo<aside data-tasktrace-outstanding-note="true" hidden>Quoted</aside>'),
+            item("other", "Neighbor"),
+        ))
+        for peer in (owner, writer, older, older, owner, writer):
+            peer.sync()
+        writer.replace_list("Title", "Revised")
+        for peer in (writer, older, owner, older, writer, owner):
+            peer.sync()
+        for peer in peers:
+            body = peer.current_list()["comment"]
+            for part in ("Revised", "Neighbor", "Memo", "Quoted"):
+                check(body.count(part) == 1, f"{peer.name}: lost or duplicated {part}")
+            activity = [row for row in peer.history() if 'data-tasktrace-comment-type="item-activity"' in row]
+            check(len(activity) == 3, f"{peer.name}: an old client dropped an activity")
+
+
 def test_mixed_move_resolution(server, legacy):
     """A decision in the new location must retire either old-device option."""
     for selected in ("Earlier client", "Current client"):
@@ -7499,6 +7656,9 @@ def main():
         test_legacy_missing_item_baseline,
         test_unverified_legacy_edits,
         test_legacy_checklist_rows,
+        test_legacy_item_metadata,
+        test_note_ownership,
+        test_nested_checklist_undo,
         test_review_title_photo,
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,
@@ -7568,6 +7728,9 @@ def main():
         test_removal_after_writer_downgrade,
     )
     if legacy:
+        print("Running test_mixed_quoted_history", flush=True)
+        test_mixed_quoted_history(server, legacy)
+        print("PASS test_mixed_quoted_history", flush=True)
         print("Running test_mixed_move_resolution", flush=True)
         test_mixed_move_resolution(server, legacy)
         print("PASS test_mixed_move_resolution", flush=True)

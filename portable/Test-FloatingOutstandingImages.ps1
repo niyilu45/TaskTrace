@@ -93,6 +93,113 @@ internal sealed partial class FloatingWindow {
             saved.Items[4].ReminderAt=="2030-01-02T03:00:00Z","First save overwrote a legacy row, note or reminder");
         Console.WriteLine("PASS legacy IDs survive independent edits before the first sync, including unnamed, duplicate and nested rows.");
     }
+    async Task OutstandingLegacyStateCases(OutstandingImageHandler handler) {
+        const string heading="<h3 "+SharedTypeMarker+">"+SharedHeading+"</h3>";
+        const string state="<span data-tasktrace-outstanding-state='true' hidden data-done=true data-completed-at='2030-02-03T04:05:06Z' "+
+            "data-reminder='2030-02-04T04:05:06Z' data-reminder-repeat='{&quot;weekdays&quot;:[1,3]}' data-progress=65></span>";
+        const string nested="<span data-tasktrace-outstanding-state=true data-progress=95></span>";
+        const string picture="<p><img alt='A > B' src='/api/v1/tasks/42/attachments/11'></p>";
+        const string retained="<img data-tasktrace-src='/api/v2/tasks/42/attachments/12' src='blob:preview'>";
+        const string memo="<h3>Note</h3><ul><li data-id=inner>Line 1<br>Line 2"+nested+"<ol><li>Sub</li></ol></li></ul>"+
+            "<aside>Aside</aside><p>After"+retained+"</p>";
+        const string title="<p>First<br><br>Last</p>"+picture;
+        const string row="<li data-id=entry data-priority=3>"+title+state+"<aside data-tasktrace-outstanding-note hidden>"+memo+"</aside></li>";
+        Func<string,SharedList> read=html=>ReadShared(new List<Dictionary<string,object>>{
+            new Dictionary<string,object>{{"id",30L},{"comment",html}}
+        });
+        Func<string,string,PendingItem> parse=(attrs,html)=>read(heading+"<ul><li data-id=entry "+attrs+">"+html+"</li></ul>").Items.Single();
+        var errors=new List<string>();
+        Action<bool,string> check=(ok,label)=>{if(!ok)errors.Add(label);};
+        var legacy=read(heading+"<ul>"+row+"</ul>").Items.Single();
+        check(legacy.Done && legacy.CompletedAt=="2030-02-03T04:05:06Z" && legacy.Completion==65 && legacy.Priority==3 &&
+            legacy.ReminderAt=="2030-02-04T04:05:06Z" && legacy.RepeatRule=="{\"weekdays\":[1,3]}","Legacy state lost");
+        check(legacy.Html==title && legacy.NoteHtml==memo && Images(legacy.Html,legacy.NoteHtml).Count==2,"Nested aside truncated or state left in title");
+        check(read("<ul>"+row+"</ul>").Items.Single().Id=="entry","Note heading replaced the unheaded parent list");
+        check(OutstandingEditorText(title)=="First\r\n\r\nLast" && OutstandingImagesHtml(title)==picture,"Title line breaks or quoted image lost");
+        string prepared=await PrepareOutstandingNoteEditorHtml(42,memo+"<p><img src='"+Picture(Color.Green)+"'></p>");
+        check(Images(prepared).Count==2 && prepared.Contains("/attachments/12"),"Retained or inline picture lost on note load");
+        var grouped=parse("data-done=false data-progress=0",state+"Text");
+        check(!grouped.Done && String.IsNullOrEmpty(grouped.CompletedAt) && grouped.Completion==0 && grouped.ReminderAt==legacy.ReminderAt &&
+            grouped.RepeatRule==legacy.RepeatRule && grouped.Html=="Text","Explicit reopen or zero progress was ignored");
+        foreach(string clear in new[]{"data-reminder=''","data-reminder-repeat=''"}) {
+            var cleared=parse(clear,state);
+            check(String.IsNullOrEmpty(cleared.ReminderAt) && String.IsNullOrEmpty(cleared.RepeatRule) && cleared.Done && cleared.Completion==65,
+                "Cleared reminder group inherited a stale value");
+        }
+        var explicitDone=parse("data-done=true data-reminder='2035-01-01'",state);
+        check(explicitDone.Done && String.IsNullOrEmpty(explicitDone.CompletedAt) && explicitDone.ReminderAt=="2035-01-01" &&
+            String.IsNullOrEmpty(explicitDone.RepeatRule) && explicitDone.Completion==65,"Completion time or schedule taken from a stale group");
+        var clearedTime=parse("data-completed-at=''",state);
+        check(clearedTime.Done && String.IsNullOrEmpty(clearedTime.CompletedAt),"An explicit timestamp clear revived the legacy completion time");
+        foreach(string quote in new[]{"'",""}) {
+            string large="<img alt='A > B' src="+quote+"data:image/png;base64,"+new string('A',4*1024*1024)+quote+
+                " data-tasktrace-src='/api/v2/tasks/42/attachments/12'>";
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            Require(ProgressEditorImageKeys(large).Single()=="/api/v2/tasks/42/attachments/12" && OutstandingImagesHtml(large)==large,
+                "Large preview lost the retained reference");
+            long gallery=watch.ElapsedMilliseconds;
+            var loaded=parse("",large+state);
+            Require(loaded.Html==large && loaded.Completion==65,"Legacy state lost after a large preview");
+            Console.WriteLine("PASS 4 MiB "+(quote==""?"bare":"quoted")+" preview. Gallery and reference in "+gallery+" ms, checklist read in "+(watch.ElapsedMilliseconds-gallery)+" ms.");
+        }
+        var timestamp=parse("data-completed-at='2035-03-04'",nested+"A"+state);
+        check(timestamp.Done && timestamp.CompletedAt=="2035-03-04" && timestamp.Completion==65 && timestamp.Html=="A","Multiple state spans or newer timestamp");
+        const string untouched="<p>"+nested+"</p><span title='data-tasktrace-outstanding-state=true'>Body</span>"+
+            "<ul><li>"+state+"<aside data-tasktrace-outstanding-note>Subnote</aside></li></ul><!-- "+state+" -->";
+        var wrapped=parse("",untouched+"<div><aside data-tasktrace-outstanding-note>"+memo+"</aside></div>");
+        check(wrapped.Html==untouched+"<div></div>" && wrapped.NoteHtml==memo,"Nested bullet stole the wrapped parent note");
+        var plain=parse("data-completed-at='2035-03-04'",untouched);
+        check(!plain.Done && String.IsNullOrEmpty(plain.CompletedAt) && plain.Completion==0 && plain.Html==untouched && plain.NoteHtml=="",
+            "Nested or quoted marker promoted to row metadata");
+        Require(errors.Count==0,String.Join(" | ",errors));
+        Console.WriteLine("PASS direct legacy state, explicit clears, independent completion/progress/schedule and nested notes.");
+
+        const string activity="<!-- team -->\n<p data-tasktrace-comment-type='item-activity' data-item-id=entry>Edited</p>";
+        const string review="<section data-tasktrace-review-change=1 hidden>";
+        string live=heading+"<ul>"+row+"<li data-id=other>Other</li></ul>";
+        foreach(string snapshot in new[]{
+            activity+review+"<aside data-tasktrace-outstanding-note=true>Before</aside></section>",
+            activity+review+"<h3>"+SharedHeading+"</h3><ul><li data-id=old>Old</li></ul></section>",
+            review+live+"</section>",
+            "<div>"+activity+review+live+"</section></div>",
+            "<p>Edited</p>"+review+live+"</section>",
+            activity+review+"<h3>每日进展 · 2030-01-02</h3>"+live+"</section>",
+        }){
+            var comments=new List<Dictionary<string,object>>{
+                new Dictionary<string,object>{{"id",31L},{"comment",snapshot}},
+                new Dictionary<string,object>{{"id",30L},{"comment",live}}
+            };
+            var list=ReadShared(comments);
+            check(!IsSharedComment(snapshot) && DailyHistory(comments).Count==0 && list.CommentId==30 && list.Items.Count==2 && list.Items[0].Id=="entry",
+                "A newer activity or review snapshot shadowed the checklist");
+        }
+        check(IsSharedComment("<h3>"+SharedHeading+"</h3><ul><li>Live"+activity+review+"text</section></li></ul>") &&
+            IsSharedComment("<ul><li data-id=entry>"+activity+"<aside data-tasktrace-outstanding-note>Memo</aside></li></ul>"),
+            "A pasted activity suppressed a genuine list");
+        Require(errors.Count==0,String.Join(" | ",errors));
+        Console.WriteLine("PASS newer item activities and review snapshots never replace live rows. Pasted activities leave the enclosing list intact.");
+
+        handler.ListHtml=live;
+        var shared=ReadShared(await ReadHistory(42));
+        shared.Items.RemoveAt(0);
+        await WriteShared(42,shared);
+        Require(ReadShared(await ReadHistory(42)).Items.Single().Id=="other","Deleting the legacy row retained a nested bullet");
+        await UndoForTest();
+        var restored=ReadShared(await ReadHistory(42));
+        Require(restored.Items.Count==2 && SameOutstandingItem(legacy,restored.Items[0]),"Rereading undo lost the legacy row");
+        restored.Items[1].Html="Updated";
+        await WriteShared(42,restored);
+        var saved=ReadShared(await ReadHistory(42)).Items.First();
+        Require(SameOutstandingItem(legacy,saved) && saved.Html==title && saved.NoteHtml==memo && !handler.ListHtml.Contains(state),
+            "Saving another row erased legacy fields or changed the restored rich text");
+        var stale=ReadShared(await ReadHistory(42));stale.Items.RemoveAt(0);
+        handler.ListHtml=heading+"<ul>"+row.Replace("data-progress=65","data-progress=75")+"</ul>";
+        bool blocked=false;
+        try{await WriteShared(42,stale);}catch(Exception error){blocked=error.Message.Contains("已在其他窗口修改");}
+        Require(blocked && handler.ListHtml.Contains("data-progress=75"),"Deleting a concurrently modified legacy row succeeded");
+        handler.ListHtml=null;
+        Console.WriteLine("PASS delete, simulated undo, reread and guarded save preserve legacy state, nested images and concurrent changes.");
+    }
     void OutstandingConcurrencyCases(){
         OutstandingLegacyIdCases();
         OutstandingParagraphCases();
@@ -143,6 +250,7 @@ internal sealed partial class FloatingWindow {
         Console.WriteLine("PASS persisted outstanding drafts retain live values of unchanged fields and protect stale or overlapping changes.");
     }
     internal async Task OutstandingImageCases(OutstandingImageHandler handler){
+        await OutstandingLegacyStateCases(handler);
         OutstandingConcurrencyCases();
         var retryPictures=new List<PastedImage>{new PastedImage{Id=3}};
         string firstUpload=await UploadOutstandingPictures(42,retryPictures);
@@ -187,15 +295,29 @@ internal sealed partial class FloatingWindow {
         Console.WriteLine("PASS current shared-list and ordinary visible comment images in task/scoped gallery; deleted images in older shared lists and operation snapshots do not reappear.");
     }
     internal sealed class OutstandingImageHandler:HttpMessageHandler {
-        internal string CurrentNote,HistoricalImage;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellation){
+        internal string CurrentNote,HistoricalImage,ListHtml;
+        string undoHtml;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken cancellation){
             object value;string path=request.RequestUri.AbsolutePath;
-            if(path.EndsWith("/comments")){
+            var serializer=new System.Web.Script.Serialization.JavaScriptSerializer();
+            if(path.EndsWith("/attachments/12"))return new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(Convert.FromBase64String(Picture(Color.Red).Split(',')[1]))};
+            if(path.EndsWith("/tasktrace/undo")){
+                if(request.Method==HttpMethod.Post){ListHtml=undoHtml;undoHtml=null;}
+                value=new{id=undoHtml==null?0:1,label="Fixture"};
+            }else if(ListHtml!=null && request.Method==HttpMethod.Put && path.EndsWith("/comments/30")){
+                Require(request.Headers.GetValues("X-TaskTrace-Comment-SHA256").Single()==CommentDigest(ListHtml) &&
+                    request.Headers.Contains("X-TaskTrace-Undo"),"Unguarded legacy checklist write");
+                undoHtml=ListHtml;
+                ListHtml=(string)serializer.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync())["comment"];
+                value=new{id=30,comment=ListHtml};
+            }else if(ListHtml!=null && path.EndsWith("/comments"))value=new{items=new[]{new{id=30,comment=ListHtml}},total_pages=1};
+            else if(path.EndsWith("/comments")){
                 string heading="<h3 "+SharedTypeMarker+">"+SharedHeading+"</h3><ul><li data-id='current'>遗留事项正文<aside data-tasktrace-outstanding-note='true' hidden>";
-                value=new{items=new object[]{new{id=30,comment=heading+CurrentNote+"</aside></li></ul>"},new{id=20,comment=heading+"<img src='"+HistoricalImage+"'></aside></li></ul>"},new{id=15,comment="<p>普通可见评论图片</p><img src='/api/v1/tasks/42/attachments/5'>"},new{id=10,comment="<p>遗留事项操作记录</p><section data-tasktrace-review-change='outstanding' hidden><img src='"+HistoricalImage+"'></section>"}},total_pages=1};
+                value=new{items=new object[]{new{id=30,comment=heading+CurrentNote+"</aside></li></ul>"},new{id=20,comment=heading.Replace(SharedHeading,"Renamed")+"<img src='"+HistoricalImage+"'></aside></li></ul>"},
+                    new{id=32,comment="<p data-tasktrace-comment-type='item-activity'><img src='"+HistoricalImage+"'></p>"},new{id=15,comment="<p>普通可见评论图片</p><img src='/api/v1/tasks/42/attachments/5'>"},new{id=10,comment="<p>遗留事项操作记录</p><section data-tasktrace-review-change='outstanding' hidden><img src='"+HistoricalImage+"'></section>"}},total_pages=1};
             }else if(path.EndsWith("/tasks/42"))value=new{id=42,title="隔离任务",description="",project_id=1,related_tasks=new Dictionary<string,object>()};
             else throw new Exception("Unexpected request: "+request.RequestUri);
-            var serializer=new System.Web.Script.Serialization.JavaScriptSerializer();return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(serializer.Serialize(value),Encoding.UTF8,"application/json")});
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(serializer.Serialize(value),Encoding.UTF8,"application/json")};
         }
     }
 }

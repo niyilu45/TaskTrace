@@ -62,8 +62,44 @@ func TestTaskTraceUndoChecklist(t *testing.T) {
 			require.ErrorAs(t, err, new(ErrTaskTraceUndoConflict))
 		}
 	})
+	t.Run("keep nested bullets separate from real rows", func(t *testing.T) {
+		row := func(title, bullet string) string {
+			return `<li data-id="two">` + title +
+				`<aside data-tasktrace-outstanding-note="true" hidden><ul><li data-id="one">` + bullet +
+				`<ol><li>Plain</li><li data-id="two">Nested</li></ol></li></ul></aside></li>`
+		}
+		before := list(first + row("Original", "Memo"))
+		after := list(first + row("Edited", "Memo"))
+		current := list(first + row("Edited", "Later") + third)
+		removed, err := current.reverse(before, after)
+		require.NoError(t, err)
+		require.Empty(t, removed)
+		restored, ok := taskTraceUndoListOf(current.render())
+		require.True(t, ok)
+		require.Equal(t, []string{
+			"one",
+			"two",
+			"three",
+		}, restored.order)
+		require.Equal(t, "First", restored.items["one"])
+		parts := parseTeamItemParts(restored.items["two"])
+		require.Equal(t, "Original", parts.fields[itemBody])
+		require.Equal(t, `<ul><li data-id="one">Later<ol><li>Plain</li><li data-id="two">Nested</li></ol></li></ul>`, parts.fields[itemNote])
+
+		current = list(first + row("Edited", "Later"))
+		_, err = current.reverse(list(first+row("Edited", "Old")), after)
+		require.ErrorAs(t, err, new(ErrTaskTraceUndoConflict))
+		_, err = current.reverse(list(first), after)
+		require.ErrorAs(t, err, new(ErrTaskTraceUndoConflict))
+	})
 	t.Run("keep ambiguous or mixed records on strict path", func(t *testing.T) {
+		const note = `<aside data-tasktrace-outstanding-note="true" hidden><ul>` + second + "</ul></aside>"
 		for _, body := range []string{
+			prefix + `<li>Missing` + note + "</li></ul>",
+			prefix + `<li data-id=" ">Blank` + note + "</li></ul>",
+			prefix + second + `<li data-id="two">Duplicate` + note + "</li></ul>",
+			prefix + `<li data-id="one">Ambiguous` + note + note + "</li></ul>",
+			prefix + `<li data-id="one">Nested<div>` + note + "</div></li></ul>",
 			prefix + first + first + "</ul>",
 			prefix + first + "</ul><p>Additional text</p>",
 			prefix + `<li data-id="two">Title<ul>` + second + "</ul></li></ul>",

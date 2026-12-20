@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -152,14 +153,61 @@ func taskTraceOutstandingMetadata(n *html.Node) string {
 	}
 	return out.String()
 }
-func taskTraceFirstHeading(doc *html.Node) *html.Node {
-	var heading *html.Node
-	taskTraceWalk(doc, func(n *html.Node) {
-		if heading == nil && n.Type == html.ElementNode && n.Data == "h3" {
-			heading = n
+// History contains a copy of rich notes. Its headings, lists and even other
+// activity labels are quoted content, never the live checklist or a deletion.
+// Conversely a copy pasted inside a real row cannot reclassify the entire list.
+func taskTraceOutstandingHistoryNode(doc *html.Node) *html.Node {
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
 		}
+		switch taskTraceAttribute(node, taskTraceOutstandingTypeAttribute) {
+		case taskTraceOutstandingActivityType:
+			return node
+		case taskTraceOutstandingType:
+			return nil
+		}
+		if taskTraceAttribute(node, "data-tasktrace-review-change") == "1" {
+			return node
+		}
+		if node.Data == "h3" || node.Data == "li" {
+			return nil
+		}
+	}
+	return nil
+}
+
+func taskTraceItemActivityNode(body string) *html.Node {
+	if !strings.Contains(body, taskTraceOutstandingActivityType) {
+		return nil
+	}
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return nil
+	}
+	node := taskTraceOutstandingHistoryNode(doc)
+	if node == nil || taskTraceAttribute(node, taskTraceOutstandingTypeAttribute) != taskTraceOutstandingActivityType {
+		return nil
+	}
+	return node
+}
+
+func taskTraceOutstandingNoteNode(node *html.Node) bool {
+	return node.Type == html.ElementNode && node.Data == "aside" && slices.ContainsFunc(node.Attr, func(attr html.Attribute) bool {
+		return attr.Key == "data-tasktrace-outstanding-note"
 	})
-	return heading
+}
+
+func taskTraceFirstHeading(doc *html.Node) *html.Node {
+	if taskTraceOutstandingHistoryNode(doc) != nil {
+		return nil
+	}
+	for node := range doc.Descendants() {
+		if node.Type == html.ElementNode && node.Data == "h3" {
+			return node
+		}
+	}
+	return nil
 }
 
 func taskTraceOutstandingListNode(heading *html.Node) *html.Node {
@@ -178,18 +226,20 @@ func taskTraceOutstandingListNode(heading *html.Node) *html.Node {
 }
 
 func taskTraceIsOutstandingDocument(doc *html.Node) bool {
-	found := false
-	taskTraceWalk(doc, func(node *html.Node) {
-		if found || node.Type != html.ElementNode {
-			return
+	if taskTraceOutstandingHistoryNode(doc) != nil {
+		return false
+	}
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
 		}
 		if taskTraceAttribute(node, taskTraceOutstandingTypeAttribute) == taskTraceOutstandingType ||
 			(node.Data == "h3" && strings.TrimSpace(taskTraceText(node)) == taskTraceOutstandingHeading) ||
-			(node.Data == "aside" && taskTraceAttribute(node, "data-tasktrace-outstanding-note") != "") {
-			found = true
+			taskTraceOutstandingNoteNode(node) {
+			return true
 		}
-	})
-	return found
+	}
+	return false
 }
 
 func taskTraceOutstandingListInDocument(doc, heading *html.Node) *html.Node {
@@ -249,7 +299,7 @@ func taskTraceParseOutstandingRows(comments []*TaskComment, repairIDs bool) (*ta
 			if list == nil {
 				return result, nil
 			}
-			for _, item := range taskTraceOutstandingRows(list, nil, repairIDs) {
+			for _, item := range taskTraceOutstandingRows(list, repairIDs) {
 				id := taskTraceAttribute(item, "data-id")
 				if id == "" {
 					id = fmt.Sprintf("item-%d", len(result.items))

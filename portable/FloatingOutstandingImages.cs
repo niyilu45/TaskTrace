@@ -6,6 +6,17 @@ using System.Net;
 using System.Text.RegularExpressions;
 
 internal sealed partial class FloatingWindow {
+    // A '>' in a quoted title or alt is part of the tag. Use the same image
+    // boundaries and source order for editing, deleting and comparing pictures.
+    const string EditorTagEnd=@"(?=[\s/>])"+HtmlTagTail;
+    const string EditorImagePattern="<img"+EditorTagEnd;
+    static readonly Regex EditorImageTag=new Regex(EditorImagePattern,RegexOptions.IgnoreCase);
+    static IEnumerable<string> EditorImageSources(string tag) {
+        foreach(string key in new[]{"data-tasktrace-src","data-src","src"}) {
+            string source=OutstandingAttribute(tag,key);
+            if(!String.IsNullOrWhiteSpace(source))yield return source;
+        }
+    }
     static string ImageAttachmentPath(string source,string localOrigin) {
         string value=WebUtility.HtmlDecode(source??"").Trim();Uri address;
         if(value.StartsWith("/api/",StringComparison.OrdinalIgnoreCase) || value.StartsWith("api/",StringComparison.OrdinalIgnoreCase)) {
@@ -31,7 +42,7 @@ internal sealed partial class FloatingWindow {
     static void CollectImages(List<GalleryImage> images,string html,string caption,string localOrigin) {
         var known=new HashSet<string>(images.Select(image=>image.Source),StringComparer.Ordinal);
         foreach(string tag in VisibleImageTags(html)) {
-            foreach(string raw in new[]{ReferenceAttribute(tag,"data-tasktrace-src"),ReferenceAttribute(tag,"data-src"),ReferenceAttribute(tag,"src")}.Where(value=>!String.IsNullOrWhiteSpace(value))) {
+            foreach(string raw in EditorImageSources(tag)) {
                 string source=ImageAttachmentPath(raw,localOrigin);
                 if(source!=null){if(known.Add(source))images.Add(new GalleryImage{Source=source,Caption=caption});break;}
                 var data=Regex.Match(raw,@"^data:image/(?:png|jpe?g|gif|bmp);base64,(?<bytes>[A-Za-z0-9+/=\s]+)$",RegexOptions.IgnoreCase);if(!data.Success)continue;
@@ -47,7 +58,7 @@ internal sealed partial class FloatingWindow {
             Regex.IsMatch(content,@"<img\b|<a\b[^>]*\bhref\s*=",RegexOptions.IgnoreCase);
     }
     static string OutstandingText(string html,string noteHtml=null,string origin=null) {
-        string text=Plain(html).Replace("\r\n"," ");var images=new List<GalleryImage>();
+        string text=Plain(EditorImageTag.Replace(html??"","")).Replace("\r\n"," ");var images=new List<GalleryImage>();
         CollectImages(images,html,"",origin);CollectImages(images,noteHtml,"",origin);
         return (HasOutstandingNote(noteHtml)?"(注) ":"")+text+(images.Count>0?(text.Length==0?"":" · ")+images.Count+" 张图片":"");
     }

@@ -100,6 +100,28 @@ describe('shared outstanding save recovery', () => {
 		expect(update).not.toHaveBeenCalled()
 	})
 
+	it('recognizes an append receipt after an older client copied state into the row content', async () => {
+		const reminder = '2026-12-18T08:00:00Z'
+		create.mockImplementationOnce(async () => {
+			const marker = `<span data-tasktrace-outstanding-state="true" hidden data-progress="40" data-reminder="${reminder}"></span>`
+			history.push({id: 120, comment: documentFor(`<li data-id="${added.id}">${marker}${added.html}<aside data-tasktrace-outstanding-note="true" hidden>${added.note}</aside></li>`)})
+			throw new TaskSaveTimeoutError()
+		})
+		const append = vi.fn((items: OutstandingItem[]) => [...items, added])
+		expect(await changeOutstanding(42, append)).toMatchObject([{...added, completion: 40, reminderAt: reminder}])
+		expect(append).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it.each(['<h3>Note</h3>', ''])('preserves the outer list when a note contains the first heading or tagged bullet (%s)', async heading => {
+		const note = `${heading}<ul><li data-id="child">Detail</li></ul>`
+		const row = `<li${heading ? ' data-id="outer"' : ''}>Title<aside data-tasktrace-outstanding-note="true" hidden>${note}</aside></li>`
+		history = [{id: 1, comment: `<ul>${row}<li>Sibling</li></ul>`}]
+		const saved = await changeOutstanding(42, add)
+		expect(saved).toMatchObject([{id: heading ? 'outer' : 'item-0', html: 'Title', note}, {id: 'item-1', html: 'Sibling'}, added])
+		expect(history[0].comment).toContain(note)
+	})
+
 	it('creates the first shared item without any daily progress', async () => {
 		const saved = await changeOutstanding(42, add)
 		expect(saved.map(item => item.id)).toEqual([added.id])

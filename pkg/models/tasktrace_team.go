@@ -807,53 +807,49 @@ func taskTraceTeamIsOutstanding(body string) bool {
 	return err == nil && taskTraceIsOutstandingDocument(doc)
 }
 
-// Undo needs the original IDs, and priority stripping must also visit nested
-// bullets. Neither operation should infer the identities of shared items.
-func taskTraceTeamRawOutstandingNodes(body string, includeUnnamed bool) (*html.Node, []*html.Node) {
+func taskTraceTeamOutstandingNodes(body string) (*html.Node, []*html.Node) {
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		return nil, nil
 	}
-	var nodes []*html.Node
-	for node := range doc.Descendants() {
-		if node.Type == html.ElementNode && node.Data == "li" && (includeUnnamed || taskTraceAttribute(node, "data-id") != "") {
-			nodes = append(nodes, node)
-		}
-	}
-	return doc, nodes
-}
-
-func taskTraceTeamOutstandingNodes(body string) (*html.Node, []*html.Node) {
-	doc, nodes := taskTraceTeamRawOutstandingNodes(body, true)
-	if len(nodes) == 0 {
-		return doc, nodes
+	if taskTraceOutstandingHistoryNode(doc) != nil {
+		return doc, nil
 	}
 	list := taskTraceOutstandingListInDocument(doc, taskTraceFirstHeading(doc))
 	if list == nil {
 		// Older snapshots and the state parser also pass bare LI fragments.
-		list = nodes[0].Parent
+		for node := range doc.Descendants() {
+			if node.Type == html.ElementNode && node.Data == "li" {
+				list = node.Parent
+				break
+			}
+		}
 	}
+	if list == nil {
+		return doc, nil
+	}
+	return doc, taskTraceOutstandingRows(list, true)
+}
+
+// Both editors use item-N for unnamed rows. Reserve every explicit ID
+// first so an earlier unnamed row cannot overwrite a later named one.
+// Share this rule with moves and local reads before the first team sync.
+func taskTraceOutstandingRows(list *html.Node, repairIDs bool) []*html.Node {
 	// A heading or the first tagged bullet may be inside an item's rich note.
 	for parent := range list.Ancestors() {
 		if parent.Type == html.ElementNode && parent.Data == "li" {
 			list = parent.Parent
 		}
 	}
-
-	return doc, taskTraceOutstandingRows(list, nodes[:0], true)
-}
-
-// Both editors use item-N for unnamed rows. Reserve every explicit ID
-// first so an earlier unnamed row cannot overwrite a later named one.
-// Share this rule with moves and local reads before the first team sync.
-func taskTraceOutstandingRows(list *html.Node, nodes []*html.Node, repairIDs bool) []*html.Node {
-	reserved := make(map[string]*html.Node, cap(nodes))
+	var nodes []*html.Node
+	reserved := make(map[string]*html.Node)
 	for child := range list.ChildNodes() {
 		if child.Type != html.ElementNode || child.Data != "li" {
 			continue
 		}
+		taskTraceRestoreOutstandingState(child)
 		nodes = append(nodes, child)
-		if id := taskTraceAttribute(child, "data-id"); id != "" && reserved[id] == nil {
+		if id := taskTraceAttribute(child, "data-id"); repairIDs && id != "" && reserved[id] == nil {
 			reserved[id] = child
 		}
 	}
@@ -904,11 +900,8 @@ func taskTraceTeamOutstandingItems(body string) (map[string]string, []string) {
 		if _, exists := items[id]; !exists {
 			order = append(order, id)
 		}
-		content, legacyState := taskTraceTeamOutstandingState(taskTraceInnerHTML(node))
+		content := taskTraceInnerHTML(node)
 		state := taskTraceTeamOutstandingStateAttributes(node)
-		if state == "" && taskTraceAttribute(node, "data-done") == "" {
-			state = legacyState
-		}
 		if state != "" {
 			content = `<span data-tasktrace-outstanding-state="true" hidden` + state + `></span>` + content
 		}
@@ -917,38 +910,78 @@ func taskTraceTeamOutstandingItems(body string) (map[string]string, []string) {
 	return items, order
 }
 
+// Older peers copied a hidden state span along with the item body. A later
+// edit may have written just one field to the LI. Prefer explicit outer values
+// (including false, zero and empty) independently for each related group.
+func taskTraceRestoreOutstandingState(row *html.Node) {
+	var marker *html.Node
+	for child := row.FirstChild; child != nil; {
+		next := child.NextSibling
+		if child.Type == html.ElementNode && child.Data == "span" && taskTraceAttribute(child, "data-tasktrace-outstanding-state") == "true" {
+			marker = child
+			row.RemoveChild(child)
+		}
+		child = next
+	}
+	if marker == nil {
+		return
+	}
+
+	has := func(key string) bool {
+		return slices.ContainsFunc(row.Attr, func(a html.Attribute) bool { return a.Key == key })
+	}
+	restore := func(key string) {
+		if value := taskTraceAttribute(marker, key); value != "" && !has(key) {
+			row.Attr = append(row.Attr, html.Attribute{Key: key, Val: value})
+		}
+	}
+	if !has("data-done") && taskTraceAttribute(marker, "data-done") == "true" {
+		restore("data-done")
+		restore("data-completed-at")
+	}
+	if taskTraceAttribute(row, "data-done") != "true" {
+		row.Attr = slices.DeleteFunc(row.Attr, func(a html.Attribute) bool { return a.Key == "data-completed-at" })
+	}
+	if !has("data-reminder") && !has("data-reminder-repeat") {
+		restore("data-reminder")
+		restore("data-reminder-repeat")
+	}
+	restore("data-progress")
+}
+
 // Keep shared item state in the merged value. A hidden span also survives older
 // peers that copied only inner HTML; the normal list always uses LI attributes.
 func taskTraceTeamOutstandingStateAttributes(node *html.Node) string {
 	var state strings.Builder
 	for _, key := range []string{"data-done", "data-completed-at", "data-reminder", "data-reminder-repeat", "data-progress"} {
 		value := taskTraceAttribute(node, key)
-		if value == "" || (key == "data-done" && value != "true") {
+		if value == "" || ((key == "data-done" || key == "data-completed-at") && taskTraceAttribute(node, "data-done") != "true") {
 			continue
 		}
 		state.WriteString(` ` + key + `="` + html.EscapeString(value) + `"`)
 	}
 	return state.String()
 }
-func taskTraceTeamOutstandingState(content string) (string, string) {
+
+// Only direct children of this synthetic row encode the item's state.
+// Lists and markers pasted into rich notes belong to the note.
+func taskTraceTeamOutstandingValueRow(content string) *html.Node {
 	if !strings.Contains(content, "data-tasktrace-outstanding-state") {
+		return nil
+	}
+	_, nodes := taskTraceTeamOutstandingNodes(`<ul><li data-id="state">` + content + `</li></ul>`)
+	if len(nodes) == 0 {
+		return nil
+	}
+	return nodes[0]
+}
+
+func taskTraceTeamOutstandingState(content string) (string, string) {
+	root := taskTraceTeamOutstandingValueRow(content)
+	if root == nil {
 		return content, ""
 	}
-	doc, nodes := taskTraceTeamOutstandingNodes(`<ul><li data-id="state">` + content + `</li></ul>`)
-	if doc == nil || len(nodes) == 0 {
-		return content, ""
-	}
-	root := nodes[0]
-	state := ""
-	for child := root.FirstChild; child != nil; {
-		next := child.NextSibling
-		if child.Type == html.ElementNode && child.Data == "span" && taskTraceAttribute(child, "data-tasktrace-outstanding-state") == "true" {
-			state = taskTraceTeamOutstandingStateAttributes(child)
-			root.RemoveChild(child)
-		}
-		child = next
-	}
-	return taskTraceInnerHTML(root), state
+	return taskTraceInnerHTML(root), taskTraceTeamOutstandingStateAttributes(root)
 }
 
 func taskTraceTeamOutstandingHTML(items map[string]string, order []string) string {
@@ -1057,8 +1090,14 @@ func taskTraceTeamStripOutstandingPriorities(body string) string {
 	if !strings.Contains(body, "data-priority") {
 		return body
 	}
-	doc, nodes := taskTraceTeamRawOutstandingNodes(body, true)
-	for _, node := range nodes {
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return body
+	}
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode || (node.Data != "li" && (node.Data != "span" || taskTraceAttribute(node, "data-tasktrace-outstanding-state") != "true")) {
+			continue
+		}
 		attributes := node.Attr[:0]
 		for _, attribute := range node.Attr {
 			if attribute.Key != "data-priority" {
@@ -1280,7 +1319,8 @@ func taskTraceTeamBuildSnapshot(s *xorm.Session, binding *TaskTraceTeamBinding, 
 				continue
 			}
 			localIDs = append(localIDs, comment.ID)
-			shared.Comments = append(shared.Comments, TaskTraceTeamComment{ID: id, Body: taskTraceTeamAddMarker(comment.Comment, id, author), Author: author, Created: comment.Created, Updated: comment.Updated})
+			body := taskTraceTeamQuoteHistory(comment.Comment)
+			shared.Comments = append(shared.Comments, TaskTraceTeamComment{ID: id, Body: taskTraceTeamAddMarker(body, id, author), Author: author, Created: comment.Created, Updated: comment.Updated})
 		}
 		taskTraceExportReferences(task.ID, shared.Comments, localIDs)
 		snapshot.Tasks = append(snapshot.Tasks, shared)

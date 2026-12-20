@@ -46,23 +46,33 @@ func taskTraceCompletionString(value float64) string {
 
 // Older clients do not know data-progress. Missing is not an explicit reset to zero.
 func taskTraceRetainOutstandingCompletion(value, baseline string) string {
-	if value == "" || strings.Contains(value, "data-progress=") {
+	if value == "" || !strings.Contains(baseline, "data-progress") {
 		return value
 	}
-	_, state := taskTraceTeamOutstandingState(baseline)
-	doc, _ := html.Parse(strings.NewReader("<span" + state + "></span>"))
-	progress := ""
-	taskTraceWalk(doc, func(n *html.Node) {
-		if n.Type == html.ElementNode && n.Data == "span" {
-			progress = taskTraceAttribute(n, "data-progress")
+	// The common case is a canonical marker at the start of the value.
+	// A progress attribute inside the note must not suppress inheritance.
+	if strings.HasPrefix(value, `<span data-tasktrace-outstanding-state="true" hidden `) {
+		header, body, _ := strings.Cut(value, ">")
+		if strings.Contains(header, ` data-progress="`) && !strings.Contains(body, "data-tasktrace-outstanding-state") {
+			return value
 		}
-	})
+	}
+
+	content, oldState := taskTraceTeamOutstandingState(value)
+	if strings.Contains(oldState, ` data-progress="`) {
+		return value
+	}
+	row := taskTraceTeamOutstandingValueRow(baseline)
+	if row == nil {
+		return value
+	}
+	progress := taskTraceAttribute(row, "data-progress")
 	if progress == "" {
 		return value
 	}
-	content, oldState := taskTraceTeamOutstandingState(value)
 	return `<span data-tasktrace-outstanding-state="true" hidden` + oldState + ` data-progress="` + html.EscapeString(progress) + `"></span>` + content
 }
+
 func taskTraceRetainOutstandingListCompletion(value, baseline string) string {
 	items, order := taskTraceTeamOutstandingItems(value)
 	previous, _ := taskTraceTeamOutstandingItems(baseline)
@@ -124,22 +134,12 @@ func taskTraceReadCompletionState(path string, manifest *TaskTraceTeamManifest) 
 	return state, nil
 }
 func taskTraceOutstandingCompletionAttribute(value string) (int, bool) {
-	_, state := taskTraceTeamOutstandingState(value)
-	doc, _ := html.Parse(strings.NewReader("<span" + state + "></span>"))
-	var result int
-	found := false
-	taskTraceWalk(doc, func(n *html.Node) {
-		if n.Type != html.ElementNode || n.Data != "span" {
-			return
-		}
-		for _, attr := range n.Attr {
-			if attr.Key == "data-progress" {
-				result = taskTraceOutstandingCompletionValue(attr.Val)
-				found = true
-			}
-		}
-	})
-	return result, found
+	row := taskTraceTeamOutstandingValueRow(value)
+	if row == nil {
+		return 0, false
+	}
+	progress := taskTraceAttribute(row, "data-progress")
+	return taskTraceOutstandingCompletionValue(progress), progress != ""
 }
 
 func taskTraceTeamReadManifest(path string, manifest *TaskTraceTeamManifest) error {

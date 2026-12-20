@@ -4,6 +4,7 @@ package models
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"code.vikunja.io/api/pkg/richtext"
 	"code.vikunja.io/api/pkg/web"
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 	"xorm.io/builder"
 	"xorm.io/xorm"
 )
@@ -105,25 +107,22 @@ func taskTraceReviewText(text string) string {
 }
 func taskTraceReviewItemParts(item taskTraceOutstandingItem) (title, note string) {
 	doc, _ := html.Parse(strings.NewReader(item.content))
-	var notes []*html.Node
-	taskTraceWalk(doc, func(n *html.Node) {
-		if taskTraceAttribute(n, "data-tasktrace-outstanding-note") == "true" {
-			notes = append(notes, n)
-		}
-	})
-	for _, n := range notes {
-		note += taskTraceInnerHTML(n)
-		if n.Parent != nil {
-			n.Parent.RemoveChild(n)
+	// Extract each outer memo once. A copied child list owns its own memos.
+	var collect func(*html.Node)
+	collect = func(parent *html.Node) {
+		for child := parent.FirstChild; child != nil; {
+			next := child.NextSibling
+			if taskTraceOutstandingNoteNode(child) {
+				note += taskTraceInnerHTML(child)
+				parent.RemoveChild(child)
+			} else if child.Type == html.ElementNode && child.Data != "li" {
+				collect(child)
+			}
+			child = next
 		}
 	}
-	var content string
-	taskTraceWalk(doc, func(n *html.Node) {
-		if n.Data == "body" {
-			content = taskTraceInnerHTML(n)
-		}
-	})
-	return content, note
+	collect(doc)
+	return taskTraceTeamRenderDocument(doc), note
 }
 
 // Store immutable field snapshots with the existing operation, not another log.
@@ -140,14 +139,85 @@ func taskTraceReviewItemSnapshot(old taskTraceOutstandingItem, exists bool, item
 	}
 	return `<section data-tasktrace-review-change="1" data-review-added="` + added + `" hidden><div data-review-field="title">` + title + `</div><div data-review-field="before">` + before + `</div><div data-review-field="after">` + after + `</div></section>`
 }
+// Older readers look for checklist markup anywhere in a comment. If they
+// mistake an activity for a list, they publish a deletion for its comment ID.
+// Quote only the control markers inside history, leaving attachment URLs and
+// real rows intact. The report reader restores the original field markup.
+func taskTraceTeamQuoteHistory(body string) string {
+	if !strings.Contains(body, "data-tasktrace-review-change") ||
+		(!strings.Contains(body, "<h3") && !strings.Contains(body, taskTraceOutstandingType) && strings.Count(body, taskTraceOutstandingTypeAttribute) < 2) {
+		return body
+	}
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil || taskTraceOutstandingHistoryNode(doc) == nil {
+		return body
+	}
+	for section := range doc.Descendants() {
+		if taskTraceAttribute(section, "data-tasktrace-review-change") != "1" {
+			continue
+		}
+		if taskTraceAttribute(section, "data-tasktrace-quoted") == "1" {
+			return body
+		}
+		changed := false
+		for node := range section.Descendants() {
+			if node.Type != html.ElementNode {
+				continue
+			}
+			for i, attr := range node.Attr {
+				switch attr.Key {
+				case taskTraceOutstandingTypeAttribute:
+					node.Attr[i].Key = "data-tasktrace-quoted-type"
+					changed = true
+				case "data-tasktrace-outstanding-note":
+					node.Attr[i].Key = "data-tasktrace-quoted-note"
+					changed = true
+				}
+			}
+			if node.Data == "h3" {
+				node.Data, node.DataAtom = "h4", atom.H4
+				node.Attr = append(node.Attr, html.Attribute{Key: "data-tasktrace-quoted-h3", Val: "1"})
+				changed = true
+			}
+		}
+		if !changed {
+			return body
+		}
+		section.Attr = append(section.Attr, html.Attribute{Key: "data-tasktrace-quoted", Val: "1"})
+		return taskTraceTeamRenderDocument(doc)
+	}
+	return body
+}
+
+func taskTraceReviewRestoreFields(section *html.Node) {
+	if taskTraceAttribute(section, "data-tasktrace-quoted") != "1" {
+		return
+	}
+	for node := range section.Descendants() {
+		for i, attr := range node.Attr {
+			switch attr.Key {
+			case "data-tasktrace-quoted-type":
+				node.Attr[i].Key = taskTraceOutstandingTypeAttribute
+			case "data-tasktrace-quoted-note":
+				node.Attr[i].Key = "data-tasktrace-outstanding-note"
+			}
+		}
+		if node.Data == "h4" && taskTraceAttribute(node, "data-tasktrace-quoted-h3") == "1" {
+			node.Data, node.DataAtom = "h3", atom.H3
+			node.Attr = slices.DeleteFunc(node.Attr, func(attr html.Attribute) bool { return attr.Key == "data-tasktrace-quoted-h3" })
+		}
+	}
+}
+
 func taskTraceReviewSnapshot(body string) (added bool, fields map[string]string, found bool) {
 	fields = map[string]string{}
 	doc, _ := html.Parse(strings.NewReader(body))
 	taskTraceWalk(doc, func(n *html.Node) {
-		if taskTraceAttribute(n, "data-tasktrace-review-change") != "1" {
+		if found || taskTraceAttribute(n, "data-tasktrace-review-change") != "1" {
 			return
 		}
 		found = true
+		taskTraceReviewRestoreFields(n)
 		added = taskTraceAttribute(n, "data-review-added") == "true"
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			if key := taskTraceAttribute(c, "data-review-field"); key != "" {
@@ -158,20 +228,18 @@ func taskTraceReviewSnapshot(body string) (added bool, fields map[string]string,
 	return
 }
 func taskTraceReviewActivity(body string) (action, label, id string) {
-	doc, _ := html.Parse(strings.NewReader(body))
-	taskTraceWalk(doc, func(n *html.Node) {
-		if taskTraceAttribute(n, taskTraceOutstandingTypeAttribute) != taskTraceOutstandingActivityType {
-			return
+	n := taskTraceItemActivityNode(body)
+	if n == nil {
+		return
+	}
+	for child := range n.ChildNodes() {
+		if child.Data == "strong" {
+			action = taskTraceText(child)
+			break
 		}
-		for child := n.FirstChild; child != nil; child = child.NextSibling {
-			if child.Data == "strong" {
-				action = taskTraceText(child)
-				break
-			}
-		}
-		id = taskTraceAttribute(n, "data-item-id")
-		label = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(taskTraceText(n), action)), "："))
-	})
+	}
+	id = taskTraceAttribute(n, "data-item-id")
+	label = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(taskTraceText(n), action)), "："))
 	return
 }
 

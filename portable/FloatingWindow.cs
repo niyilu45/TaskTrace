@@ -74,7 +74,6 @@ internal sealed partial class FloatingWindow : Form {
     sealed class SharedItemMarkup { public string Attrs, Body; }
     const string SharedHeading = "TaskTrace 遗留事项清单";
     const string SharedTypeMarker = "data-tasktrace-comment-type=\"outstanding\"";
-    static readonly Regex OutstandingNotePattern = new Regex(@"<aside\b[^>]*\bdata-tasktrace-outstanding-note(?:\s*=\s*[""']?true[""']?)?[^>]*>(?<note>.*?)</aside\s*>",RegexOptions.Singleline|RegexOptions.IgnoreCase);
 
     sealed class Project { public long Id; public string Title { get; set; } }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, string text);
@@ -392,11 +391,7 @@ internal sealed partial class FloatingWindow : Form {
                 if(String.IsNullOrEmpty(id) || !reservedIds.Add(id))id=null;
                 int value=7,parsed;
                 if(Int32.TryParse(OutstandingAttribute(tag,"data-priority"),out parsed))value=parsed;
-                string content=match.Body;var note=OutstandingNotePattern.Match(content);
-                list.Items.Add(new PendingItem {Id=id,Html=OutstandingNotePattern.Replace(content,""),NoteHtml=note.Success?note.Groups["note"].Value:"",
-                    Done=String.Equals(OutstandingAttribute(tag,"data-done"),"true",StringComparison.OrdinalIgnoreCase),
-                    CompletedAt=OutstandingAttribute(tag,"data-completed-at"),ReminderAt=OutstandingAttribute(tag,"data-reminder"),RepeatRule=OutstandingAttribute(tag,"data-reminder-repeat"),
-                    Completion=ManualCompletion(OutstandingAttribute(tag,"data-progress")),Priority=Math.Max(0,Math.Min(9,value))});
+                list.Items.Add(ReadSharedItem(id,value,tag,match.Body));
             }
             // Reserve named rows before assigning the same fallback IDs as the sync service.
             for(int index=0;index<list.Items.Count;index++) {

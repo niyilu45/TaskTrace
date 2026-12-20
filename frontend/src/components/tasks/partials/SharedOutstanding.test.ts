@@ -211,6 +211,23 @@ describe('concurrent outstanding item actions', () => {
 		expect(wrapper.get('[role="alert"]').text()).toContain('已被修改')
 	})
 
+	it('retries removal after a format-only change and preserves a peer’s legacy sibling', async () => {
+		const first = `<li data-id="first"><span data-tasktrace-outstanding-state="true" hidden data-progress="30" data-reminder="${time}"></span>第一条</li>`
+		const second = `<li data-id="second" data-priority="3"><span data-tasktrace-outstanding-state="true" hidden data-done="true" data-completed-at="${time}" data-reminder="${time}" data-reminder-repeat="weekly" data-progress="50"></span>第二条</li>`
+		removeComment.mockImplementationOnce(async () => {
+			history[0].comment = shared(first + second)
+			throw {status: 409, code: 4097}
+		})
+		await click('移除')
+		expect(removeComment).toHaveBeenCalledOnce()
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment).not.toContain('第一条')
+		expect(history[0].comment).not.toContain('data-tasktrace-outstanding-state')
+		const row = new DOMParser().parseFromString(history[0].comment, 'text/html').querySelector('li')!
+		expect(row.innerHTML).toBe('第二条')
+		expect(row.dataset).toMatchObject({id: 'second', priority: '3', done: 'true', completedAt: time, reminder: time, reminderRepeat: 'weekly', progress: '50'})
+	})
+
 	it('keeps a peer’s note and picture while retrying a rejected completion change', async () => {
 		const content = '<img src="/api/v1/tasks/42/attachments/7"><aside data-tasktrace-outstanding-note="true" hidden><p>Peer note</p></aside>'
 		update.mockImplementationOnce(async () => {

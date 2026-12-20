@@ -46,7 +46,7 @@ internal sealed partial class FloatingWindow {
     static T MergeOutstandingField<T>(T original,T proposed,T latest){if(EqualityComparer<T>.Default.Equals(original,proposed))return latest;if(!EqualityComparer<T>.Default.Equals(original,latest) && !EqualityComparer<T>.Default.Equals(proposed,latest))throw new Exception("这条遗留事项的同一内容已在其他窗口修改，当前输入已保留，请重新读取后合并。");return proposed;}
     // Titles and their gallery are stored together. Only split off a run of
     // trailing images: an embedded picture may be anchored to a specific word.
-    static readonly Regex OutstandingGalleryTag=new Regex(@"<p(?:\s[^>]*)?>\s*(?:<img\b[^>]*>\s*)+</p\s*>|<img\b[^>]*>",RegexOptions.IgnoreCase);
+    static readonly Regex OutstandingGalleryTag=new Regex("<p"+EditorTagEnd+@"\s*(?:"+EditorImagePattern+@"\s*)+</p\s*>|"+EditorImagePattern,RegexOptions.IgnoreCase);
     static bool SplitOutstandingGallery(string html,out string text,out string gallery) {
         int offset=html.Length;
         var images=OutstandingGalleryTag.Matches(html);

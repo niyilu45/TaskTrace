@@ -62,26 +62,19 @@ func taskTraceTeamHasOutstandingRemoval(snapshots []TaskTraceTeamSnapshot, manif
 
 //nolint:gosmopolitan // Also recognize the exact activity label emitted by older clients.
 func taskTraceOutstandingDeletionActivity(body, id string) bool {
-	if !strings.Contains(body, taskTraceOutstandingActivityType) {
+	n := taskTraceItemActivityNode(body)
+	if n == nil || taskTraceAttribute(n, "data-item-id") != id {
 		return false
 	}
-	doc, _ := html.Parse(strings.NewReader(body))
-	found := false
-	taskTraceWalk(doc, func(n *html.Node) {
-		if n.Type != html.ElementNode || taskTraceAttribute(n, taskTraceOutstandingTypeAttribute) != taskTraceOutstandingActivityType || taskTraceAttribute(n, "data-item-id") != id {
-			return
+	if action := taskTraceAttribute(n, "data-tasktrace-item-action"); action != "" {
+		return action == "delete"
+	}
+	for child := range n.ChildNodes() {
+		if child.Type == html.ElementNode && child.Data == "strong" && strings.TrimSpace(taskTraceText(child)) == "删除遗留事项" {
+			return true
 		}
-		if action := taskTraceAttribute(n, "data-tasktrace-item-action"); action != "" {
-			found = found || action == "delete"
-			return
-		}
-		for child := n.FirstChild; child != nil; child = child.NextSibling {
-			if child.Type == html.ElementNode && child.Data == "strong" && strings.TrimSpace(taskTraceText(child)) == "删除遗留事项" {
-				found = true
-			}
-		}
-	})
-	return found
+	}
+	return false
 }
 
 // taskTraceTeamFindMergeField distinguishes missing peer data from an actual

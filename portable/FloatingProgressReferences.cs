@@ -22,7 +22,10 @@ internal sealed partial class FloatingWindow {
     }
     sealed class ProgressParts { public string Body; public List<ProgressReference> References = new List<ProgressReference>(); }
     sealed class HtmlRange { public int Start, InnerStart, InnerEnd, End; public string Tag; public bool InsideReference; }
-    static readonly Regex ProgressTags = new Regex(@"<!--.*?-->|<(?:(?:""[^""]*"")|(?:'[^']*')|[^'"">])*>",RegexOptions.Singleline);
+    // Consume even an unquoted inline image in runs. An atomic group avoids
+    // keeping one backtracking point per byte of a large preview.
+    const string HtmlTagTail=@"(?>""[^""]*""|'[^']*'|[^'"">]+)*>";
+    static readonly Regex ProgressTags = new Regex(@"<!--.*?-->|<"+HtmlTagTail,RegexOptions.Singleline);
     static string ReferenceAttribute(string tag,string name) {
         var matches=Regex.Matches(tag,@"(?:\s)"+Regex.Escape(name)+@"\s*=\s*(?:""([^""]*)""|'([^']*)'|([^\s>]+))",RegexOptions.IgnoreCase);
         if(matches.Count!=1)return null;

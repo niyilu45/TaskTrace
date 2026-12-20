@@ -27,7 +27,7 @@ internal sealed partial class FloatingWindow {
             var marker=ReadFloatingTeamMarker(Html);
             TeamId=marker==null?"":marker.id;
             Day=DayOf(note);
-            if(Day=="" || IsSharedComment(Html)) {Day="";return;}
+            if(Day=="" || ClassifyOutstandingComment(Html)!=OutstandingCommentKind.Other) {Day="";return;}
             Parents=TeamMergedIds(Html);
             Created=ProgressCreated(note);
             Lineage=Day+"\0"+TeamIdentityName(ProgressAuthor(note,marker)).ToLowerInvariant();

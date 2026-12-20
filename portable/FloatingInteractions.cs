@@ -440,12 +440,12 @@ internal sealed partial class FloatingWindow {
         public PendingItem Original;
     }
     static List<string> ProgressEditorImageKeys(string html) {
-        return Regex.Matches(html??"",@"<img\b[^>]*>",RegexOptions.IgnoreCase).Cast<Match>().Select(match=>ReferenceAttribute(match.Value,"data-tasktrace-src")??ReferenceAttribute(match.Value,"data-src")??ReferenceAttribute(match.Value,"src")??"").ToList();
+        return EditorImageTag.Matches(html??"").Cast<Match>().Select(match=>EditorImageSources(match.Value).FirstOrDefault()??"").ToList();
     }
     // Compare where the images sit as well as which attachments they represent.
     // Strip large previews before normalizing the surrounding markup.
     static string EditorContentLayout(string html) {
-        string slots=Regex.Replace(html??"",@"<img\b[^>]*>","<img>",RegexOptions.IgnoreCase);
+        string slots=EditorImageTag.Replace(html??"","<img>");
         return ProgressSnapshotHtml(slots,0,true).Replace("\r\n","\n").Replace("\r","\n");
     }
     static bool SameProgressEditorContent(string left,string right) {
@@ -460,7 +460,7 @@ internal sealed partial class FloatingWindow {
     }
     static string OutstandingEditorText(string html) {
         string source=OutstandingGalleryTag.Replace(html??"","");
-        var paragraph=Regex.Match(source,@"^\s*<p(?:\s[^>]*)?>(?<body>[\s\S]*)</p\s*>\s*$",RegexOptions.IgnoreCase);
+        var paragraph=Regex.Match(source,@"^\s*<p"+EditorTagEnd+@"(?<body>[\s\S]*)</p\s*>\s*$",RegexOptions.IgnoreCase);
         if(paragraph.Success && !Regex.IsMatch(paragraph.Groups["body"].Value,@"</?p\b",RegexOptions.IgnoreCase))source=paragraph.Groups["body"].Value;
         else return Plain(source);
         source=Regex.Replace(source,@"<br\s*/?>","\n",RegexOptions.IgnoreCase);
@@ -670,7 +670,7 @@ internal sealed partial class FloatingWindow {
                 clearImages.Click+=delegate{removeExistingImages=true;renderPreviews();feedback.Text="内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。";};
                 files.Click+=delegate{if(writing)return;using(var picker=new OpenFileDialog{Filter="图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif|所有文件|*.*",Multiselect=true}){if(picker.ShowDialog(dialog)!=DialogResult.OK)return;foreach(string path in picker.FileNames)try{using(var image=Image.FromFile(path))using(var stream=new MemoryStream()){image.Save(stream,System.Drawing.Imaging.ImageFormat.Png);pictures.Add(new PastedImage{Bytes=stream.ToArray()});}}catch{feedback.Text="部分文件无法读取，请选择 PNG、JPG、BMP 或 GIF 图片。";}renderPreviews();}};
                 gallery.Click+=async delegate{
-                    string body=removeExistingImages?Regex.Replace(originalHtml??"",@"<img\b[^>]*>","",RegexOptions.IgnoreCase):originalHtml??"";
+                    string body=removeExistingImages?OutstandingGalleryTag.Replace(originalHtml??"",""):originalHtml??"";
                     body+=String.Join("",pictures.Select(picture=>"<img src=\"data:image/png;base64,"+Convert.ToBase64String(picture.Bytes)+"\" alt=\"待保存的遗留事项图片\">"));
                     await ShowImageGallery(id,body+(noteEditor.Html??""),dialog,"当前遗留事项（含未保存图片）");
                 };
@@ -851,7 +851,10 @@ internal sealed partial class FloatingWindow {
             var history=await ReadHistory(id);var shared=ReadShared(history);int index=0;
             foreach(var item in shared.Items){index++;CollectImages(images,item.Html,title+" · 遗留事项 "+index);CollectImages(images,item.NoteHtml,title+" · 遗留事项 "+index+" · 备注");}
             foreach(var note in DailyHistory(history))CollectImages(images,ProgressDisplayBody((string)note["comment"]),title+" · "+DayOf(note)+" 进展");
-            foreach(var note in history.Where(note=>DayOf(note)=="" && !((string)note["comment"]).Contains(SharedHeading)))CollectImages(images,(string)note["comment"],title+" · 备注");
+            foreach(var note in history) {
+                string html=(string)note["comment"];
+                if(DayOf(note)=="" && ClassifyOutstandingComment(html)==OutstandingCommentKind.Other)CollectImages(images,html,title+" · 备注");
+            }
             var relations=task["related_tasks"] as Dictionary<string,object>;if(relations!=null && relations.ContainsKey("subtask"))foreach(Dictionary<string,object> child in (IEnumerable)relations["subtask"])if(Convert.ToInt64(child["project_id"])==Convert.ToInt64(task["project_id"]))queue.Enqueue(Convert.ToInt64(child["id"]));
         }
         return images;

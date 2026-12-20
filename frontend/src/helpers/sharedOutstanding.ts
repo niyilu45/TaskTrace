@@ -34,12 +34,34 @@ export function numberOutstandingItems(items: ReadonlyArray<OutstandingItem>) {
 
 function outstandingContent(li: Element) {
 	const clone = li.cloneNode(true) as Element
-	const note = clone.querySelector(outstandingNoteSelector)
-	const noteHtml = note?.innerHTML || ''
-	note?.remove()
+	// Older peers copied only the row's inner HTML. Like sync, consume all
+	// direct state markers, using the last one for fields missing on the row.
+	let legacy: Element | undefined
+	for (const marker of clone.querySelectorAll(':scope > span[data-tasktrace-outstanding-state="true"]')) {
+		legacy = marker
+		marker.remove()
+	}
+	const status = li.hasAttribute('data-done') ? li : legacy
+	const done = status?.getAttribute('data-done') === 'true'
+	const completedAt = li.getAttribute('data-completed-at') ?? status?.getAttribute('data-completed-at')
+	const schedule = li.hasAttribute('data-reminder') || li.hasAttribute('data-reminder-repeat') ? li : legacy
+	const repeatRule = schedule?.getAttribute('data-reminder-repeat')
+	let noteHtml = ''
+	for (const note of clone.querySelectorAll(outstandingNoteSelector)) {
+		// Once a note is detached its nested notes no longer belong to this row.
+		if (note.closest('li') !== clone) continue
+		noteHtml += note.innerHTML
+		note.remove()
+	}
 	return {
 		html: deduplicateHtmlImages(clone.innerHTML),
 		...(noteHtml ? {note: deduplicateHtmlImages(noteHtml)} : {}),
+		done,
+		priority: priority(li.getAttribute('data-priority')),
+		completion: manualCompletion(li.getAttribute('data-progress') ?? legacy?.getAttribute('data-progress')),
+		completedAt: done && completedAt ? completedAt : undefined,
+		reminderAt: schedule?.getAttribute('data-reminder') || undefined,
+		...(repeatRule ? {repeatRule} : {}),
 	}
 }
 
@@ -61,7 +83,11 @@ export function sharedOutstanding(history: TaskComment[]): {id: number | undefin
 	const record = [...history].sort((a, b) => (b.id || 0) - (a.id || 0)).find(note => isOutstandingComment(note.comment || ''))
 	if (record) {
 		const doc = new DOMParser().parseFromString(record.comment || '', 'text/html')
-		const list = doc.querySelector('h3 + ul') || Array.from(doc.querySelectorAll('ul')).find(candidate => candidate.querySelector(':scope > li[data-id]'))
+		let list = doc.querySelector('h3 + ul') || Array.from(doc.querySelectorAll('ul')).find(candidate => candidate.querySelector(':scope > li[data-id]'))
+		// The first heading or tagged bullet can be inside a note on a legacy row.
+		for (let parent = list?.parentElement; parent; parent = parent.parentElement) {
+			if (parent.tagName === 'LI' && parent.parentElement) list = parent.parentElement
+		}
 		const entries = list ? Array.from(list.children).filter(child => child.tagName === 'LI') : []
 		// Reserve explicit IDs first, as in the floating editor and team sync.
 		const reserved = new Set<string>()
@@ -74,7 +100,6 @@ export function sharedOutstanding(history: TaskComment[]): {id: number | undefin
 		return {
 			id: record.id,
 			items: entries.map((li, index) => {
-				const content = outstandingContent(li)
 				let id = ids[index]
 				if (!id) {
 					const prefix = `item-${index}`
@@ -82,16 +107,7 @@ export function sharedOutstanding(history: TaskComment[]): {id: number | undefin
 					for (let suffix = 1; reserved.has(id); suffix++) id = `${prefix}-${suffix}`
 					reserved.add(id)
 				}
-				return {
-					id,
-					...content,
-					done: li.getAttribute('data-done') === 'true',
-					priority: priority(li.getAttribute('data-priority')),
-					completion: manualCompletion(li.getAttribute('data-progress')),
-					completedAt: li.getAttribute('data-completed-at') || undefined,
-					reminderAt: li.getAttribute('data-reminder') || undefined,
-					...(li.getAttribute('data-reminder-repeat') ? {repeatRule: li.getAttribute('data-reminder-repeat')!} : {}),
-				}
+				return {id, ...outstandingContent(li)}
 			}),
 		}
 	}

@@ -142,15 +142,6 @@ func taskTraceRecordOutstandingActivity(s *xorm.Session, actor *user.User, taskI
 }
 
 func taskTraceOutstandingLocalActivity(body string) bool {
-	if !strings.Contains(body, taskTraceOutstandingActivityType) {
-		return false
-	}
-	doc, _ := html.Parse(strings.NewReader(body))
-	local := false
-	taskTraceWalk(doc, func(n *html.Node) {
-		if taskTraceAttribute(n, taskTraceOutstandingTypeAttribute) == taskTraceOutstandingActivityType && taskTraceAttribute(n, "data-tasktrace-local") == "true" {
-			local = true
-		}
-	})
-	return local
+	n := taskTraceItemActivityNode(body)
+	return n != nil && taskTraceAttribute(n, "data-tasktrace-local") == "true"
 }

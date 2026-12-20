@@ -683,7 +683,10 @@ internal sealed partial class FloatingWindow {
             bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
             fake.SeedAttachment(9901,stream.ToArray());
         }
-        fake.Seed(taskId,prefix+"<p>网页添加的备注</p><ul><li><p>嵌套说明</p></li></ul><p><img src=\"/api/v1/tasks/48/attachments/9901\"></p>"+suffix);
+        string legacy="<span data-tasktrace-outstanding-state='true' hidden data-done=true data-progress=45 data-reminder='2031-04-05T06:07:08Z'></span>";
+        string legacyPrefix=prefix.Replace("<p>网页遗留事项</p>",legacy+"<p>第一行<br><br>第三行</p>");
+        fake.Seed(taskId,legacyPrefix+"<p>网页添加的备注</p><ul><li><p>嵌套说明<br>下一行</p>"+
+            "<img alt='A > B' data-tasktrace-src='/api/v1/tasks/48/attachments/9901' src='blob:preview'></li></ul>"+suffix);
         var lifetime=EditOutstanding(taskId,false,false,"web-note");
         Form dialog=null;Exception failure=null;
         try {
@@ -705,7 +708,11 @@ internal sealed partial class FloatingWindow {
             await SaveUntil(()=>save.Enabled && feedback.Text!="正在保存遗留事项…","Saving the web note did not finish");
             var saved=ReadShared(fake.Notes(taskId)).Items.Single();
             SaveCheck(Plain(saved.NoteHtml).Contains("悬浮窗修改网页备注") && editor.ImageCount==1 &&
-                !unsavedUpdateEditors.Last().IsDirty(),"Saving a web-created note failed: "+feedback.Text);
+                ProgressEditorImageKeys(saved.NoteHtml).Single()=="/api/v1/tasks/48/attachments/9901" &&
+                saved.NoteHtml.IndexOf("<li",StringComparison.OrdinalIgnoreCase)>=0 && Plain(saved.NoteHtml).Contains("下一行") &&
+                saved.Done && saved.Completion==45 && saved.ReminderAt=="2031-04-05T06:07:08Z" &&
+                saved.Html=="<p>第一行<br><br>第三行</p>" && !unsavedUpdateEditors.Last().IsDirty(),
+                "Saving a web-created note lost legacy state, line breaks or nested image: "+feedback.Text);
             Console.WriteLine("PASS editing and saving a web-created outstanding note retains images and a clean saved baseline.");
             int uploads=fake.AttachmentWrites, writes=fake.OutstandingWrites;
             const string image="<img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6AAAAAElFTkSuQmCC'>";

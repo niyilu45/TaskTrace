@@ -62,6 +62,31 @@ type taskTraceUndoList struct {
 	priorities map[string]string
 }
 
+// Only a single direct note can safely contain list bullets. The field
+// merger would flatten multiple notes or mistake an unmarked sublist for a title.
+func taskTraceUndoStableRow(row *html.Node) bool {
+	if strings.TrimSpace(taskTraceAttribute(row, "data-id")) == "" {
+		return false
+	}
+	const marker = "data-tasktrace-outstanding-note"
+	hasNote := false
+	for child := range row.ChildNodes() {
+		note := taskTraceOutstandingNoteNode(child) || taskTraceAttribute(child, marker) == "true"
+		if note {
+			if hasNote || child.Data != "aside" {
+				return false
+			}
+			hasNote = true
+		}
+		for n := range child.Descendants() {
+			if n.Type == html.ElementNode && ((!note && n.Data == "li") || taskTraceOutstandingNoteNode(n) || taskTraceAttribute(n, marker) == "true") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func taskTraceUndoListOf(body string) (taskTraceUndoList, bool) {
 	if body == "" {
 		return taskTraceUndoList{
@@ -71,26 +96,36 @@ func taskTraceUndoListOf(body string) (taskTraceUndoList, bool) {
 	}
 	// Only rebase a standalone checklist with unique, stable item IDs. A
 	// legacy daily report can also contain list items and must stay intact.
-	doc, nodes := taskTraceTeamRawOutstandingNodes(body, false)
-	if doc == nil {
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
 		return taskTraceUndoList{}, false
 	}
-	if heading := taskTraceFirstHeading(doc); heading != nil && taskTraceAttribute(heading, taskTraceOutstandingTypeAttribute) == taskTraceOutstandingType {
+	heading := taskTraceFirstHeading(doc)
+	root := taskTraceOutstandingListNode(heading)
+	if root == nil {
+		return taskTraceUndoList{}, false
+	}
+	for _, row := range taskTraceOutstandingRows(root, false) {
+		if !taskTraceUndoStableRow(row) {
+			return taskTraceUndoList{}, false
+		}
+	}
+	if taskTraceAttribute(heading, taskTraceOutstandingTypeAttribute) == taskTraceOutstandingType {
 		if label := heading.FirstChild; label != nil && label.Type == html.TextNode && label.NextSibling == nil {
 			label.Data = taskTraceOutstandingHeading
 			body = taskTraceTeamRenderDocument(doc)
 		}
 	}
-	list, err := taskTraceParseOutstanding([]*TaskComment{{
+	list, err := taskTraceParseOutstandingRows([]*TaskComment{{
 		ID:      1,
 		Comment: body,
-	}})
+	}}, false)
 	if err != nil || list.comment == nil || taskTraceValidateItemIDs(list.items) != nil ||
 		taskTraceTeamCanonicalHTML(body, nil) != taskTraceTeamCanonicalHTML(list.render(), nil) {
 		return taskTraceUndoList{}, false
 	}
 	items, order := taskTraceTeamOutstandingItems(body)
-	if len(order) != len(list.items) || len(nodes) != len(order) {
+	if len(order) != len(list.items) {
 		return taskTraceUndoList{}, false
 	}
 	return taskTraceUndoList{

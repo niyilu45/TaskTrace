@@ -1,6 +1,45 @@
 import {describe, it, expect, vi} from 'vitest'
 vi.mock('@/client/generated', () => ({}))
 import {sharedOutstanding, outstandingHtml, numberOutstandingItems, hasOutstandingNote, outstandingDisplayHtml} from './sharedOutstanding'
+import {isOutstandingActivity, isOutstandingComment} from './tasktraceCommentTypes'
+
+describe('outstanding activity snapshots', () => {
+	const activity = '<p data-tasktrace-comment-type="item-activity" data-item-id="one">修改遗留事项</p>'
+	const snapshot = (content: string) => `<section data-tasktrace-review-change="1" hidden><div data-review-field="after">${content}</div></section>`
+	const list = {id: 4, comment: '<h3>TaskTrace 遗留事项清单</h3><ul><li data-id="one">原文</li></ul>'}
+
+	it.each([
+		'<aside data-tasktrace-outstanding-note="true" hidden>备注</aside>',
+		'<h3>TaskTrace 遗留事项清单</h3><ul><li data-id="copy">副本</li></ul>',
+		'<h3 data-tasktrace-comment-type="outstanding">标题</h3>',
+	])('ignores checklist markers in a newer review snapshot containing %s', content => {
+		const comment = activity + snapshot(content)
+		expect(sharedOutstanding([list, {id: 5, comment}])).toMatchObject({id: 4, items: [{id: 'one', html: '原文'}]})
+		expect(isOutstandingActivity(comment)).toBe(true)
+		expect(isOutstandingComment(snapshot(content))).toBe(false)
+	})
+
+	it('gives a body-level activity precedence even when snapshot markup is missing', () => {
+		const wrapped = `<div>${activity}</div>${list.comment}`
+		expect(isOutstandingActivity(wrapped)).toBe(true)
+		expect(isOutstandingComment(wrapped)).toBe(false)
+		expect(isOutstandingComment(activity + list.comment)).toBe(false)
+		expect(isOutstandingActivity(snapshot(activity))).toBe(false)
+	})
+
+	it('recognizes real lists containing pasted activities, including older lists without a heading', () => {
+		const note = `<aside data-tasktrace-outstanding-note="true" hidden>${activity}</aside>`
+		for (const comment of [
+			list.comment.replace('原文', activity),
+			list.comment + activity,
+			`<ul><li data-id="one">原文${note}</li></ul>`,
+		]) {
+			expect(isOutstandingActivity(comment)).toBe(false)
+			expect(isOutstandingComment(comment)).toBe(true)
+		}
+	})
+})
+
 describe('shared outstanding', () => {
 	it('marks meaningful notes including images, but excludes empty editor placeholders', () => {
 		for (const note of [undefined, '', ' \n ', '<p><br></p>', '<p>&nbsp;\u200b</p>', '<!-- comment -->', '<style>p { color: red; }</style>']) {
@@ -70,6 +109,48 @@ describe('shared outstanding', () => {
 			{id: 'b', html: 'two', done: true, priority: 2, completion: 0, completedAt: '2026-09-18T08:00:00.000Z', reminderAt: undefined},
 		])
 		expect(outstandingHtml([shared])).toBe('<ol><li><span>[P4] · 0%</span> one</li></ol>')
+	})
+
+	it('restores legacy item state by field group and respects explicit resets on the row', () => {
+		const completed = '2026-09-18T08:00:00Z'
+		const reminder = '2026-09-19T09:00:00Z'
+		const state = `<span data-tasktrace-outstanding-state="true" hidden data-done="true" data-completed-at="${completed}" data-progress="40" data-reminder="${reminder}" data-reminder-repeat="weekly"></span>`
+		const read = (attrs: string, marker = state) => sharedOutstanding([{id: 2, comment: `<h3>TaskTrace 遗留事项清单</h3><ul><li data-id="a" ${attrs}>${marker}<p>事项</p></li></ul>`}]).items[0]
+		const restored = {id: 'a', html: '<p>事项</p>', priority: 7, done: true, completedAt: completed, completion: 40, reminderAt: reminder, repeatRule: 'weekly'}
+		expect(read('data-priority="2"')).toEqual({...restored, priority: 2})
+		expect(read('data-progress="0"')).toEqual({...restored, completion: 0})
+		expect(read('data-done="false"')).toEqual({...restored, done: false, completedAt: undefined})
+		expect(read('data-completed-at=""')).toEqual({...restored, completedAt: undefined})
+		expect(read('data-done="true"')).toEqual({...restored, completedAt: undefined})
+		expect(read(`data-completed-at="${reminder}"`)).toEqual({...restored, completedAt: reminder})
+		expect(read(`data-completed-at="${reminder}"`, '')).toMatchObject({done: false, completedAt: undefined})
+		expect(read(`data-reminder="${completed}"`)).toEqual({...restored, reminderAt: completed, repeatRule: undefined})
+		for (const cleared of ['data-reminder=""', 'data-reminder-repeat=""']) {
+			expect(read(cleared)).toEqual({...restored, reminderAt: undefined, repeatRule: undefined})
+		}
+	})
+
+	it('uses the last direct state span without interpreting nested content or note markup', () => {
+		const first = '<span data-tasktrace-outstanding-state="true" data-done="true"></span>'
+		const last = '<span data-tasktrace-outstanding-state="true" data-progress="30"></span>'
+		const body = `<p>正文${first}</p><span data-tasktrace-outstanding-state="false">普通文本</span>`
+		const note = `<ul><li data-id="nested">${first}备注</li></ul>`
+		const comment = `<h3>TaskTrace 遗留事项清单</h3><ul><li data-id="a">${first}${body}${last}<aside data-tasktrace-outstanding-note="true" hidden>${note}</aside></li></ul>`
+		expect(sharedOutstanding([{id: 2, comment}]).items).toMatchObject([{id: 'a', html: body, note, done: false, completion: 30}])
+	})
+
+	it('keeps a nested bullet’s note in its original row', () => {
+		const body = '父项<ul><li>子项<aside data-tasktrace-outstanding-note="true">子备注</aside></li></ul>'
+		const comment = `<h3>TaskTrace 遗留事项清单</h3><ul><li data-id="a">${body}<aside data-tasktrace-outstanding-note="true">父备注</aside></li></ul>`
+		expect(sharedOutstanding([{id: 3, comment}]).items).toMatchObject([{id: 'a', html: body, note: '父备注'}])
+	})
+
+	it('collects sibling notes in order without extracting a nested note twice', () => {
+		const first = '<p>第一段</p><aside data-tasktrace-outstanding-note="true">嵌套</aside>'
+		const second = '<p>第二段</p>'
+		const body = `<div>正文<aside data-tasktrace-outstanding-note="true">${first}</aside></div><aside data-tasktrace-outstanding-note="true">${second}</aside>`
+		const comment = `<h3>TaskTrace 遗留事项清单</h3><ul><li data-id="a">${body}</li></ul>`
+		expect(sharedOutstanding([{id: 3, comment}]).items).toMatchObject([{id: 'a', html: '<div>正文</div>', note: first + second}])
 	})
 
 	it('imports the latest legacy list as individual unfinished items', () => {
