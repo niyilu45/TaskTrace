@@ -868,6 +868,18 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
 	})
 
+	it.each(['012', '021', '102', '120', '201', '210'])('retains the order of independent additions from %s', order => {
+		const changes = [...order].map(digit => 'Top' + digit + '<br>A<br>B<br>End' + digit)
+		const notes = [
+			revision(1, 'base', paragraphs('A<br>B'), ''),
+			...changes.map((value, i) => revision(i + 2, 'edit-' + i, paragraphs(value))),
+		].reverse()
+		const lines = (prefix: string) => [...order].map(digit => prefix + digit).join('<br>')
+		const expected = paragraphs(lines('Top') + '<br>A<br>B<br>' + lines('End'))
+		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+	})
+
 	it('keeps both alternatives but shows the same moved image just once', () => {
 		const notes = [
 			revision(1, 'base', paragraphs('A' + photoA + '<br>B'), ''),

@@ -23,33 +23,76 @@ import (
 	"golang.org/x/net/html"
 )
 
-// The floating editor stores several lines in a single paragraph. Compare
-// complete lines instead of appending two copies when one writer added a
-// break. Only one common original can establish the position of each edit.
+// A line at the start or end has a unique anchor. Keep the published
+// sequence first and preserve the order within each addition. An overlapping
+// run, a moved photo or two insertions in the middle still need review.
+func (layout *taskTraceParagraphLayout) joinEdgeLines(slot int, published string, edits []taskTraceParagraphEdit) (string, bool) {
+	if slot != 0 && slot != 2*len(layout.original) {
+		return "", false
+	}
+	result := published
+	for _, edit := range edits {
+		before, next := layout.aligned[edit.before][slot], layout.aligned[edit.after][slot]
+		if before == next || strings.Contains(result, next) {
+			continue
+		}
+		if before != "" {
+			return "", false
+		}
+		if strings.Contains(next, result) {
+			result = next
+		} else {
+			result += next
+		}
+	}
+	blocks, ok := taskTraceDiscussionBlocks(result)
+	if !ok {
+		return "", false
+	}
+	seen := map[string]bool{}
+	photos := map[string]int{}
+	for i, block := range blocks {
+		if seen[block] || (!taskTraceNonblankParagraph(block) && !strings.Contains(block, "<img ")) ||
+			!taskTraceCheckLinePhotos(block, i, photos) {
+			return "", false
+		}
+		seen[block] = true
+	}
+	return result, true
+}
+
+// Daily history has no choice dialog. Keep complete alternatives whenever
+// the same line was changed in incompatible ways.
+func taskTraceMergeSoftLines(original string, choices [][]string) string {
+	edits := make([]taskTraceParagraphEdit, 0, len(choices))
+	for _, option := range choices {
+		if len(option) != 1 {
+			return ""
+		}
+		edits = append(edits, taskTraceParagraphEdit{before: original, after: option[0]})
+	}
+	plan, ok := taskTracePlanSoftLines(original, edits)
+	if !ok || plan.disputed {
+		return ""
+	}
+	return plan.base
+}
+
+// Apply independent insertions and removals to every conflict choice, even
+// if the editor stored the whole note as a single paragraph.
 func taskTracePlanSoftLines(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
-	if len(changes) == 0 {
+	const br, boundary = "<br/>", "</p><p>"
+	if len(changes) == 0 || (!strings.Contains(shared, br) && !slices.ContainsFunc(changes, func(edit taskTraceParagraphEdit) bool {
+		return strings.Contains(edit.before, br) || strings.Contains(edit.after, br)
+	})) {
 		return taskTraceParagraphPlan{}, false
 	}
 	original := changes[0].before
-	choices := [][]string{{shared}}
-	for _, edit := range changes {
-		if edit.before != original {
-			return taskTraceParagraphPlan{}, false
-		}
-		choices = append(choices, []string{edit.after})
+	layout := taskTraceParagraphLayout{
+		positions: map[string]int{},
+		aligned:   map[string][]string{},
+		softLines: true,
 	}
-	merged := taskTraceMergeSoftLines(original, choices)
-	return taskTraceParagraphPlan{base: merged}, merged != ""
-}
-
-func taskTraceMergeSoftLines(original string, choices [][]string) string {
-	const br, boundary = "<br/>", "</p><p>"
-	if !strings.Contains(original, br) && !slices.ContainsFunc(choices, func(c []string) bool {
-		return len(c) == 1 && strings.Contains(c[0], br)
-	}) {
-		return ""
-	}
-	layout := taskTraceParagraphLayout{positions: map[string]int{}, aligned: map[string][]string{}}
 	opening := ""
 	photos := map[string]int{}
 	align := func(block string) []string {
@@ -85,35 +128,33 @@ func taskTraceMergeSoftLines(original string, choices [][]string) string {
 		}
 		return slots
 	}
-	base := align(original)
-	if base == nil {
-		return ""
+	if align(original) == nil || align(shared) == nil {
+		return taskTraceParagraphPlan{}, false
 	}
-	merged := slices.Clone(base)
-	for _, choice := range choices {
-		if len(choice) != 1 {
+	for _, edit := range changes {
+		if edit.before != original || align(edit.after) == nil {
+			return taskTraceParagraphPlan{}, false
+		}
+	}
+	plan, ok := layout.plan(shared, changes, nil)
+	if !ok {
+		return taskTraceParagraphPlan{}, false
+	}
+	render := func(blocks string) string {
+		text := strings.ReplaceAll(blocks, boundary, "")
+		if len(text) <= len("<p></p>") || strings.TrimSpace(html.UnescapeString(text[len("<p>"):len(text)-len("</p>")])) == "" {
 			return ""
 		}
-		lines := align(choice[0])
-		if lines == nil {
-			return ""
-		}
-		for i, line := range lines {
-			if line == base[i] || line == merged[i] {
-				continue
-			}
-			if merged[i] != base[i] {
-				return ""
-			}
-			merged[i] = line
+		return opening + strings.ReplaceAll(blocks[len("<p>"):], boundary, br)
+	}
+	plan.base = render(plan.base)
+	for i, choice := range plan.choices {
+		plan.choices[i] = render(choice)
+		if plan.choices[i] == "" {
+			return taskTraceParagraphPlan{}, false
 		}
 	}
-	result := strings.Join(merged, "")
-	text := strings.ReplaceAll(result, boundary, "")
-	if len(text) <= len("<p></p>") || strings.TrimSpace(html.UnescapeString(text[len("<p>"):len(text)-len("</p>")])) == "" {
-		return ""
-	}
-	return opening + strings.ReplaceAll(result[len("<p>"):], boundary, br)
+	return plan, plan.base != ""
 }
 
 func taskTraceCheckLinePhotos(content string, slot int, photos map[string]int) bool {

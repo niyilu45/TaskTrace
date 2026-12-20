@@ -596,7 +596,7 @@ internal sealed partial class FloatingWindow {
             }
             lines.Add("<p>"+String.Concat(parts.GetRange(from,parts.Count-from))+"</p>");
             if(keys==null)keys=lines.Select(OutstandingBlockKey).ToList();
-            var slots=AlignOutstandingParagraphs(keys,lines,positions);
+            var slots=AlignOutstandingParagraphs(keys,lines,positions,true);
             if(slots==null)return null;
             if(source==null){source=slots;merged=(string[])source.Clone();}
             for(int i=0;i<slots.Length;i++) {
@@ -608,8 +608,18 @@ internal sealed partial class FloatingWindow {
                     photos[key]=i;
                 }
                 if(slots[i]==source[i] || slots[i]==merged[i])continue;
-                if(merged[i]!=source[i])return null;
-                merged[i]=slots[i];
+                if(merged[i]==source[i]){merged[i]=slots[i];continue;}
+                if(i!=0 && i!=slots.Length-1)return null;
+                string joined=JoinOutstandingInsertions(merged[i],slots[i],true);
+                if(joined==null)return null;
+                var keysInRun=new HashSet<string>(StringComparer.Ordinal);
+                foreach(string line in ProgressBlocks(joined)) {
+                    if(!AnchorProgressParagraph(line) && !line.Contains("<img"))return null;
+                    foreach(Match part in ProgressTags.Matches(line)) {
+                        if(Regex.IsMatch(part.Value,@"^<img\b",RegexOptions.IgnoreCase) && !keysInRun.Add(BranchImageKey(part.Value)))return null;
+                    }
+                }
+                merged[i]=joined;
             }
         }
         if(separator==null)return null;

@@ -66,6 +66,24 @@ describe('independent outstanding note edits', () => {
 		}
 	})
 
+	it('keeps published lines before independent additions, even when the response is retried', () => {
+		const base = p('A<br>B')
+		const live = p('Top<br>A<br>B<br>Bottom' + image(3))
+		const mine = p('Start<br>A<br>B<br>End' + image(4))
+		const expected = p('Top<br>Start<br>A<br>B<br>Bottom' + image(3) + '<br>End' + image(4))
+		expect(mergeOutstandingNote(base, mine, live)).toBe(expected)
+		expect(mergeOutstandingNote(base, mine, expected)).toBe(expected)
+		expect(mergeOutstandingNote(base, live, expected)).toBe(expected)
+	})
+
+	it.each([
+		['A<br>X<br>Y', 'A<br>Y<br>Z'],
+		['A<br>X' + image(2), 'A<br>Y' + image(2)],
+		['A<br>X', 'A<br><br>Y'],
+	])('does not silently combine ambiguous additions %s and %s', (left, right) => {
+		expect(mergeOutstandingNote(p('A'), p(left), p(right))).toBeUndefined()
+	})
+
 	it('retries a line change with a stable neighboring anchor without duplicating it', () => {
 		const original = p('A<br>B<br>C<br>D')
 		for (const [mine, expected] of [

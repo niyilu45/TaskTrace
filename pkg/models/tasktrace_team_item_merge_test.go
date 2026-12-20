@@ -215,6 +215,67 @@ func TestTaskTraceTeamItemFieldMerge(t *testing.T) {
 		require.False(t, taskTraceItemDeltaAccepted(checked, checked.Tasks[0], field, canonical(again), canonical(same+note)))
 		require.True(t, taskTraceItemDeltaAccepted(checked, checked.Tasks[0], field, canonical(again), canonical(again+note)))
 	})
+	t.Run("AgreeAfterReopen", func(t *testing.T) {
+		initial := state(` data-done="true" data-completed-at="2026-12-18T07:00:00Z" data-progress="40"`) + body
+		reopened := state(` data-progress="60"`) + body
+		offline := state(` data-done="true" data-completed-at="2026-12-18T08:00:00Z" data-progress="75"`) + body + note
+		fresh := state(` data-done="true" data-completed-at="2026-12-18T09:00:00Z" data-progress="75"`) + body
+		writers := []TaskTraceTeamSnapshot{
+			peer("offline", initial, offline),
+			peer("fresh", reopened, fresh),
+		}
+		merge := func(rows []TaskTraceTeamSnapshot) (string, []TaskTraceTeamConflictOption) {
+			value, options, ok := taskTraceMergeItemParts(rows, "root", field, reopened, TaskTraceTeamTask{})
+			require.True(t, ok)
+			return canonical(value), options
+		}
+		_, options := merge(writers[:1])
+		require.Len(t, options, 2, "an offline recheck alone must not erase the reopen")
+		for range 2 {
+			value, choices := merge(writers)
+			require.Empty(t, choices)
+			require.Equal(t, canonical(fresh+note), value)
+			slices.Reverse(writers)
+		}
+
+		different := state(` data-done="true" data-completed-at="2026-12-18T09:00:00Z" data-progress="0"`) + body
+		writers[1] = peer("fresh", reopened, different)
+		_, options = merge(writers)
+		require.GreaterOrEqual(t, len(options), 2)
+		for _, option := range options {
+			require.Contains(t, option.Value, "09:00:00Z")
+			require.Contains(t, option.Value, "memo")
+		}
+
+		writers[1] = peer("legacy", reopened, fresh)
+		base := writers[1].Base["root"]
+		base.inferred = true
+		writers[1].Base["root"] = base
+		_, options = merge(writers)
+		require.NotEmpty(t, options, "an inferred baseline cannot confirm the reopen")
+	})
+	t.Run("ReopenAndTwoChecks", func(t *testing.T) {
+		initial := state(` data-done="true" data-completed-at="2026-12-18T07:00:00Z"`) + body
+		published := state(` data-done="true" data-completed-at="2026-12-18T08:00:00Z"`) + body
+		offline := state(` data-done="true" data-completed-at="2026-12-18T09:00:00Z"`) + body
+		writers := []TaskTraceTeamSnapshot{
+			peer("reopened", initial, state("")+body),
+			peer("checked", initial, offline+note),
+		}
+		for range 2 {
+			_, options, ok := taskTraceMergeItemParts(writers, "root", field, published, TaskTraceTeamTask{})
+			require.True(t, ok)
+			require.Len(t, options, 2)
+			require.ElementsMatch(t, []string{
+				canonical(published + note),
+				canonical(state("") + body + note),
+			}, []string{
+				canonical(options[0].Value),
+				canonical(options[1].Value),
+			})
+			slices.Reverse(writers)
+		}
+	})
 	t.Run("IndependentChangesAndReplay", func(t *testing.T) {
 		base := state(` data-progress="80"`) + body + note
 		reset := peer("a", base, state(` data-progress="0"`)+body+note)

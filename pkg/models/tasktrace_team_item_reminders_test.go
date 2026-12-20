@@ -42,9 +42,25 @@ func TestTaskTraceSharedWeeklySchedules(t *testing.T) {
 		require.Equal(t, base, schedule("2030-01-07T09:00:00.0000000+08:00", other))
 		require.NotEqual(t, base, schedule("2030-01-07T01:00:00.000000001Z", rule))
 		require.Equal(t, schedule("2030-01-07T09:00:00+08:00", ""), schedule(stamp, ""))
-		for _, unknown := range []string{"weekly", "{", strings.TrimSuffix(rule, "}") + `,"exceptions":["2030-03-04"]}`} {
+		for _, unknown := range []string{
+			"weekly", "{", strings.TrimSuffix(rule, "}") + `,"exceptions":["2030-03-04"]}`,
+			strings.ReplaceAll(rule, "[1,3,5]", "[1,null,5]"),
+			strings.TrimSuffix(rule, "}") + `,"times":null}`,
+		} {
 			value := schedule(stamp, unknown)
 			require.Equal(t, taskTraceScheduleAttributes(stamp, unknown), value)
+			_, ok := taskTracePlanWeeklyTimes(value, []taskTraceParagraphEdit{{base, wed}})
+			require.False(t, ok)
+		}
+	})
+	t.Run("SubNanosecondSchedules", func(t *testing.T) {
+		const exact = "2030-01-07T01:00:00.123456789Z"
+		const precise = "2030-01-07T09:00:00.1234567894+08:00"
+		require.Equal(t, schedule(exact, rule), schedule("2030-01-07T09:00:00.1234567890+08:00", rule))
+		for _, repeat := range []string{"", rule} {
+			value := schedule(precise, repeat)
+			require.Equal(t, taskTraceScheduleAttributes(precise, repeat), value)
+			require.NotEqual(t, schedule(exact, repeat), value)
 			_, ok := taskTracePlanWeeklyTimes(value, []taskTraceParagraphEdit{{base, wed}})
 			require.False(t, ok)
 		}

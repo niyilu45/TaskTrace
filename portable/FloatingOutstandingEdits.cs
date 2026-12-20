@@ -83,7 +83,7 @@ internal sealed partial class FloatingWindow {
     static bool OutstandingBlock(string block) {
         return CompleteProgressParagraph(block) || Regex.IsMatch(block,@"^<img\b",RegexOptions.IgnoreCase);
     }
-    static string[] AlignOutstandingParagraphs(List<string> original,List<string> blocks,Dictionary<string,int> positions) {
+    static string[] AlignOutstandingParagraphs(List<string> original,List<string> blocks,Dictionary<string,int> positions,bool softLines=false) {
         if(blocks==null || blocks.Count==0 || !blocks.All(OutstandingBlock))return null;
         var keys=blocks.Select(OutstandingBlockKey).ToList();
         if(keys.Distinct().Count()!=keys.Count)return null;
@@ -91,6 +91,14 @@ internal sealed partial class FloatingWindow {
         for(int i=1;i<counts.Length;i+=2)counts[i]=1;
         var edits=new List<ProgressEdit>();
         SplitProgressEdits(original,keys,0,edits);
+        if(softLines && original.Count==1 && keys.Count>=3) {
+            int anchor=keys.IndexOf(original[0]);
+            if(anchor>0 && anchor+1<keys.Count && AnchorProgressParagraph(blocks[anchor])) {
+                counts[0]=anchor;
+                counts[2]=keys.Count-anchor-1;
+                edits.Clear();
+            }
+        }
         foreach(var edit in edits) {
             if(edit.Start==edit.End)counts[2*edit.Start]=edit.Length;
             else if(edit.Length==0)for(int j=edit.Start;j<edit.End;j++)counts[2*j+1]=0;
@@ -108,7 +116,7 @@ internal sealed partial class FloatingWindow {
         }
         return result;
     }
-    static string JoinOutstandingInsertions(string left,string right) {
+    static string JoinOutstandingInsertions(string left,string right,bool keepOrder=false) {
         var a=ProgressBlocks(left).Select(OutstandingBlockKey).ToList();
         var b=ProgressBlocks(right).Select(OutstandingBlockKey).ToList();
         // A retry may already contain the other writer's entire run. Keep its
@@ -118,7 +126,7 @@ internal sealed partial class FloatingWindow {
         at=a.IndexOf(b[0]);
         if(at>=0 && a.Skip(at).Take(b.Count).SequenceEqual(b))return left;
         if(a.Intersect(b).Any())return null;
-        return String.CompareOrdinal(a[0],b[0])<0?left+right:right+left;
+        return keepOrder || String.CompareOrdinal(a[0],b[0])<0?left+right:right+left;
     }
     static string MergeOutstandingParagraphs(string original,string proposed,string latest) {
         var source=ProgressBlocks(original);
@@ -139,7 +147,7 @@ internal sealed partial class FloatingWindow {
                 else if(Regex.IsMatch(left,@"<img\b",RegexOptions.IgnoreCase)!=Regex.IsMatch(right,@"<img\b",RegexOptions.IgnoreCase))
                     value=MergeProgressEdgeImages(before,new List<List<string>>{new List<string>{left},new List<string>{right}});
                 if(value==null && !inserted && left!="" && right!="")
-                    value=MergeIndependentLines(before,new List<List<string>>{new List<string>{left},new List<string>{right}});
+                    value=MergeIndependentLines(before,new List<List<string>>{new List<string>{right},new List<string>{left}});
                 if(value==null)return null;
             }
             mine[i]=value;

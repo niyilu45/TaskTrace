@@ -163,3 +163,52 @@ func TestTaskTraceReapplyNoteDecision(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskTraceReapplyDescription(t *testing.T) {
+	conflict := func(extra string) TaskTraceTeamConflict {
+		first := "<p>First<br/>Tail" + extra + "</p>"
+		return TaskTraceTeamConflict{Field: "description", Base: first, Options: []TaskTraceTeamConflictOption{
+			{Author: "alice", Value: first},
+			{Author: "bob", Value: "<p>Second<br/>Tail" + extra + "</p>"},
+		}}
+	}
+	reviewed, fresh := conflict(""), conflict("<br/>Extra")
+	chosen := reviewed.Options[1].Value
+	value, ok := reviewed.reapplyDescription(fresh, chosen)
+	require.True(t, ok)
+	require.Equal(t, fresh.Options[1].Value, value)
+	restored, ok := fresh.reapplyDescription(reviewed, value)
+	require.True(t, ok)
+	require.Equal(t, chosen, restored)
+	_, ok = reviewed.reapplyDescription(fresh, "<p>Not a choice</p>")
+	require.False(t, ok)
+	for name, change := range map[string]func(*TaskTraceTeamConflict){
+		"withdrawn":      func(c *TaskTraceTeamConflict) { c.Options = c.Options[:1] },
+		"another author": func(c *TaskTraceTeamConflict) { c.Options[1].Author = "eve" },
+		"additional option": func(c *TaskTraceTeamConflict) {
+			c.Options = append(c.Options, TaskTraceTeamConflictOption{Author: "eve", Value: "<p>Third</p>"})
+		},
+		"one sided edit": func(c *TaskTraceTeamConflict) { c.Options[1].Value = chosen },
+		"replaced disputed line": func(c *TaskTraceTeamConflict) {
+			c.Options[1].Value = strings.Replace(c.Options[1].Value, "Second", "Third", 1)
+		},
+		"removed choice": func(c *TaskTraceTeamConflict) { c.Options[1].Value = "" },
+		"missing base":   func(c *TaskTraceTeamConflict) { c.Base = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			current := conflict("<br/>Extra")
+			change(&current)
+			_, accepted := reviewed.reapplyDescription(current, chosen)
+			require.False(t, accepted)
+		})
+	}
+}
+
+func TestTaskTraceSharedLineEdges(t *testing.T) {
+	merge := func(left, right string) string {
+		return taskTraceMarkdownBranchBody("<p>A</p>", []string{"<p>" + left + "</p>", "<p>" + right + "</p>"})
+	}
+	require.Equal(t, "<p>X<br/>Z<br/>A<br/>Y<br/>W</p>", merge("X<br/>A<br/>Y", "Z<br/>A<br/>W"))
+	require.Equal(t, "<p>A<br/>X<br/>Y</p>", merge("A<br/>X", "A<br/>X<br/>Y"))
+	require.Equal(t, "<p>A<br/>X<br/>Y</p><p>A<br/>Y<br/>Z</p>", merge("A<br/>X<br/>Y", "A<br/>Y<br/>Z"))
+}

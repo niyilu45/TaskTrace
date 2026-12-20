@@ -153,6 +153,16 @@ internal sealed partial class FloatingWindow {
             if(MergeBranchBodies(order.Select(ch=>edits[ch-'0']),"<p>A<br>B<br>C</p>")!="<p>X<br>C<br>D</p>")
                 throw new Exception("Lost one of three concurrent line edits in order "+order);
         }
+        foreach(string order in new[]{"012","021","102","120","201","210"}) {
+            var entries=order.Select(ch=>"<p>Top"+ch+"<br>A<br>B<br>End"+ch+"</p>");
+            string expected="<p>"+String.Join("<br>",order.Select(ch=>"Top"+ch))+"<br>A<br>B<br>"+
+                String.Join("<br>",order.Select(ch=>"End"+ch))+"</p>";
+            if(MergeBranchBodies(entries,lines)!=expected)throw new Exception("Wrong insertion order: "+order);
+        }
+        string live="<p>Top<br>A<br>B<br>Bottom"+a+"</p>",mine="<p>Start<br>A<br>B<br>End"+b+"</p>";
+        string both="<p>Top<br>Start<br>A<br>B<br>Bottom"+a+"<br>End"+b+"</p>";
+        if(MergeOutstandingHtml(lines,mine,live)!=both || MergeOutstandingHtml(lines,mine,both)!=both)
+            throw new Exception("Outstanding line duplicated on retry");
         Func<string,string> para=letters=>String.Concat(letters.Select(ch=>"<p>"+ch+"</p>"));
         foreach(var tc in new[]{
             new[]{"AB","ABC","AXC","AXC"},new[]{"AB","CAB","CYB","CYB"},new[]{"AB","AXB","YXB","YXB"},
@@ -181,6 +191,9 @@ internal sealed partial class FloatingWindow {
         };
         separate("A<br>B","X<br>B","Y<br>B");
         separate("A<br>B","A","A<br>Y");
+        separate("A","A<br>X<br>Y","A<br>Y<br>Z");
+        separate("A","A<br>X"+a,"A<br>Y"+a);
+        separate("A","A<br>X","A<br><br>Y");
         separate("A<br>B","A<br>X<br>B","A<br>Y<br>B");
         separate("A<br>A","A<br>A<br>B","Y<br>A");
         separate("A"+a+"<br>B","X"+a+"<br>B","A<br>B<br>"+a);

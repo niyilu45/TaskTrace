@@ -163,3 +163,42 @@ func TestTaskTraceUndoIndependentText(t *testing.T) {
 	_, ok = taskTraceUndoItemValue("Body"+note, "Body"+draft, "Body"+note)
 	require.False(t, ok)
 }
+
+func TestTaskTraceUndoFirstGallery(t *testing.T) {
+	const a = `<img src="/api/v1/tasks/7/attachments/3"/>`
+	const b = `<img src="/api/v1/tasks/7/attachments/4"/>`
+	const c = `<img src="/api/v1/tasks/7/attachments/5"/>`
+	const d = `<img src="/api/v1/tasks/7/attachments/6"/>`
+	paragraph := func(body string) string { return "<p>" + body + "</p>" }
+	note := func(body string) string {
+		return `<aside data-tasktrace-outstanding-note="true" hidden="">` + body + `</aside>`
+	}
+
+	got, ok := taskTraceUndoItemValue("Title", "Title"+b+c, "Renamed"+a+b+c+d)
+	require.True(t, ok)
+	require.Equal(t, "Renamed"+a+d, parseTeamItemParts(got).fields[itemBody])
+
+	got, ok = taskTraceUndoItemValue("Title", "Title"+note(paragraph(b)), "Later"+note(paragraph(b)+paragraph(a)))
+	require.True(t, ok)
+	parts := parseTeamItemParts(got)
+	require.Equal(t, "Later", parts.fields[itemBody])
+	require.Equal(t, paragraph(a), parts.fields[itemNote])
+
+	for _, live := range []string{
+		a + d,
+		a + b + b + c,
+		a + b + d + c,
+		a + c + b,
+		a + paragraph(b) + c,
+		a + b + paragraph(c),
+	} {
+		_, ok = taskTraceUndoItemValue("Title", "Title"+b+c, "Title"+live)
+		require.False(t, ok, "ambiguous gallery %s", live)
+	}
+	_, ok = taskTraceUndoItemValue("Title", "Title"+b, "Title"+a+paragraph(b))
+	require.False(t, ok)
+	_, ok = taskTraceUndoItemValue("Title", "Draft"+b, "Later"+a+b)
+	require.False(t, ok)
+	_, ok = taskTraceUndoItemValue("Title", "Title"+note(paragraph(b)), "Title"+note(paragraph(c)))
+	require.False(t, ok)
+}

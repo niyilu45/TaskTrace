@@ -33,13 +33,23 @@ func taskTraceKnownWeeklyRule(raw string) *reminderRepeatRule {
 	if err != nil {
 		return nil
 	}
-	var keys map[string]json.RawMessage
+	var keys map[string]any
 	if json.Unmarshal([]byte(raw), &keys) != nil {
 		return nil
 	}
-	for key := range keys {
+	for key, value := range keys {
+		// Decoding null into an int invents Sunday, and a null times map
+		// silently removes the invalid override. Neither client accepts these.
+		if value == nil {
+			return nil
+		}
 		switch key {
-		case "weekdays", "startDate", "endDate", "time", "times":
+		case "weekdays":
+			days, ok := value.([]any)
+			if !ok || slices.Contains(days, nil) {
+				return nil
+			}
+		case "startDate", "endDate", "time", "times":
 		default:
 			return nil
 		}
@@ -58,6 +68,26 @@ func taskTraceScheduleAttributes(stamp, repeat string) string {
 	return result
 }
 
+// time.Parse accepts fractions longer than nine digits but truncates them.
+// Treat unrepresentable instants as opaque so merging an unrelated note
+// cannot change the key used by a client's snooze or dismissal.
+func taskTraceReminderInstant(stamp string) (time.Time, bool) {
+	due, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if i := strings.IndexAny(stamp, ".,"); i >= 0 {
+		fraction := stamp[i+1:]
+		if zone := strings.IndexAny(fraction, "Z+-"); zone >= 0 {
+			fraction = fraction[:zone]
+		}
+		if len(strings.TrimRight(fraction, "0")) > 9 {
+			return time.Time{}, false
+		}
+	}
+	return due, true
+}
+
 // Normalize only the merge inputs. Keep wire fingerprints and dismissal
 // receipts intact, including unknown legacy formats.
 func taskTraceComparableSchedule(node *html.Node) string {
@@ -65,8 +95,8 @@ func taskTraceComparableSchedule(node *html.Node) string {
 	if stamp == "" && repeat == "" {
 		return ""
 	}
-	due, err := time.Parse(time.RFC3339Nano, stamp)
-	if err != nil {
+	due, ok := taskTraceReminderInstant(stamp)
+	if !ok {
 		return taskTraceScheduleAttributes(stamp, repeat)
 	}
 	if repeat != "" {
@@ -74,6 +104,7 @@ func taskTraceComparableSchedule(node *html.Node) string {
 		if rule == nil {
 			return taskTraceScheduleAttributes(stamp, repeat)
 		}
+		var err error
 		repeat, err = rule.canonical()
 		if err != nil {
 			return taskTraceScheduleAttributes(stamp, taskTraceAttribute(node, "data-reminder-repeat"))
@@ -100,7 +131,7 @@ func taskTraceWeekFromSchedule(value string) (*reminderRepeatRule, taskTraceWeek
 		return nil, week, false
 	}
 	stamp := taskTraceAttribute(nodes[0], "data-reminder")
-	if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
+	if _, ok := taskTraceReminderInstant(stamp); !ok {
 		return nil, week, false
 	}
 	rule := taskTraceKnownWeeklyRule(taskTraceAttribute(nodes[0], "data-reminder-repeat"))

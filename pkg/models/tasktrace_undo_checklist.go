@@ -152,6 +152,28 @@ func (list *taskTraceUndoList) render() string {
 	return taskTraceTeamApplyOutstandingPriorities(taskTraceTeamOutstandingHTML(list.items, list.order), list.priorities)
 }
 
+// An empty original gallery has no paragraph to align the inverse against.
+// Only subtract an intact run of unique pictures, preserving other additions
+// and any later rename. A different wrapper is also a change to the picture.
+func taskTraceUndoFirstGallery(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
+	if len(changes) != 1 {
+		return taskTraceParagraphPlan{}, false
+	}
+	saved, ok := taskTraceTitleAndPictures(changes[0].before)
+	if !ok || saved[0] != changes[0].after || saved[1] == "" {
+		return taskTraceParagraphPlan{}, false
+	}
+	current, ok := taskTraceTitleAndPictures(shared)
+	if !ok {
+		return taskTraceParagraphPlan{}, false
+	}
+	prefix, suffix, found := strings.Cut(current[1], saved[1])
+	if !found || strings.HasSuffix(prefix, "<p>") || strings.HasPrefix(suffix, "</p>") {
+		return taskTraceParagraphPlan{}, false
+	}
+	return taskTraceParagraphPlan{base: current[0] + prefix + suffix}, true
+}
+
 func taskTraceUndoItemValue(before, after, live string) (string, bool) {
 	parse := func(value string) teamItemParts {
 		parts := parseTeamItemParts(value)
@@ -167,6 +189,9 @@ func taskTraceUndoItemValue(before, after, live string) (string, bool) {
 		}
 		if planner := taskTraceItemPlanner(i); planner != nil && current.fields[i] != saved.fields[i] {
 			merged, ok := taskTraceUndoText(value, saved.fields[i], current.fields[i], planner)
+			if !ok && (i == itemBody || (i == itemNote && value == "")) {
+				merged, ok = taskTraceUndoText(value, saved.fields[i], current.fields[i], taskTraceUndoFirstGallery)
+			}
 			if !ok {
 				return "", false
 			}

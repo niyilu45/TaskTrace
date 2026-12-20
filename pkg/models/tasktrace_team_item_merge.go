@@ -121,7 +121,7 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 	}
 	var edits []edit
 	knownBases := [itemFields]bool{itemBody: true, itemNote: true, itemReminder: true}
-	var disputed [itemFields]bool
+	var disputed, direct [itemFields]bool
 	var concurrent, unverified, verified [itemFields]bool
 	for _, snapshot := range snapshots {
 		task := taskTraceTeamTaskMap(snapshot)[node]
@@ -145,7 +145,6 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 				}
 			}
 		}
-		edits = append(edits, edit{snapshot.Actor, before, after})
 		for i, value := range after.fields {
 			if !after.changed(i, before) || !after.changed(i, shared) {
 				continue
@@ -155,28 +154,47 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 			} else {
 				verified[i] = true
 			}
-			if shared.changed(i, before) {
-				// Both writers checked the item. Keep the published time.
+			stale := shared.changed(i, before)
+			if stale {
+				// Keep the published completion even when another writer
+				// reopens the item and we need to project review choices.
 				if i == itemCompletion && shared.fields[i] == value {
+					after.copyField(i, shared)
 					continue
 				}
 				concurrent[i] = true
-				disputed[i] = true
 			}
 			pending := merged.changed(i, shared)
 			if pending && merged.fields[i] != value {
 				disputed[i] = true
 			}
-			if pending && i == itemCompletion && merged.fields[i] == value && merged.completedAt != "" &&
-				(after.completedAt == "" || after.completedAt >= merged.completedAt) {
-				continue
+			fromShared := !stale && !snapshot.Base[node].inferred
+			if pending && i == itemCompletion && merged.fields[i] == value {
+				// A check made after seeing the reopen takes precedence over
+				// an offline recheck, regardless of the two devices' clocks.
+				if direct[i] && !fromShared {
+					continue
+				}
+				if direct[i] == fromShared && merged.completedAt != "" && (after.completedAt == "" || after.completedAt >= merged.completedAt) {
+					continue
+				}
 			}
+			direct[i] = direct[i] || fromShared
 			merged.copyField(i, after)
+		}
+		edits = append(edits, edit{snapshot.Actor, before, after})
+	}
+	// A writer who saw the shared state can supersede it. If all writers
+	// now agree, an older baseline alone is no longer a conflict.
+	for _, part := range []int{itemCompletion, itemProgress} {
+		if direct[part] && !disputed[part] {
+			concurrent[part] = false
 		}
 	}
 	// The replacement baseline does not prove that an old client changed
 	// a particular field. Still merge independent edits with a known origin.
 	for i := range unverified {
+		disputed[i] = disputed[i] || concurrent[i]
 		if unverified[i] && !verified[i] && !disputed[i] {
 			disputed[i], concurrent[i] = true, true
 		}

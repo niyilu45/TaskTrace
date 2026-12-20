@@ -6185,6 +6185,258 @@ def test_direct_move_after_intermediate_decision(server):
                         check("Neighbor" in peer.current_list()["comment"], "lost neighboring entry")
 
 
+def test_shared_edge_lines(server):
+    """Separate append and prepend operations survive late edits to the middle."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, late = peers
+        original = "Start<br/>Middle<br/>End"
+        change_task(owner, description=f"<p>{original}</p>")
+        owner.post(checklist(item("entry", "Review", original)))
+        exchange(*peers)
+        pictures = {}
+        for peer in (writer, owner):
+            image = pictures[peer.name] = pixel((27, 14, 101 if peer is owner else 69))
+            updated = f"Start-{peer.name}<br/>{original}<br/>End-{peer.name}" + peer.upload(image)
+            change_task(peer, description=f"<p>{updated}</p>")
+            peer.replace_list(original, updated)
+        updated = original.replace("Middle", "Edited") + "<br/>Last"
+        change_task(late, description=f"<p>{updated}</p>")
+        late.replace_list(original, updated)
+        writer.sync()
+        owner.sync()
+        late.stop()
+        late.start()
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            for peer in peers:
+                description = peer.request("GET", f"/tasks/{peer.task_id}")["description"]
+                note, = re.findall(r"<aside[^>]*>(.*?)</aside>", peer.current_list()["comment"], re.S)
+                for body in (description, note):
+                    expected = "<p>Start-bob<br/>Start-alice<br/>Start<br/>Edited<br/>End<br/>End-bob@<br/>End-alice@<br/>Last</p>"
+                    check(re.sub(r"<img\b[^>]*>", "@", body) == expected,
+                          f"{peer.name}: lost or reordered added lines: {body[:220]}")
+                    for tag, name in zip(re.findall(r"<img\b[^>]*>", body), ("bob", "alice")):
+                        peer.check_image(tag, pictures[name])
+
+
+def test_review_shared_line_insertions(server):
+    """A third writer appending a line never competes for another writer's original line."""
+    for stale in (False, True):
+        with clients(server, "bob", "carol", "eve") as peers:
+            owner, writer, late, reviewer = peers
+            original = "Original<br/>Tail"
+            change_task(owner, description=f"<p>{original}</p>")
+            owner.post(checklist(item("entry", "Review", original)))
+            exchange(*peers)
+            for peer, text in ((owner, "First<br/>Tail"), (writer, "Second<br/>Tail"), (late, original + "<br/>Extra")):
+                change_task(peer, description=f"<p>{text}</p>")
+                peer.replace_list(original, text)
+            owner.sync()
+            writer.sync(conflicts=2)
+            if stale:
+                initial = reviewer.sync(conflicts=2)["conflicts"]
+            late.sync(conflicts=2)
+            choices = []
+            for conflict in initial if stale else reviewer.sync(conflicts=2)["conflicts"]:
+                values = [option["value"] for option in conflict["options"]]
+                check(len(values) == 2 and all(("Extra" in value) != stale for value in values),
+                      f"append presented as a competing choice: {values}")
+                selected = "First" if conflict["field"] == "description" else "Second"
+                value, = [value for value in values if selected in value]
+                choices.append(dict(conflict_id=conflict["id"], value=value))
+            result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+            check(not result["conflicts"], "new line kept a resolved review open")
+            reviewer.stop()
+            reviewer.start()
+            for group in (peers, reversed(peers)):
+                exchange(*group)
+                for peer in peers:
+                    check_task(peer, description="<p>First<br/>Tail<br/>Extra</p>")
+                    body = peer.current_list()["comment"]
+                    check("<p>Second<br/>Tail<br/>Extra</p>" in body and body.count("Extra") == 1,
+                          f"{peer.name}: resolved note lost the other writer's extra line")
+
+
+def test_stale_description_lines(server):
+    """Revising a contested line still invalidates the review, even with the same contributors."""
+    for replace in (False, True):
+        with clients(server, "bob", "carol", "eve") as peers:
+            owner, writer, other, reviewer = peers
+
+            def edit(peer, first):
+                change_task(peer, description=f"<p>{first}<br/>Tail</p>")
+
+            edit(owner, "Old")
+            exchange(*peers)
+            edit(owner, "One")
+            edit(writer, "Two")
+            owner.sync()
+            writer.sync(conflicts=1)
+            old, = reviewer.sync(conflicts=1)["conflicts"]
+            choice = dict(conflict_id=old["id"], value="<p>Two<br/>Tail</p>")
+            third = writer if replace else other
+            edit(third, "Three")
+            third.sync(conflicts=1)
+            failure = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]), status=409)
+            check(failure.get("code") == 4099, "stale review should be rejected")
+            current, = reviewer.sync(conflicts=1)["conflicts"]
+            values = {v["value"] for v in current["options"]}
+            expected = {"<p>One<br/>Tail</p>", "<p>Three<br/>Tail</p>"}
+            if not replace:
+                expected.add("<p>Two<br/>Tail</p>")
+            check(values == expected, f"wrong disputed versions {values} expected {expected}")
+            resolve_choice(reviewer, current, "<p>Three<br/>Tail</p>")
+            reviewer.stop()
+            reviewer.start()
+            for group in (peers, reversed(peers)):
+                exchange(*group)
+                for peer in peers:
+                    check_task(peer, description="<p>Three<br/>Tail</p>")
+
+
+def test_daily_edge_lines(server):
+    """Added lines from each contributor stay in revision order, without repeating the original."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, late = peers
+        original = "A0<br/>B0"
+        save_reviewed_revision(writer, writer, 20, "base", original)
+        exchange(*peers)
+        for i, peer in enumerate(peers, 1):
+            save_reviewed_revision(peer, writer, 20, peer.name, f"C{i}<br/>{original}<br/>D{i}", ("base",))
+        exchange(owner, writer)
+        late.stop()
+        late.start()
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            check_daily_projection(peers, writer, {20: "C1 C2 C3 A0 B0 D1 D2 D3"}, 4)
+
+
+def test_agree_after_item_recheck(server):
+    """When writers now agree, stale checkboxes and percentages need no review."""
+    start = "2026-12-18T07:00:00.000Z"
+    offline = "2026-12-18T08:00:00.000Z"
+    fresh = "2026-12-18T09:00:00.000Z"
+
+    def toggle(peer, stamp=None):
+        row = peer.current_list()["comment"]
+        updated = re.sub(' data-done="[^"]*"| data-completed-at="[^"]*"', "", row)
+        if stamp:
+            updated = updated.replace('data-id="entry"', f'data-id="entry" data-done="true" data-completed-at="{stamp}"')
+        peer.replace_list(row, updated)
+
+    for published in ("open", "checked"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, other = peers
+            entry = item("entry", "Heading", "Initial memo").replace('data-progress="0"', 'data-progress="40"')
+            owner.post(checklist(entry.replace('data-done="false"', f'data-done="true" data-completed-at="{start}"')))
+            exchange(*peers)
+            toggle(owner)
+            if published == "checked":
+                toggle(owner, fresh)
+            else:
+                owner.replace_list('data-progress="40"', 'data-progress="60"')
+            owner.sync()
+            toggle(writer)
+            writer.replace_list("Initial memo", "Offline note")
+            writer.replace_list('data-progress="40"', 'data-progress="75"')
+            if published == "open":
+                toggle(writer, offline)
+            writer.sync(conflicts=1)
+            if published == "open":
+                toggle(owner, fresh)
+                owner.replace_list('data-progress="60"', 'data-progress="75"')
+                owner.sync()
+            else:
+                toggle(other)
+                toggle(other, offline)
+                conflict, = other.sync(conflicts=1)["conflicts"]
+                choices = [option["value"] for option in conflict["options"]]
+                check(len(choices) == 2 and all(offline not in v for v in choices), "duplicate checked choice")
+                selected, = [v for v in choices if fresh in v]
+                resolve_choice(other, conflict, selected)
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    row = peer.current_list()["comment"]
+                    check(fresh in row and 'data-progress="75"' in row and "Offline note" in row,
+                          f"{published} {peer.name}: lost a recheck, percentage or note")
+            toggle(owner)
+            owner.replace_list('data-progress="75"', 'data-progress="0"')
+            exchange(*peers)
+            for peer in peers:
+                row = peer.current_list()["comment"]
+                check("data-completed-at" not in row and 'data-progress="0"' in row and "Offline note" in row,
+                      f"{peer.name}: an accepted edit resurfaced")
+
+
+def test_undo_first_gallery(server):
+    """Undo an initial upload after merging another writer's first pictures and later rename."""
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        owner.post(checklist(item("body", "Original"), item("memo", "Details"), item("keep", "Neighbor")))
+        exchange(*peers)
+        pictures = [pixel((35, 11 + n * 31, 78)) for n in range(4)]
+        for i, peer in enumerate(peers):
+            left, right = (peer.upload(png) for png in pictures[2 * i:2 * i + 2])
+            draft = checklist(item("body", "Original<p>" + left + "</p>"),
+                              item("memo", "Details", right), item("keep", "Neighbor"))
+            peer.replace_list(peer.current_list()["comment"], draft, undo=peer is owner)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        writer.replace_list("Original", "Renamed")
+        exchange(*reversed(peers))
+        check(owner.current_list()["comment"].count("<img") == 4, "missing first upload before undo")
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        owner.stop()
+        owner.start()
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                body = peer.current_list()["comment"]
+                check("Renamed" in body and "Neighbor" in body, f"{peer.name}: lost rename or neighbor")
+                title, note = body.split("<aside")
+                peer.check_image(title, pictures[2])
+                peer.check_image(note, pictures[3])
+
+
+def test_shared_item_opaque_reminders(server):
+    """A title or note merge cannot turn an invalid weekday into Sunday or change a snooze key."""
+    import html
+
+    weekly = dict(weekdays=[1, 3, 5], startDate="2030-01-07", endDate="2030-03-31", time="09:00")
+    stamp = "2030-01-07T01:00:00Z"
+    rows = [
+        ("weekday", stamp, json.dumps(dict(weekly, weekdays=[1, 3, None]))),
+        ("clocks", stamp, json.dumps(dict(weekly, times=None))),
+        ("precise", "2030-01-07T01:00:00.1234567894Z", ""),
+    ]
+
+    def entry(key, when, rule):
+        attrs = f' data-reminder="{when}"'
+        if rule:
+            attrs += f' data-reminder-repeat="{html.escape(rule)}"'
+        return item(key, "Title", "Note").replace('data-id=', attrs + ' data-id=')
+
+    with clients(server, "bob") as peers:
+        owner, writer = peers
+        owner.post(checklist(*(entry(*row) for row in rows)))
+        exchange(*peers)
+        owner.replace_list("Title", "Renamed")
+        writer.replace_list("Note", "Updated")
+        owner.sync()
+        writer.sync()
+        exchange(*peers)
+        for peer in peers:
+            body = peer.current_list()["comment"]
+            for key, stamp, rule in rows:
+                row, = [value for value in re.findall(r"<li [^>]*>.*?</li>", body, re.S) if f'data-id="{key}"' in value]
+                check("Renamed" in row and "Updated" in row, f"{peer.name}: lost edits on {key}")
+                check(f'data-reminder="{stamp}"' in row, f"{peer.name}: changed instant on {key}")
+                repeats = re.findall('data-reminder-repeat="([^"]*)"', row)
+                check([html.unescape(r) for r in repeats] == ([rule] if rule else []),
+                      f"{peer.name}: rewrote unsupported rule on {key}")
+
+
 def test_shared_line_changes(server):
     """Three separate saves edit, insert and remove lines of one task and its note."""
     with clients(server, "bob", "carol") as peers:
@@ -8980,6 +9232,13 @@ def main():
         test_review_title_photo,
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,
+        test_shared_edge_lines,
+        test_review_shared_line_insertions,
+        test_stale_description_lines,
+        test_daily_edge_lines,
+        test_agree_after_item_recheck,
+        test_undo_first_gallery,
+        test_shared_item_opaque_reminders,
         test_shared_line_changes,
         test_shared_daily_insertions,
         test_shared_discussion_insertions,

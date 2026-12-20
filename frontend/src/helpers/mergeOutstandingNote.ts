@@ -135,8 +135,18 @@ export function mergeIndependentLines(base: string, choices: string[][]) {
 			const next = slot.map(blockKey).join('')
 			const current = result[i].map(blockKey).join('')
 			if (next === previous || next === current) continue
-			if (current !== previous) return
-			result[i] = slot
+			if (current === previous) {
+				result[i] = slot
+				continue
+			}
+			// Append/prepend complete runs only. An insertion in the
+			// middle could belong to either of the surrounding lines.
+			if (i !== 0 && i !== slots.length - 1) return
+			const combined = additions(result[i], slot, blockKey)
+			if (!combined || combined.some(({element}) => !element.textContent?.trim() && !element.querySelector('img'))) return
+			const photos = combined.flatMap(({element}) => Array.from(element.querySelectorAll('img'), imageKey))
+			if (new Set(photos).size !== photos.length) return
+			result[i] = combined
 		}
 	}
 	if (!shell || !result) return
@@ -173,7 +183,7 @@ export function mergeOutstandingNote(base: string, mine: string, live: string): 
 			if (a) output.push(a.element.outerHTML)
 		} else {
 			const merged = a && b && (mergeInline(old, a, b) ||
-				mergeIndependentLines(old.element.outerHTML, [[a.element.outerHTML], [b.element.outerHTML]]))
+				mergeIndependentLines(old.element.outerHTML, [[b.element.outerHTML], [a.element.outerHTML]]))
 			if (!merged) return
 			output.push(merged)
 		}

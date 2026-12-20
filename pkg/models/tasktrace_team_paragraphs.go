@@ -35,6 +35,7 @@ type taskTraceParagraphLayout struct {
 	aligned            map[string][]string
 	moveStart, moveEnd int
 	pictureInsertion   bool
+	softLines          bool
 }
 
 func (layout *taskTraceParagraphLayout) align(body string) []string {
@@ -66,7 +67,12 @@ func (layout *taskTraceParagraphLayout) alignBlocks(body string, blocks []string
 	for i, block := range layout.original {
 		slots[2*i+1] = block
 	}
-	for _, edit := range taskTraceSplitBlockChanges(nil, layout.original, blocks, 0) {
+	edits := taskTraceSplitBlockChanges(nil, layout.original, blocks, 0)
+	if layout.softLines && len(layout.original) == 1 && len(blocks) >= 3 {
+		// A single surviving line can anchor additions on both sides.
+		edits = taskTraceAlignDiscussionInsertions(layout.original, edits)
+	}
+	for _, edit := range edits {
 		removed := edit.end - edit.start
 		switch {
 		case removed == 0:
@@ -134,6 +140,9 @@ func (layout *taskTraceParagraphLayout) groupMoves() {
 // sequence, and recognize it inside a longer draft before adding new text.
 // Never join a deletion with an insertion or guess about a partial overlap.
 func (layout *taskTraceParagraphLayout) joinInsertions(slot int, published string, changes []taskTraceParagraphEdit) (string, bool) {
+	if layout.softLines {
+		return layout.joinEdgeLines(slot, published, changes)
+	}
 	var prefixes, suffixes []string
 	current := published
 	for _, change := range changes {
@@ -231,11 +240,15 @@ type taskTraceBlockPlanner func(string, []taskTraceParagraphEdit) (taskTracePara
 // Only callers that know the structure inside a paragraph can refine its
 // conflicts. Pass each writer's own original and keep their projected choices.
 func taskTracePlanBlocks(shared string, changes []taskTraceParagraphEdit, refine taskTraceBlockPlanner) (taskTraceParagraphPlan, bool) {
-	var plan taskTraceParagraphPlan
 	layout := taskTraceAlignParagraphs(shared, changes)
 	if layout == nil {
-		return plan, false
+		return taskTraceParagraphPlan{}, false
 	}
+	return layout.plan(shared, changes, refine)
+}
+
+func (layout *taskTraceParagraphLayout) plan(shared string, changes []taskTraceParagraphEdit, refine taskTraceBlockPlanner) (taskTraceParagraphPlan, bool) {
+	var plan taskTraceParagraphPlan
 	current := layout.aligned[shared]
 	merged := slices.Clone(current)
 	proposed := make([]bool, len(merged))

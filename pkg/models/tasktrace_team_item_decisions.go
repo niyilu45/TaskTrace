@@ -104,8 +104,8 @@ func (conflict TaskTraceTeamConflict) resolveValue(choice TaskTraceTeamResolutio
 // fingerprint of a whole item. A fresh completion percentage can change
 // every row without changing the disputed title or note. Recompute using
 // the current authorized snapshots while still holding the share lock.
-func (record *taskTraceTeamResolutionRecord) refreshItemDecision(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, original []TaskTraceTeamConflict, current []TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, base, required string) bool {
-	if !strings.HasPrefix(record.Field, "outstanding:") || base == "" || record.Value == "" {
+func (record *taskTraceTeamResolutionRecord) refreshReviewedDecision(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, original []TaskTraceTeamConflict, current []TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, base, required string) bool {
+	if (record.Field != "description" && !strings.HasPrefix(record.Field, "outstanding:")) || base == "" || record.Value == "" {
 		return false
 	}
 	for _, reviewed := range original {
@@ -121,7 +121,13 @@ func (record *taskTraceTeamResolutionRecord) refreshItemDecision(binding *TaskTr
 			return false
 		}
 		fresh := TaskTraceTeamConflict{Field: record.Field, Base: merged, Options: options}
-		value, ok := reviewed.reapplyItemChoice(fresh, record.Value)
+		var value string
+		var ok bool
+		if record.Field == "description" {
+			value, ok = reviewed.reapplyDescription(fresh, record.Value)
+		} else {
+			value, ok = reviewed.reapplyItemChoice(fresh, record.Value)
+		}
 		if !ok {
 			return false
 		}
@@ -175,13 +181,35 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 	return merged.render(), true
 }
 
-// An independent picture, caption or weekday can change every option while
+// An independent update can change every option while
 // the reviewer is deciding. Require exactly the same edit to apply in both
 // directions to every version. A withdrawn, replaced or ambiguous choice
 // must still be reviewed. Always return the current, authorized version.
+func (conflict TaskTraceTeamConflict) reapplyDescription(fresh TaskTraceTeamConflict, selected string) (string, bool) {
+	if conflict.Base == "" || fresh.Base == "" || len(conflict.Options) == 0 || len(conflict.Options) != len(fresh.Options) {
+		return "", false
+	}
+	before, after := []string{conflict.Base}, []string{fresh.Base}
+	for i, option := range conflict.Options {
+		if option.Author != fresh.Options[i].Author || option.Value == "" || fresh.Options[i].Value == "" {
+			return "", false
+		}
+		before = append(before, option.Value)
+		after = append(after, fresh.Options[i].Value)
+	}
+	return taskTraceReapplyChoice(before, after, taskTracePlanParagraphs, selected)
+}
+
 func taskTraceReapplyPartChoice(before, after []teamItemParts, part int, selected string) (string, bool) {
-	planner := taskTraceItemPlanner(part)
-	oldBase, newBase := before[0].fields[part], after[0].fields[part]
+	old, fresh := make([]string, len(before)), make([]string, len(after))
+	for i := range before {
+		old[i], fresh[i] = before[i].fields[part], after[i].fields[part]
+	}
+	return taskTraceReapplyChoice(old, fresh, taskTraceItemPlanner(part), selected)
+}
+
+func taskTraceReapplyChoice(before, after []string, planner taskTraceBlockPlanner, selected string) (string, bool) {
+	oldBase, newBase := before[0], after[0]
 	replays := func(from, to, current, want string) bool {
 		if from == to {
 			return current == want
@@ -191,8 +219,8 @@ func taskTraceReapplyPartChoice(before, after []teamItemParts, part int, selecte
 	}
 	var revised string
 	found := false
-	for i, version := range before {
-		old, fresh := version.fields[part], after[i].fields[part]
+	for i, old := range before {
+		fresh := after[i]
 		if i != 0 && (!replays(oldBase, newBase, old, fresh) || !replays(newBase, oldBase, fresh, old)) {
 			return "", false
 		}
