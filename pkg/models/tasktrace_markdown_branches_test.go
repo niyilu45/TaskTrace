@@ -271,6 +271,98 @@ func TestTaskTraceDailyRepeatedMergeRounds(t *testing.T) {
 	}
 }
 
+func TestTaskTraceDailyStaggeredReview(t *testing.T) {
+	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	paragraphs := func(words string) string { return "<p>" + strings.ReplaceAll(words, " ", "</p><p>") + "</p>" }
+	note := func(id int64, key, parents, words string) *TaskComment {
+		return taskTraceBranchExportNote(id, key, "alice", parents, paragraphs(words), now.Add(time.Duration(id)*time.Minute))
+	}
+	check := func(t *testing.T, history []*TaskComment, want string) {
+		t.Helper()
+		for range 2 {
+			slices.Reverse(history)
+			days := taskTraceMarkdownDaily(history)
+			require.Len(t, days, 1)
+			require.Equal(t, paragraphs(want), days[0].body)
+			report := &TaskTracePeriodReview{From: now.Add(-time.Hour), Until: now.Add(time.Hour)}
+			entries, err := report.collectEntries(history, func(body string) (string, error) { return body, nil })
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			require.Equal(t, days[0].body, entries[0].body)
+		}
+	}
+
+	// Only the reviewer saw both l and r. The editor of C still saw l,
+	// so its A1 was inherited, not a competing edit of the first paragraph.
+	for _, tc := range []struct{ name, review, want string }{
+		{"correct", "A2 B1 C0 D0", "A2 B1 C1 D1"},
+		{"remove", "B1 C0 D0", "B1 C1 D1"},
+		{"revert", "A0 B1 C0 D0", "A0 B1 C1 D1"},
+		{"both paragraphs", "A2 B2 C0 D0", "A2 B2 C1 D1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			history := []*TaskComment{
+				note(1, "base", "", "A0 B0 C0 D0"),
+				note(2, "l", "base", "A1 B0 C0 D0"),
+				note(3, "r", "base", "A0 B1 C0 D0"),
+				note(4, "review", "l,r,base", tc.review),
+				note(5, "side", "l,base", "A1 B0 C1 D0"),
+				note(6, "offline", "base", "A0 B0 C0 D1"),
+			}
+			check(t, history, tc.want)
+			// Two later writers both started from that composite.
+			history = append(history,
+				note(7, "later", "review,side,offline", strings.Replace(tc.want, "C1", "C2", 1)),
+				note(8, "last", "review,side,offline", strings.Replace(tc.want, "D1", "D2", 1)))
+			check(t, history, strings.Replace(tc.want, "C1 D1", "C2 D2", 1))
+		})
+	}
+
+	// The reviewer saw L and R, but neither side editor saw both.
+	for _, tc := range []struct{ name, review, left, right, want string }{
+		{"crossed", "A2 B2", "A1", "B1", "A2 B2"},
+		{"crossed revert", "A0 B0", "A1", "B1", "A0 B0"},
+		{"crossed removal", "", "A1", "B1", ""},
+		{"crossed conflicts", "A2 B2", "A3", "B3", "A2 A3 B2 B3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			history := []*TaskComment{
+				note(1, "base", "", "A0 B0 C0 D0 E0"),
+				note(2, "l", "base", "A1 B0 C0 D0 E0"),
+				note(3, "r", "base", "A0 B1 C0 D0 E0"),
+				note(4, "review", "l,r,base", strings.TrimSpace(tc.review+" C0 D0 E0")),
+				note(5, "left", "l,base", tc.left+" B0 C1 D0 E0"),
+				note(6, "right", "r,base", "A0 "+tc.right+" C0 D1 E0"),
+				note(7, "offline", "base", "A0 B0 C0 D0 E1"),
+			}
+			check(t, history[:6], strings.TrimSpace(tc.want+" C1 D1 E0"))
+			check(t, history, strings.TrimSpace(tc.want+" C1 D1 E1"))
+		})
+	}
+	t.Run("crossed partial history", func(t *testing.T) {
+		// The missing comparison with l invalidates the entire special case.
+		check(t, []*TaskComment{
+			note(1, "base", "", "A0 B0 C0 D0 E0"),
+			note(3, "r", "base", "A0 B1 C0 D0 E0"),
+			note(4, "review", "l,r,base", "A2 B2 C0 D0 E0"),
+			note(5, "left", "l,base", "A1 B0 C1 D0 E0"),
+			note(6, "right", "r,base", "A0 B1 C0 D1 E0"),
+			note(7, "offline", "base", "A0 B0 C0 D0 E1"),
+		}, "A2 A1 B2 B1 C1 D1 E1")
+	})
+
+	t.Run("one of two shared parents withdrawn", func(t *testing.T) {
+		// The surviving parent alone cannot tell us what the pair displayed.
+		// In particular, its A1 might be a new correction in the second edit.
+		check(t, []*TaskComment{
+			note(1, "base", "", "A0 B0"),
+			note(2, "l", "base", "A1 B0"),
+			note(4, "first", "l,removed,base", "A2 B1"),
+			note(5, "second", "l,removed,base", "A1 B2"),
+		}, "A2 B1 A1 B2")
+	})
+}
+
 func TestTaskTraceDailyEditsAgainstCommonVersion(t *testing.T) {
 	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
 	const original = "<p>A</p><p>same</p><p>B</p><p>C</p>"

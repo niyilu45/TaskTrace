@@ -250,6 +250,63 @@ describe('independent choices for an outstanding item', () => {
 })
 
 describe('resolve one conflict at a time', () => {
+	it('explains when another reviewer finishes a partially selected item and leaves the next unselected', async () => {
+		mocks.store.status.conflicts = [multiField(), first, second]
+		await nextTick()
+		await wrapper!.findAll('.conflict-list button')[0].trigger('click')
+		await choose('content', 0)
+		mocks.store.status.conflicts = [first, second]
+		await nextTick()
+		expect(wrapper!.get('.conflict-context h3').text()).toContain('任务甲')
+		expect(wrapper!.get('[role="status"]').text()).toContain('已处理')
+		expect(wrapper!.get('[role="status"]').text()).toContain('未提交原选择')
+		expect(wrapper!.find('input:checked').exists()).toBe(false)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+		await wrapper!.findAll('.conflict-list button')[1].trigger('click')
+		expect(wrapper!.get('[role="status"]').text()).toBe('尚未保存当前选择')
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+	})
+
+	it('keeps the external resolution notice when the last item disappears and clears it for new conflicts', async () => {
+		mocks.store.status.conflicts = [first]
+		await nextTick()
+		await choose('whole', 1)
+		mocks.store.status.conflicts = []
+		await nextTick()
+		expect(wrapper!.get('.conflict-empty').text()).toContain('已处理')
+		expect(wrapper!.text()).toContain('未提交原选择')
+		mocks.store.status.conflicts = [second]
+		await nextTick()
+		expect(wrapper!.get('[role="status"]').text()).toBe('尚未保存当前选择')
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+	})
+
+	it('announces a changed whole version after a reorder and clears the warning on skip and save', async () => {
+		const title = {...first, node_id: 'alpha', task_id: 5}
+		const revised = {...title, id: 'new-id', options: [{author: 'Alice', value: '再次更新'}]}
+		mocks.store.status.conflicts = [title, second]
+		await nextTick()
+		await choose('whole', 0)
+		mocks.store.status.conflicts = [second, revised]
+		await nextTick()
+		expect(wrapper!.get('[role="status"]').text()).toContain('重新核对')
+		expect(wrapper!.get('[role="status"]').text()).not.toContain('已处理')
+		mocks.store.status.conflicts = [{...revised, id: 'latest', options: [{author: 'Alice', value: '最终版本'}]}, second]
+		await nextTick()
+		expect(wrapper!.get('[role="status"]').text()).toContain('重新核对')
+		expect(wrapper!.find('input:checked').exists()).toBe(false)
+		await wrapper!.get('.conflict-footer .button:not(.is-primary)').trigger('click')
+		expect(wrapper!.get('[role="status"]').text()).toBe('已跳过，未修改这一项')
+		await choose('whole', 1)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(wrapper!.get('[role="status"]').text()).toContain('已保存 1 项')
+		expect(wrapper!.text()).not.toContain('未提交原选择')
+		await choose('whole', 1)
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(wrapper!.get('.conflict-empty').text()).toContain('本次已处理 2 项')
+		expect(wrapper!.text()).not.toContain('未提交原选择')
+		expect(wrapper!.text()).not.toContain('已保存 2 项')
+	})
 	it('requires a choice and saves only one item, leaving the next for review', async () => {
 		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
 		await wrapper!.findAll('input[type="radio"]')[1].setValue(true)
@@ -349,6 +406,6 @@ describe('resolve one conflict at a time', () => {
 		await wrapper!.findAll('input[type="radio"]')[1].setValue(true)
 		await wrapper!.get('.is-primary').trigger('click'); await flushPromises(); await nextTick()
 		expect(mocks.store.resolve).not.toHaveBeenCalled()
-		expect(wrapper!.text()).toContain('已被更新或处理')
+		expect(wrapper!.text()).toContain('原冲突已处理或移除')
 	})
 })

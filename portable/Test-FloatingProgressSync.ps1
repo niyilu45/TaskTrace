@@ -201,6 +201,29 @@ internal sealed partial class FloatingWindow {
         note["comment"]=((string)note["comment"]).Replace("<p>"+key+"</p>",body);
         return note;
     }
+    static void TestStaggeredProgressReview(string day) {
+        const string start="<p>A0</p><p>B0</p><p>C0</p><p>D0</p>";
+        foreach(string prefix in new[]{"<p>A2</p><p>B1</p>","<p>B1</p>","<p>A0</p><p>B1</p>","<p>A2</p><p>B2</p>","<p>A1</p><p>B2</p>"}) {
+            var notes=new List<Dictionary<string,object>> {
+                ProgressTestEdit(day,1,"base","",start),
+                ProgressTestEdit(day,2,"L","base",start.Replace("A0","A1")),
+                ProgressTestEdit(day,3,"R","base",start.Replace("B0","B1")),
+                ProgressTestEdit(day,4,"review","L,R,base",prefix+"<p>C0</p><p>D0</p>"),
+                ProgressTestEdit(day,5,"local","L,base",start.Replace("A0","A1").Replace("C0","C1")),
+                ProgressTestEdit(day,6,"offline","base",start.Replace("D0","D1"))
+            };
+            Func<string> display=()=>ProgressBody((string)DailyHistory(notes).Single()["comment"]);
+            string expected=prefix+"<p>C1</p><p>D1</p>";
+            if(display()!=expected)throw new Exception("Staggered review restored old text: "+display());
+            notes.Reverse();
+            if(display()!=expected)throw new Exception("Staggered review depends on local order");
+            const string parents="review,local,offline,L,R,base";
+            notes.Add(ProgressTestEdit(day,7,"next1",parents,expected.Replace("C1","C2")));
+            notes.Add(ProgressTestEdit(day,8,"next2",parents,expected.Replace("D1","D2")));
+            if(display()!=prefix+"<p>C2</p><p>D2</p>")throw new Exception("Earlier review changed after another save: "+display());
+        }
+        Console.WriteLine("PASS staggered review, paragraph removal, reversal and next daily round.");
+    }
     static void TestRepeatedProgressRounds(string day) {
         const string first="<p>A1</p><p>B1</p><p>C0</p>",second="<p>A2</p><p>B2</p><p>C0</p>";
         const string initial="<p>A0</p><p>B0</p><p>C0</p>";
@@ -241,6 +264,31 @@ internal sealed partial class FloatingWindow {
             }
         }
         Console.WriteLine("PASS repeated daily progress rounds, concurrent first saves, offline subgroup, live references and primary digest.");
+    }
+    static void TestOverlappingProgressReview(string day) {
+        const string start="<p>A0</p><p>B0</p><p>C0</p><p>D0</p><p>E0</p>";
+        foreach(string review in new[]{"<p>A2</p><p>B2</p>","<p>A0</p><p>B0</p>","<p>B2</p>"}) {
+            var notes=new List<Dictionary<string,object>> {
+                ProgressTestEdit(day,1,"base","",start),
+                ProgressTestEdit(day,2,"L","base",start.Replace("A0","A1")),
+                ProgressTestEdit(day,3,"R","base",start.Replace("B0","B1")),
+                ProgressTestEdit(day,4,"review","L,R,base",review+"<p>C0</p><p>D0</p><p>E0</p>"),
+                ProgressTestEdit(day,5,"sideL","L,base",start.Replace("A0","A1").Replace("C0","C1")),
+                ProgressTestEdit(day,6,"sideR","R,base",start.Replace("B0","B1").Replace("D0","D1"))
+            };
+            Func<string> display=()=>ProgressBody((string)DailyHistory(notes).Single()["comment"]);
+            string expected=review+"<p>C1</p><p>D1</p><p>E1</p>";
+            if(display()!=expected.Replace("E1","E0"))throw new Exception("Overlapping edits restored old text: "+display());
+            notes.Add(ProgressTestEdit(day,7,"offline","base",start.Replace("E0","E1")));
+            notes.Reverse();
+            if(display()!=expected)throw new Exception("Offline edits changed a previous correction: "+display());
+            const string parents="review,sideL,sideR,offline,L,R,base";
+            notes.Add(ProgressTestEdit(day,8,"next1",parents,expected.Replace("C1","C2")));
+            notes.Add(ProgressTestEdit(day,9,"next2",parents,expected.Replace("D1","D2")));
+            if(display()!=expected.Replace("C1","C2").Replace("D1","D2"))
+                throw new Exception("Overlapping edits were not preserved in the next round: "+display());
+        }
+        Console.WriteLine("PASS corrections to two independent branches while offline edits arrive.");
     }
     static void TestProgressConnections(string day) {
         var offline=ProgressTestEdit(day,3,"NEXT","deleted-2","<p>Next</p>");
@@ -384,6 +432,8 @@ internal sealed partial class FloatingWindow {
         TestHistoricalProgressGroups(day);
         TestMissingProgressSource(day);
         TestRepeatedProgressRounds(day);
+        TestStaggeredProgressReview(day);
+        TestOverlappingProgressReview(day);
         TestProgressConnections(day);
         TestProgressAncestryBounds(day);
         TestQuotedRecordIdentity();

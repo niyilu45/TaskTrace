@@ -37,6 +37,7 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 		}
 	}
 	previous := snapshot("Selected")
+	manifest := &TaskTraceTeamManifest{Owner: previous.Actor}
 	decision := taskTraceTeamResolutionRecord{
 		ID:       "decision",
 		NodeID:   "root",
@@ -72,16 +73,32 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 
 	t.Run("keep other rows and defer acknowledgement until import", func(t *testing.T) {
 		binding := newBinding()
-		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{previous}, nil)
+		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{previous}, manifest)
 		require.Len(t, binding.Conflicts, 1)
 		require.Equal(t, "two", binding.Conflicts[0].ID)
 		require.Contains(t, binding.ConflictVersions, "two")
 		require.NotContains(t, binding.ConflictVersions, "one")
 		require.Empty(t, binding.ResolutionAcks)
 	})
+	t.Run("reverting after a different decision retired the row", func(t *testing.T) {
+		binding := newBinding()
+		binding.Conflicts = nil
+		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil, manifest)
+		require.Equal(t, "Selected", binding.Base["root"].Title)
+		require.Empty(t, binding.ResolutionAcks)
+	})
+	t.Run("do not advance a hidden or stale baseline", func(t *testing.T) {
+		binding := newBinding()
+		binding.Conflicts = nil
+		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil, &TaskTraceTeamManifest{})
+		require.Equal(t, "Original", binding.Base["root"].Title)
+		binding.LastSnapshotHash = "different"
+		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil, manifest)
+		require.Equal(t, "Original", binding.Base["root"].Title)
+	})
 	t.Run("new local edit after publication", func(t *testing.T) {
 		binding := newBinding()
-		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil, nil)
+		binding.retireResolvedConflicts(records, &previous, snapshot("Original"), nil, manifest)
 		require.Len(t, binding.Conflicts, 2)
 		require.Equal(t, "Selected", binding.Base["root"].Title)
 	})
@@ -89,18 +106,18 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 		binding := newBinding()
 		third := snapshot("Late edit")
 		third.Actor = "third"
-		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{third}, nil)
+		binding.retireResolvedConflicts(records, &previous, previous, []TaskTraceTeamSnapshot{third}, manifest)
 		require.Len(t, binding.Conflicts, 2)
 		require.Contains(t, binding.ConflictVersions, "one")
 	})
 	t.Run("stale or incomplete receipt", func(t *testing.T) {
 		binding := newBinding()
 		binding.ConflictVersions["one"] = []string{taskTraceTeamVersion("Another review")}
-		binding.retireResolvedConflicts(records, &previous, previous, nil, nil)
+		binding.retireResolvedConflicts(records, &previous, previous, nil, manifest)
 		require.Len(t, binding.Conflicts, 2)
 		binding = newBinding()
 		binding.ResolutionAcks = map[string]string{key: decision.ID}
-		binding.retireResolvedConflicts(records, &previous, previous, nil, nil)
+		binding.retireResolvedConflicts(records, &previous, previous, nil, manifest)
 		require.Len(t, binding.Conflicts, 2)
 	})
 }

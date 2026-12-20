@@ -9,7 +9,7 @@ Append --legacy-server PATH to exercise both choices of a moved-item
 conflict with a second trusted build from before item routing was added.
 
 No installation, desktop app, real accounts or Windows shares are needed. The
-tests launch two or three instances of that executable on ephemeral loopback
+tests launch two to four instances of that executable on ephemeral loopback
 ports. Each gets its own temporary profile, configuration, SQLite database,
 credentials and attachments under .local-build. Only those children are stopped.
 
@@ -6038,6 +6038,189 @@ def test_import_after_owner_reparent(server):
             fresh.stop()
 
 
+def test_edit_between_partial_reviews(server):
+    """Another decision can disappear from the dialog before this device imports it."""
+    for scenario in ("note", "revert", "competing"):
+        with clients(server, "bob", "carol") as peers:
+            owner, member, reviewer = peers
+            owner.post(checklist(item("entry", "Original", "Before"), item("keep", "Neighbor")))
+            exchange(*peers)
+            for writer in (owner, member):
+                change_task(writer, title="Title " + writer.name, description=f"<p>Text {writer.name}</p>")
+                writer.replace_list("Original", "Entry " + writer.name)
+            owner.sync()
+            left = member.sync(conflicts=3)["conflicts"]
+            right = reviewer.sync(conflicts=3)["conflicts"]
+
+            def choose(peer, rows, field, selected):
+                row, = [c for c in rows if c["field"] == field]
+                value, = [opt["value"] for opt in row["options"] if selected in opt["value"]]
+                choice = dict(conflict_id=row["id"], value=value)
+                body = dict(share_id=row["share_id"], resolutions=[choice])
+                return peer.request("POST", RESOLVE, body, status=201)["conflicts"]
+
+            chosen = "Entry bob" if scenario == "revert" else "Entry alice"
+            choose(reviewer, right, "outstanding:entry", chosen)
+            remaining = choose(member, left, "title", "Title alice")
+            check([row["field"] for row in remaining] == ["description"], "already decided row remained")
+            member.stop()
+            member.start()
+            if scenario == "note":
+                photo = pixel((154, 42, 70))
+                member.replace_list("Before", "Revised" + member.upload(photo))
+            else:
+                member.replace_list("Entry bob", "Original")
+            check(not choose(member, remaining, "description", "Text bob"), "unrelated review did not finish")
+            member.stop()
+            member.start()
+            if scenario == "competing":
+                row, = member.sync(conflicts=1)["conflicts"]
+                values = [opt["value"] for opt in row["options"]]
+                check(row["field"] == "outstanding:entry" and len(values) == 2 and
+                      all(any(label in value for value in values) for label in ("Entry alice", "Original")),
+                      "reverting the losing title must still compete with the selected one")
+                resolve_choice(member, row, next(value for value in values if "Original" in value))
+            else:
+                member.sync()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    check_task(peer, title="Title alice", description="<p>Text bob</p>")
+                    body = peer.current_list()["comment"]
+                    check(body.count("Neighbor") == body.count('data-id="entry"') == 1, "lost or duplicated row")
+                    if scenario == "note":
+                        check("Entry alice" in body and "Revised" in body, "rejected title returned or memo lost")
+                        peer.check_image(body, photo)
+                    else:
+                        check("Original" in body and "Before" in body, "revert disappeared")
+
+
+def reviewed_daily_key(row):
+    tag = re.search(r"<!--tasktrace-team:([A-Za-z0-9_-]+)-->", row["comment"])[1]
+    return json.loads(base64.urlsafe_b64decode(tag + "==="))["id"]
+
+
+def save_reviewed_revision(peer, author, day, label, words, parents=()):
+    ids = [f"{parent}-{day}" for parent in parents]
+    prior = []
+    for row in peer.rows():
+        if reviewed_daily_key(row) in ids:
+            created = datetime.fromisoformat(row["created"].replace("Z", "+00:00")).timestamp()
+            prior.append((int(created * 1000), reviewed_daily_key(row), row["comment"]))
+    before = max(prior)[2] if prior else ""
+    meta = {"id": f"{label}-{day}", "author": author.name, "editor": peer.name}
+    marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+    heading = f'<h3 data-tasktrace-team-merged="{",".join(ids)}">每日进展 · 2026-12-{day}</h3>'
+    body = "".join(f"<p>{word}</p>" for word in words.split())
+    peer.request("POST", peer.comments, {"comment": f"{heading}{body}<!--tasktrace-team:{marker}-->"},
+                 previous=before, status=201)
+
+
+def check_daily_projection(peers, author, expected, count):
+    for peer in peers:
+        text = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+        for day, words in expected.items():
+            header = f"**2026-12-{day} · {author.name}**"
+            check(text.count(header) == 1, f"{peer.name}: missing or duplicate day {day}")
+            section = text.split(header)[1].split("**2026-12-")[0].split("## Child")[0]
+            actual = re.findall(r"[ABCDE]\d+", section)
+            check(actual == words.split(), f"{peer.name}: day {day} expected {words}, got {actual}")
+        check(len(peer.rows()) == count, f"{peer.name}: underlying history changed")
+
+
+def test_staggered_daily_review(server):
+    """A reviewer and one offline editor saw a revision that a third editor missed."""
+    with clients(server, "bob", "carol", "dave") as peers:
+        owner, writer, side, offline = peers
+        cases = {
+            11: ("A2 B1 C0 D0", "A2 B1 C1 D1"),
+            12: ("B1 C0 D0", "B1 C1 D1"),
+            13: ("A0 B1 C0 D0", "A0 B1 C1 D1"),
+            14: ("A2 B2 C0 D0", "A2 B2 C1 D1"),
+        }
+
+        def verify(withdrawn=False):
+            expected = {day: value for day, (_, value) in cases.items()}
+            expected[15] = "A2 B1 A1 B2" if withdrawn else "A2 B2"
+            check_daily_projection(peers, writer, expected, 6 * len(cases) + 5 - int(withdrawn))
+
+        for day in (*cases, 15):
+            save_reviewed_revision(writer, writer, day, "base", "A0 B0" if day == 15 else "A0 B0 C0 D0")
+        exchange(*peers)
+        for day in (*cases, 15):
+            save_reviewed_revision(owner, writer, day, "left", "A1 B0" if day == 15 else "A1 B0 C0 D0", ("base",))
+        exchange(owner, side)
+        for day in (*cases, 15):
+            save_reviewed_revision(writer, writer, day, "right", "A0 B1" if day == 15 else "A0 B1 C0 D0", ("base",))
+        exchange(owner, writer)
+        both = ("left", "right", "base")
+        for day, (review, _) in cases.items():
+            save_reviewed_revision(owner, writer, day, "review", review, both)
+            save_reviewed_revision(side, writer, day, "side", "A1 B0 C1 D0", ("left", "base"))
+            save_reviewed_revision(offline, writer, day, "offline", "A0 B0 C0 D1", ("base",))
+        save_reviewed_revision(owner, writer, 15, "first", "A2 B1", both)
+        save_reviewed_revision(writer, writer, 15, "second", "A1 B2", both)
+        exchange(*peers)
+        verify()
+
+        # Both editors saw the withdrawn parent. A surviving sibling alone
+        # cannot tell us which paragraphs were unchanged in their common base.
+        row, = [r for r in owner.rows() if reviewed_daily_key(r) == "right-15"]
+        owner.request("DELETE", f'{owner.comments}/{row["id"]}', previous=row["comment"], undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        offline.stop()
+        offline.start()
+        exchange(*reversed(peers))
+        verify(withdrawn=True)
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        verify()
+
+
+def test_crossed_daily_review(server):
+    """Two offline editors each saw only one half of a reviewer's history."""
+    with clients(server, "bob", "carol", "dave") as peers:
+        left, right, reviewer, offline = peers
+        cases = {
+            16: ("A2 B2 C0 D0 E0", "A2 B2 C1 D1 E1"),
+            17: ("A0 B0 C0 D0 E0", "A0 B0 C1 D1 E1"),
+            18: ("C0 D0 E0", "C1 D1 E1"),
+            19: ("A2 B2 C0 D0 E0", "A2 A3 B2 B3 C1 D1 E1"),
+        }
+
+        expected = {day: value for day, (_, value) in cases.items()}
+        for day in cases:
+            save_reviewed_revision(right, right, day, "base", "A0 B0 C0 D0 E0")
+        exchange(*peers)
+        for day in cases:
+            save_reviewed_revision(left, right, day, "left", "A1 B0 C0 D0 E0", ("base",))
+            save_reviewed_revision(right, right, day, "right", "A0 B1 C0 D0 E0", ("base",))
+
+        # Temporarily hide the first publication from the second editor.
+        # Only the reviewer receives both before making the next change.
+        left.sync()
+        path = left.folder / "actors" / left.name / (left.state["device_id"] + ".json")
+        path.rename(path.with_suffix(".offline"))
+        try:
+            right.sync()
+        finally:
+            path.with_suffix(".offline").rename(path)
+        reviewer.sync()
+        check([len(p.rows()) for p in peers] == [n * len(cases) for n in (2, 2, 3, 1)], "wrong initial histories")
+        for day, (review, _) in cases.items():
+            save_reviewed_revision(reviewer, right, day, "review", review, ("left", "right", "base"))
+            save_reviewed_revision(left, right, day, "side-l", "A3 B0 C1 D0 E0" if day == 19 else "A1 B0 C1 D0 E0", ("left", "base"))
+            save_reviewed_revision(right, right, day, "side-r", "A0 B3 C0 D1 E0" if day == 19 else "A0 B1 C0 D1 E0", ("right", "base"))
+            save_reviewed_revision(offline, right, day, "late", "A0 B0 C0 D0 E1", ("base",))
+        exchange(*peers)
+        check_daily_projection(peers, right, expected, 7 * len(cases))
+        reviewer.stop()
+        reviewer.start()
+        exchange(*reversed(peers))
+        check_daily_projection(peers, right, expected, 7 * len(cases))
+
+
 def test_partial_review_restart(server):
     """Keep independent choices after a restart and retire only the fields another reviewer resolved."""
     with clients(server, "bob", "carol") as peers:
@@ -8021,6 +8204,9 @@ def main():
         test_undo_unpublished_transfer_after_edit,
         test_undo_transfer_after_sync,
         test_import_after_owner_reparent,
+        test_edit_between_partial_reviews,
+        test_staggered_daily_review,
+        test_crossed_daily_review,
         test_partial_review_restart,
         test_task_changes_before_receiving_resolution,
         test_notice_batch,

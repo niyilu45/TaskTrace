@@ -19,6 +19,7 @@ package models
 import (
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 
 	"code.vikunja.io/api/pkg/web"
@@ -83,25 +84,48 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 	return nil
 }
 
+func (binding *TaskTraceTeamBinding) pendingResolutionKeys(manifest *TaskTraceTeamManifest, records map[string]taskTraceTeamResolutionRecord, actor string, pruned map[string]bool) []string {
+	keys := make([]string, 0, len(records))
+	for key, record := range records {
+		if record.ID == "" || binding.ResolutionAcks[key] == record.ID || pruned[record.NodeID] ||
+			key != record.NodeID+":"+record.Field || !taskTraceTeamCan(manifest, record.NodeID, "", actor, false) {
+			continue
+		}
+		if item, ok := strings.CutPrefix(record.Field, "outstanding:"); !ok || item == "" || taskTraceTeamCan(manifest, record.NodeID, item, actor, false) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // Another reviewer can finish one row while we resolve another. Drop only
 // that reviewed version, without acknowledging a decision before the normal
 // sync has imported it. A local edit must keep its original point of comparison
 // before this request replaces the previous publication.
-func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]taskTraceTeamResolutionRecord, previous *TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, live []TaskTraceTeamSnapshot, accepted map[string]string) {
-	if len(binding.Conflicts) == 0 || len(records) == 0 {
+func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]taskTraceTeamResolutionRecord, previous *TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, live []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest) {
+	keys := binding.pendingResolutionKeys(manifest, records, local.Actor, nil)
+	if len(keys) == 0 {
 		return
 	}
 	if previous != nil && (previous.DeviceID != local.DeviceID || !strings.EqualFold(previous.Actor, local.Actor) ||
 		previous.ShareID != binding.ShareID || binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash) {
 		previous = nil
 	}
+	// A previous partial resolution may already have removed the row from
+	// the dialog. It still hasn't been imported. Publishing another choice
+	// replaces the whole device snapshot, including edits to that hidden row.
+	pending := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		pending[key] = records[key].pendingContentEdit(binding, previous, local, manifest.AcceptedFields)
+	}
 	binding.Conflicts = slices.DeleteFunc(binding.Conflicts, func(conflict TaskTraceTeamConflict) bool {
 		key := conflict.NodeID + ":" + conflict.Field
-		record := records[key]
-		if record.ID == "" || binding.ResolutionAcks[key] == record.ID || record.Field != conflict.Field || record.NodeID != conflict.NodeID {
+		if edited, waiting := pending[key]; !waiting || edited {
 			return false
 		}
-		if record.pendingContentEdit(binding, previous, local, accepted) || record.unseenEdit(local) ||
+		record := records[key]
+		if record.unseenEdit(local) ||
 			len(record.Compared) == 0 || !slices.Equal(record.Compared, binding.ConflictVersions[conflict.ID]) {
 			return false
 		}

@@ -4,12 +4,12 @@ import {effectScope, nextTick, ref, watch} from 'vue'
 import {useTasktraceTaskChanges, type TasktraceTaskChange} from '@/composables/useTasktraceTaskChanges'
 import * as attachments from '@/helpers/attachments'
 import * as websocket from '@/composables/useWebSocket'
-import {tasktraceTeamStatus, tasktraceTeamSync, tasktraceTeamMembersSearch, tasksTeamShare, tasktraceTeamNotificationsRead, tasktraceTeamNotificationsDelete} from '@/client/generated'
+import {tasktraceTeamStatus, tasktraceTeamSync, tasktraceTeamResolve, tasktraceTeamMembersSearch, tasksTeamShare, tasktraceTeamNotificationsRead, tasktraceTeamNotificationsDelete} from '@/client/generated'
 import {useTasktraceTeamStore} from './tasktraceTeam'
 
 vi.mock('@/client/generated', async (original) => ({
 	...(await original<typeof import('@/client/generated')>()),
-	tasktraceTeamNotificationsRead: vi.fn(), tasktraceTeamNotificationsDelete: vi.fn(), tasktraceTeamStatus: vi.fn(), tasktraceTeamSync: vi.fn(), tasktraceTeamMembersSearch: vi.fn(), tasksTeamShare: vi.fn(),
+	tasktraceTeamNotificationsRead: vi.fn(), tasktraceTeamNotificationsDelete: vi.fn(), tasktraceTeamStatus: vi.fn(), tasktraceTeamSync: vi.fn(), tasktraceTeamResolve: vi.fn(), tasktraceTeamMembersSearch: vi.fn(), tasksTeamShare: vi.fn(),
 }))
 const snapshot = () => ({enabled: true, username: 'me', bindings: [], notifications: [], conflicts: [], profiles: [{username: 'me', display_name: '本人'}]})
 beforeEach(() => {
@@ -20,6 +20,55 @@ beforeEach(() => {
 	vi.mocked(tasktraceTeamSync).mockImplementation(async () => ({data: snapshot()}) as never)
 })
 describe('collaboration refresh work', () => {
+	it.each(['poll', 'resolve'])('refreshes only resolved tasks offline, including a delayed remote import after %s', async source => {
+		vi.useFakeTimers()
+		const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+		const state = websocket.useWebSocket()
+		const socket = vi.spyOn(websocket, 'useWebSocket').mockReturnValue({...state, authenticated: ref(false)})
+		const scope = effectScope()
+		const refresh = vi.fn(async (changes: TasktraceTaskChange[] | null) => changes)
+		try {
+			const store = useTasktraceTeamStore()
+			const binding = {share_id: 'main', task_ids: [41, 42, 43], last_sync: '2026-01-01T00:00:00Z'}
+			const local = {id: 'mine', share_id: 'main', node_id: 'a', task_id: 41, field: 'title'}
+			const remote = {id: 'other', share_id: 'main', node_id: 'b', task_id: 42, field: 'title'}
+			const revised = {id: 'open', share_id: 'main', node_id: 'c', task_id: 43, field: 'title'}
+			const before = {...snapshot(), bindings: [binding], conflicts: [local, remote, revised]}
+			const next = {...before, conflicts: [{...revised, id: 'new-version'}]}
+			const imported = {...next, bindings: [{...binding, last_sync: '2026-01-01T00:01:00Z'}]}
+			vi.mocked(tasktraceTeamStatus).mockResolvedValueOnce({data: before} as never)
+			await store.refresh(true)
+			scope.run(() => useTasktraceTaskChanges(refresh, () => true))
+			if (source === 'resolve') {
+				vi.mocked(tasktraceTeamResolve).mockResolvedValueOnce({data: next} as never)
+				await store.resolve('main', [{conflict_id: local.id, value: 'chosen'}])
+				await vi.advanceTimersByTimeAsync(500)
+				expect(refresh).toHaveBeenCalledExactlyOnceWith([{task_id: 41, project_id: 0}])
+				vi.mocked(tasktraceTeamStatus).mockResolvedValueOnce({data: next} as never)
+				await store.refresh(true)
+				await vi.advanceTimersByTimeAsync(500)
+				expect(refresh).toHaveBeenCalledOnce()
+				refresh.mockClear()
+			}
+			vi.mocked(tasktraceTeamStatus).mockResolvedValueOnce({data: imported} as never)
+			await store.refresh(true)
+			await vi.advanceTimersByTimeAsync(500)
+			expect(refresh).toHaveBeenCalledOnce()
+			expect(refresh.mock.calls[0][0]!.map(change => change.task_id).sort()).toEqual(source === 'resolve' ? [42] : [41, 42])
+			const later = {...imported, bindings: [{...binding, last_sync: '2026-01-01T00:02:00Z'}]}
+			vi.mocked(tasktraceTeamStatus).mockResolvedValue({data: later} as never)
+			await store.refresh(true)
+			await store.refresh(true)
+			await vi.advanceTimersByTimeAsync(3000)
+			expect(refresh).toHaveBeenCalledOnce()
+		} finally {
+			scope.stop()
+			socket.mockRestore()
+			visible.mockRestore()
+			vi.useRealTimers()
+		}
+	})
+
 	it('invalidates previews for a hidden child and a hidden item, without clearing unrelated tasks', async () => {
 		const clear = vi.spyOn(attachments, 'clearAttachmentBlobCache')
 		try {

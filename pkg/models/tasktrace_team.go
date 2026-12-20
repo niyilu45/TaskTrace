@@ -2394,18 +2394,7 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 	if binding.ResolutionAcks == nil {
 		binding.ResolutionAcks = map[string]string{}
 	}
-	keys := make([]string, 0, len(records))
-	for key, record := range records {
-		item := ""
-		if id, ok := strings.CutPrefix(record.Field, "outstanding:"); ok {
-			item = id
-		}
-		if binding.ResolutionAcks[key] != record.ID && !pruned[record.NodeID] &&
-			taskTraceTeamCan(manifest, record.NodeID, "", actor, false) &&
-			(item == "" || taskTraceTeamCan(manifest, record.NodeID, item, actor, false)) {
-			keys = append(keys, key)
-		}
-	}
+	keys := binding.pendingResolutionKeys(manifest, records, actor, pruned)
 	if len(keys) == 0 {
 		return nil
 	}
@@ -2419,7 +2408,6 @@ func taskTraceTeamApplyPendingResolutions(s *xorm.Session, a web.Auth, binding *
 		previous.ShareID != binding.ShareID || binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash) {
 		previous = nil
 	}
-	sort.Strings(keys)
 	for _, key := range keys {
 		record := records[key]
 		// A decision can arrive after a local delete. Defer it without an
@@ -4140,7 +4128,7 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err := taskTraceCheckReviewedVersions(binding, &manifest, reviewed, planned, before, live, records); err != nil {
 		return nil, err
 	}
-	binding.retireResolvedConflicts(records, previous, before, live, manifest.AcceptedFields)
+	binding.retireResolvedConflicts(records, previous, before, live, &manifest)
 	for _, choice := range request.Resolutions {
 		delete(binding.ConflictVersions, choice.ConflictID)
 	}

@@ -34,7 +34,7 @@
 						type="button"
 						:aria-current="item.id === activeId ? 'true' : undefined"
 						:disabled="saving"
-						@click="activeId = item.id || ''"
+						@click="selectConflict(item.id)"
 					>
 						<span>{{ index + 1 }}. {{ item.task_title || '未命名任务' }}</span>
 						<small>{{ conflictFieldLabel(item.field) }}</small>
@@ -178,7 +178,15 @@
 				role="status"
 			>
 				<h3>{{ resolvedCount ? '当前冲突已全部处理' : '当前没有待处理的冲突' }}</h3>
-				<p>{{ resolvedCount ? `本次已处理 ${resolvedCount} 项，结果已保存到团队仓库。` : '成员更新通知可在顶部通知铃铛中查看。' }}</p>
+				<p v-if="resultMessage">
+					{{ resultMessage }}
+				</p>
+				<p v-if="resolvedCount">
+					本次已处理 {{ resolvedCount }} 项，结果已保存到团队仓库。
+				</p>
+				<p v-else-if="!resultMessage">
+					成员更新通知可在顶部通知铃铛中查看。
+				</p>
 			</div>
 		</section>
 	</Modal>
@@ -255,10 +263,28 @@ function unchangedChoices(previous: Review, current: Review, selections: Record<
 }
 
 const review = computed(() => conflictReview(active.value, conflicts.value))
-watch(review, (current, previous) => {
+function selectConflict(id?: string, message = '') {
+	if (id === activeId.value) return
+	activeId.value = id || ''
+	resultMessage.value = message
+}
+function reviewChangeMessage(previous: TaskTraceTeamConflict, hadChoice = true) {
+	const current = active.value
+	const key = targetKey(previous)
+	const unsubmitted = hadChoice ? '未提交原选择。' : ''
+	return current && (current.id === previous.id || (key && key === targetKey(current)))
+		? `版本内容已变化。${unsubmitted}请重新核对并选择。`
+		: `原冲突已处理或移除。${unsubmitted}`
+}
+watch([review, active], ([current, item], [previous, prior]) => {
 	if (equal(current, previous)) return
-	const sameItem = (current.key && current.key === previous.key) || (current.id && current.id === previous.id)
-	if (sameItem && Object.keys(selected.value).length) resultMessage.value = '版本内容已变化，请重新核对并选择。'
+	// A manual switch leaves the previous conflict in the list. Saves report their own outcome.
+	if (!saving.value) {
+		if (!prior) resultMessage.value = ''
+		else if (prior.id === item?.id || !conflicts.value.some(other => other.id === prior.id)) {
+			resultMessage.value = reviewChangeMessage(prior, Object.keys(selected.value).length > 0)
+		}
+	}
 	selected.value = unchangedChoices(previous, current, selected.value)
 	saveError.value = ''
 })
@@ -274,8 +300,7 @@ function segments(key: string, detail: ConflictDetail) {
 }
 function skip() {
 	const index = conflicts.value.findIndex(item => item.id === activeId.value)
-	activeId.value = conflicts.value[(index + 1) % conflicts.value.length]?.id || ''
-	resultMessage.value = '已跳过，未修改这一项'
+	selectConflict(conflicts.value[(index + 1) % conflicts.value.length]?.id, '已跳过，未修改这一项')
 }
 async function save() {
 	const conflict = active.value, version = resolution.value
@@ -284,17 +309,18 @@ async function save() {
 	const submitted = {...selected.value}
 	saving.value = true
 	saveError.value = ''
+	resultMessage.value = ''
 	try {
 		await teamStore.refresh(true)
 		const current = active.value
 		if (!current?.id || !equal(reviewed, review.value) || !equal(version, resolution.value)) {
-			resultMessage.value = '这一项已被更新或处理，请重新查看当前差异。'
+			resultMessage.value = reviewChangeMessage(conflict)
 			return
 		}
 		await teamStore.resolve(conflict.share_id, [{conflict_id: current.id, ...version}])
 		if (conflicts.value.some(item => item.id === current.id)) throw new Error('此项仍未处理，请检查共享目录连接后重试。')
 		resolvedCount.value++
-		resultMessage.value = `已保存 ${resolvedCount.value} 项，其他未选中的冲突保持不变`
+		resultMessage.value = conflicts.value.length ? `已保存 ${resolvedCount.value} 项，请继续核对剩余冲突。` : ''
 	} catch (cause) {
 		if (taskSaveStatus(cause) !== 409) {
 			saveError.value = getErrorText(cause)
@@ -313,7 +339,7 @@ async function save() {
 			} else {
 				await nextTick()
 				selected.value = unchangedChoices(reviewed, review.value, submitted)
-				resultMessage.value = '协作内容已更新，未提交原选择。请核对剩余冲突。'
+				resultMessage.value = reviewChangeMessage(conflict)
 			}
 		} catch (syncError) {
 			resultMessage.value = ''

@@ -83,9 +83,10 @@ func (merge *taskTraceDailyMerge) render(ids []string, depth int) string {
 
 // Two writers may have seen the same newer revision, then saved a
 // different number of times before an offline device reconnects. Group by
-// the first ancestors after the history shared by everyone. Include every
-// fork in the key so overlapping histories cannot pick an arbitrary side.
-func (merge *taskTraceDailyMerge) forkKeys(ids []string) map[string]string {
+// the first ancestors shared by a subset of the writers. A revision seen
+// by just one writer (e.g. the other half of a review) cannot establish a
+// subgroup and must not separate that writer from a shared earlier edit.
+func (merge *taskTraceDailyMerge) forkKeys(ids []string) (map[string]string, string) {
 	history := make(map[string]map[string]bool, len(ids))
 	counts := make(map[string]int)
 	for _, id := range ids {
@@ -95,12 +96,14 @@ func (merge *taskTraceDailyMerge) forkKeys(ids []string) map[string]string {
 		}
 	}
 	keys := make(map[string]string, len(ids))
+	shared := make(map[string]int, len(ids))
 	for _, id := range ids {
 		var forks []string
 		for parent := range history[id] {
-			if counts[parent] == len(ids) {
+			if counts[parent] < 2 || counts[parent] == len(ids) {
 				continue
 			}
+			shared[id]++
 			if !slices.ContainsFunc(merge.index[parent].parents, func(earlier string) bool {
 				return history[id][earlier] && counts[earlier] < len(ids)
 			}) {
@@ -110,7 +113,79 @@ func (merge *taskTraceDailyMerge) forkKeys(ids []string) map[string]string {
 		slices.Sort(forks)
 		keys[id] = strings.Join(forks, ",")
 	}
-	return keys
+	return keys, taskTraceDailyReviewHub(counts, shared, len(ids))
+}
+
+// Only one reviewer may connect independent groups. Every ancestor outside
+// the global history that is common to multiple writers must belong to
+// exactly one pair (the reviewer and a single other writer).
+func taskTraceDailyReviewHub(counts, shared map[string]int, total int) string {
+	if len(shared) < 3 {
+		return ""
+	}
+	wanted := 0
+	for _, count := range counts {
+		if count > 1 && count < total {
+			if count != 2 {
+				return ""
+			}
+			wanted++
+		}
+	}
+	for id, count := range shared {
+		// With at least three participants and two readers per ancestor,
+		// two different writers cannot both have read the entire set.
+		if count == wanted {
+			return id
+		}
+	}
+	return ""
+}
+
+func taskTraceDailyHasBasis(body string) bool {
+	blocks, complete, ok := taskTraceProgressBlocks(body, nil, nil)
+	return ok && complete && len(blocks) > 0
+}
+
+// The reviewer saw both L and R. Other writers started from L or R alone.
+// Compare each with the unmodified review, then combine the contributions
+// against that review so one side's changes cannot affect the next diff.
+func (merge *taskTraceDailyMerge) crossedReview(ids []string, keys map[string]string, hub string, depth int) []string {
+	review := merge.body(hub)
+	if !taskTraceDailyHasBasis(review) {
+		return nil
+	}
+	var bodies, alternatives []string
+	slot := -1
+	after := false
+	for _, id := range ids {
+		if keys[id] == "" {
+			bodies = append(bodies, merge.body(id))
+			continue
+		}
+		if slot < 0 {
+			slot = len(bodies)
+			bodies = append(bodies, "")
+		}
+		if id == hub {
+			after = true
+			continue
+		}
+		base := merge.base([]string{hub, id}, depth+1)
+		if !taskTraceDailyHasBasis(base) {
+			return nil
+		}
+		pair := []string{merge.body(id), review}
+		if after {
+			slices.Reverse(pair)
+		}
+		alternatives = append(alternatives, taskTraceMarkdownBranchBody(base, pair))
+	}
+	if !after || len(alternatives) < 2 {
+		return nil
+	}
+	bodies[slot] = taskTraceMarkdownBranchBody(review, alternatives)
+	return bodies
 }
 
 // Collapse display content only. Preserve all actual revision IDs, authors
@@ -122,7 +197,13 @@ func (merge *taskTraceDailyMerge) bodies(ids []string, depth int) []string {
 	groups := map[string][]string{}
 	var keys map[string]string
 	if len(ids) >= 3 {
-		keys = merge.forkKeys(ids)
+		var hub string
+		keys, hub = merge.forkKeys(ids)
+		if hub != "" {
+			if crossed := merge.crossedReview(ids, keys, hub, depth); crossed != nil || merge.exhausted {
+				return crossed
+			}
+		}
 		for _, id := range ids {
 			groups[keys[id]] = append(groups[keys[id]], id)
 		}
@@ -136,7 +217,8 @@ func (merge *taskTraceDailyMerge) bodies(ids []string, depth int) []string {
 		if !ok && len(ids) >= 3 {
 			continue
 		}
-		if len(peers) > 1 && len(peers) < len(ids) && id == peers[0] {
+		// Empty keys share only the global base. Keep those edits separate.
+		if keys[id] != "" && len(peers) > 1 && len(peers) < len(ids) && id == peers[0] {
 			if base := merge.base(peers, depth+1); base != "" {
 				parts := merge.bodies(peers, depth+1)
 				if merge.exhausted {

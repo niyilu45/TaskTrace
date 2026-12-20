@@ -17,6 +17,7 @@ import {
 	tasktraceTeamStatus,
 	tasktraceTeamSync,
 	type TaskTraceTeamBindingStatus,
+	type TaskTraceTeamConflict,
 	type TaskTraceTeamMemberCandidate,
 	type TaskTraceTeamMemberImportResult,
 	type TaskTraceTeamPermissionUpdate,
@@ -110,18 +111,48 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 	let requestSequence = 0
 	let appliedSequence = 0
 	const hydratingProfiles = new Set<string>()
+	const pendingImports = new Map<string, Set<number>>()
 
-	function apply(next?: TaskTraceTeamStatus, sequence = ++requestSequence, synced = false) {
+	function collectResolvedTasks(before: TaskTraceTeamStatus, after: TaskTraceTeamStatus, ids: Set<number>, submitted?: TaskTraceTeamResolution[]) {
+		if (!before.conflicts?.length && !pendingImports.size) return
+		const previous = new Map(before.bindings?.map(binding => [binding.share_id, binding.last_sync]))
+		const latest = new Map(after.bindings?.map(binding => [binding.share_id, binding.last_sync]))
+		for (const [share, tasks] of pendingImports) {
+			if (latest.has(share) && latest.get(share) === previous.get(share)) continue
+			if (latest.has(share)) for (const id of tasks) ids.add(id)
+			pendingImports.delete(share)
+		}
+		// A new set of options changes the ID without resolving the conflict.
+		const target = (item: TaskTraceTeamConflict) => JSON.stringify([item.share_id, item.node_id, item.task_id, item.field])
+		const open = new Set(after.conflicts?.map(target))
+		const committed = new Set(submitted?.map(choice => choice.conflict_id))
+		for (const item of before.conflicts ?? []) {
+			const share = item.share_id, task = item.task_id
+			if (!share || !task || open.has(target(item))) continue
+			// Resolving one row may retire a peer's decision before the desktop has imported it.
+			if (!committed.has(item.id) && latest.get(share) && latest.get(share) === previous.get(share)) {
+				const tasks = pendingImports.get(share) ?? new Set<number>()
+				tasks.add(task)
+				pendingImports.set(share, tasks)
+				if (submitted) continue
+			}
+			ids.add(task)
+		}
+	}
+
+	function apply(next?: TaskTraceTeamStatus, sequence = ++requestSequence, synced = false, submitted?: TaskTraceTeamResolution[]) {
 		if (sequence < appliedSequence) return status.value
 		appliedSequence = sequence
 		if (next) {
 			const before = status.value
 			if (!equal(before, next)) status.value = next
 			const missedEvents = loaded.value && !authenticated.value && before !== status.value
-			const removed = before !== status.value ? removedVisibility(before, next) : new Set<number>()
-			if (removed.size) clearAttachmentBlobCache(new Set(removed))
-			if (next.enabled && (synced || missedEvents || removed.size)) {
-				publishSyncedTasks(before, next, synced, removed)
+			const changedTasks = before !== status.value ? removedVisibility(before, next) : new Set<number>()
+			if (changedTasks.size) clearAttachmentBlobCache(new Set(changedTasks))
+			if (authenticated.value || !next.enabled) pendingImports.clear()
+			else if (missedEvents) collectResolvedTasks(before, next, changedTasks, submitted)
+			if (next.enabled && (synced || missedEvents || changedTasks.size)) {
+				publishSyncedTasks(before, next, synced, changedTasks)
 			}
 			lastReadAt = Date.now()
 			rememberMemberProfiles((next.profiles ?? []).map(profile => ({
@@ -140,6 +171,7 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 		request: (signal: AbortSignal) => Promise<{data: TaskTraceTeamStatus}>,
 		kind: 'read' | 'sync' | 'write' = 'write',
 		timeoutMs = kind === 'read' ? TEAM_READ_TIMEOUT : TEAM_WRITE_TIMEOUT,
+		submitted?: TaskTraceTeamResolution[],
 	): Promise<TaskTraceTeamStatus> {
 		// A status read started during a write must see the completed mutation.
 		if (kind === 'read' && mutations.size) {
@@ -155,7 +187,7 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 		const start = kind === 'read' ? Promise.resolve() : writeTail.catch(() => undefined)
 		const operation = start
 			.then(() => withRequestTimeout(request, timeoutMs))
-			.then(result => apply(result.data, sequence, kind === 'sync'))
+			.then(result => apply(result.data, sequence, kind === 'sync', submitted))
 			.finally(() => {
 				mutations.delete(operation)
 				pending--
@@ -211,7 +243,7 @@ export const useTasktraceTeamStore = defineStore('tasktraceTeam', () => {
 	}
 
 	async function resolve(shareId: string, resolutions: TaskTraceTeamResolution[]) {
-		return run(signal => tasktraceTeamResolve({body: {share_id: shareId, resolutions}, signal}))
+		return run(signal => tasktraceTeamResolve({body: {share_id: shareId, resolutions}, signal}), 'write', TEAM_WRITE_TIMEOUT, resolutions)
 	}
 
 	async function dismissNotifications(ids: string[] = []) {

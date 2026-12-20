@@ -438,6 +438,56 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
 	})
 
+	it.each([
+		[['A2', 'B1']],
+		[['B1']],
+		[['A0', 'B1']],
+		[['A2', 'B2']],
+		[['A1', 'B2']],
+	])('keeps the reviewed paragraphs %j when just one editor also saw another branch', (reviewed) => {
+		const notes = [
+			revision(1, 'base', paragraphs('A0', 'B0', 'C0', 'D0'), ''),
+			revision(2, 'L', paragraphs('A1', 'B0', 'C0', 'D0')),
+			revision(3, 'R', paragraphs('A0', 'B1', 'C0', 'D0')),
+			revision(4, 'review', paragraphs(...reviewed, 'C0', 'D0'), 'L,R,base', '02.100'),
+			revision(5, 'local', paragraphs('A1', 'B0', 'C1', 'D0'), 'L,base', '02.200'),
+			revision(6, 'offline', paragraphs('A0', 'B0', 'C0', 'D1'), 'base', '02.300'),
+		]
+		const body = paragraphs(...reviewed, 'C1', 'D1')
+		expect(mergedDay(notes, day, 'alice')).toMatchObject({html: body, teamId: 'offline', siblings: ['review', 'local']})
+		expect(finalProgressNotes(notes.reverse()).map(note => note.progress)).toEqual([body])
+		const parents = 'review,local,offline,L,R,base'
+		notes.push(revision(7, 'next1', paragraphs(...reviewed, 'C2', 'D1'), parents, '03.100'),
+			revision(8, 'next2', paragraphs(...reviewed, 'C1', 'D2'), parents, '03.200'))
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...reviewed, 'C2', 'D2'))
+	})
+
+	it.each([
+		{review: ['A2', 'B2'], time: '02.000'},
+		{review: ['A0', 'B0'], time: '05.000'},
+		{review: ['B2'], time: '03.500'},
+	])('keeps corrections from the editor who saw both branches at $time', ({review, time}) => {
+		const notes = [
+			revision(1, 'base', paragraphs('A0', 'B0', 'C0', 'D0', 'E0'), ''),
+			revision(2, 'L', paragraphs('A1', 'B0', 'C0', 'D0', 'E0')),
+			revision(3, 'R', paragraphs('A0', 'B1', 'C0', 'D0', 'E0')),
+			revision(4, 'review', paragraphs(...review, 'C0', 'D0', 'E0'), 'L,R,base', time),
+			revision(5, 'sideL', paragraphs('A1', 'B0', 'C1', 'D0', 'E0'), 'L,base', '03.000'),
+			revision(6, 'sideR', paragraphs('A0', 'B1', 'C0', 'D1', 'E0'), 'R,base', '04.000'),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...review, 'C1', 'D1', 'E0'))
+		notes.push(revision(7, 'offline', paragraphs('A0', 'B0', 'C0', 'D0', 'E1'), 'base', '06.000'))
+		const expected = paragraphs(...review, 'C1', 'D1', 'E1')
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(expected)
+		expect(edit.siblings.sort()).toEqual(['review', 'sideL', 'sideR'])
+		expect(finalProgressNotes(notes.reverse()).map(note => note.progress)).toEqual([expected])
+		const parents = 'review,sideL,sideR,offline,L,R,base'
+		notes.push(revision(8, 'next1', paragraphs(...review, 'C2', 'D1', 'E1'), parents, '07.000'),
+			revision(9, 'next2', paragraphs(...review, 'C1', 'D2', 'E1'), parents, '07.100'))
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...review, 'C2', 'D2', 'E1'))
+	})
+
 	it('merges a newer group before applying the edit of an older offline device', () => {
 		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>live quote</p>'}])
 		const notes = [

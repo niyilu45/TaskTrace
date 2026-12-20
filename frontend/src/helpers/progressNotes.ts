@@ -179,21 +179,64 @@ function commonProgressBody(heads: ProgressNote[], context: ProgressMergeContext
 	if (!context.exhausted) return deduplicateHtmlImages(mergeBranchBodies(drafts, base))
 }
 
+// One editor may have reviewed two independent drafts before the other
+// writers met. Compare each side against what it shared with that editor,
+// then merge those results against the review. Never pick between several
+// possible reviewers or reconstruct a missing comparison from a timestamp.
+function mergeReviewedProgress(active: ProgressNote[], counts: Map<string, number>, context: ProgressMergeContext, depth: number) {
+	let shared = 0
+	for (const count of counts.values()) {
+		if (count === 1 || count === active.length) continue
+		if (count !== 2) return
+		shared++
+	}
+	if (shared < 2) return
+	const participants: ProgressNote[] = []
+	let review: ProgressNote | undefined
+	for (const head of active) {
+		let paired = 0
+		for (const id of context.ancestors(head)) if (counts.get(id) === 2) paired++
+		if (paired) participants.push(head)
+		if (paired === shared) review = head
+	}
+	if (participants.length < 3 || !review || !progressBlocks(review.ownProgress)?.length) return
+
+	const alternatives: ProgressNote[] = []
+	const reviewer = participants.indexOf(review)
+	for (const [i, other] of participants.entries()) {
+		if (other === review) continue
+		const pair = i < reviewer ? [other, review] : [review, other]
+		const previous = commonProgressBody(pair, context, depth + 1)
+		if (context.exhausted || !previous || !progressBlocks(previous)?.length) return
+		alternatives.push({...other, ownProgress: deduplicateHtmlImages(mergeBranchBodies(pair, previous))})
+	}
+	const ownProgress = deduplicateHtmlImages(mergeBranchBodies(alternatives, review.ownProgress))
+	const rest = new Set(participants.slice(1))
+	return active.filter(head => !rest.has(head)).map(head => head === participants[0] ? {...head, ownProgress} : head)
+}
+
 function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeContext, depth: number) {
 	if (active.length < 3 || context.exhausted) return active
-	// Keep writers on the same fork together even after one saves several
-	// more times. Key the group by every first ancestor past the history all
-	// writers share, never by a timestamp or by one arbitrary merge parent.
-	const shared = new Set(context.ancestors(active[0]))
-	for (const head of active.slice(1)) {
-		const history = context.ancestors(head)
-		for (const id of shared) if (!history.has(id)) shared.delete(id)
+	// Group by versions seen by more than one writer, but not all of them.
+	// A reviewer may also have seen a private branch. It contributes text,
+	// but must not separate the reviewer from the writers of a shared edit.
+	const counts = new Map<string, number>()
+	for (const head of active) {
+		for (const id of context.ancestors(head)) counts.set(id, (counts.get(id) || 0) + 1)
+	}
+	const reviewed = mergeReviewedProgress(active, counts, context, depth)
+	if (reviewed) return reviewed
+	if (context.exhausted) return active
+	function sharedBySome(id: string) {
+		const count = counts.get(id) || 0
+		return count > 1 && count < active.length
 	}
 	const groups = new Map<string, ProgressNote[]>()
 	for (const head of active) {
 		const history = context.ancestors(head)
-		const forks = [...history].filter(id => !shared.has(id) &&
-			!context.index.get(id)?.mergedTeamIds.some(earlier => history.has(earlier) && !shared.has(earlier)))
+		const forks = [...history].filter(id => sharedBySome(id) &&
+			!context.index.get(id)?.mergedTeamIds.some(earlier => history.has(earlier) && sharedBySome(earlier)))
+		if (!forks.length) continue
 		const key = JSON.stringify(forks.sort())
 		const group = groups.get(key)
 		if (group) group.push(head)
