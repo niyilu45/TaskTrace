@@ -167,6 +167,60 @@ func TestTaskTraceTeamItemNoteImages(t *testing.T) {
 	}
 }
 
+func TestTaskTraceNoteEdgeAfterReview(t *testing.T) {
+	img := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c, d := img("a"), img("b"), img("c"), img("d")
+	x := img("e")
+	edit := taskTraceParagraphEdit{"<p>Right" + b + x + "</p>", "<p>Right" + b + d + x + "</p>"}
+	plan, ok := taskTracePlanItemNote("<p>Left"+a+c+"</p>", []taskTraceParagraphEdit{edit})
+	require.True(t, ok && plan.disputed)
+	require.Equal(t, "<p>Left"+a+c+"</p>", plan.base)
+	require.Equal(t, []string{"<p>Left" + b + d + x + "</p>"}, plan.choices)
+	for _, format := range []string{"<p>Memo%</p>", "<p>%</p>", "<p>Memo</p>%<p>End</p>"} {
+		wrap := func(pics string) string { return strings.Replace(format, "%", pics, 1) }
+		old, replaced, inserted := wrap(b+x), wrap(a+c), wrap(b+d+x)
+		for _, pair := range [][2]string{{replaced, inserted}, {inserted, replaced}} {
+			plan, ok := taskTracePlanItemNote(pair[0], []taskTraceParagraphEdit{{old, pair[1]}})
+			require.True(t, ok && plan.disputed && plan.sharedChoice)
+			require.Equal(t, pair[0], plan.base)
+			require.Equal(t, []string{pair[1]}, plan.choices)
+
+			plan, ok = taskTracePlanItemNote(old, []taskTraceParagraphEdit{{old, pair[0]}, {old, pair[1]}})
+			require.True(t, ok && plan.disputed)
+			require.Equal(t, pair[:], plan.choices)
+		}
+		for _, tc := range []struct{ live, draft, want string }{
+			{a + x, b + d + x, a + d + x},
+			{a + c, d + b + x, d + a + c},
+			{a + c, b + x + d, a + c + d},
+		} {
+			plan, ok := taskTracePlanItemNote(wrap(tc.live), []taskTraceParagraphEdit{{old, wrap(tc.draft)}})
+			require.True(t, ok && !plan.disputed)
+			require.Equal(t, wrap(tc.want), plan.base)
+		}
+	}
+	for _, tc := range []struct{ draft, want string }{{b + d, a + c + d}, {d + b, d + a + c}} {
+		update := taskTraceParagraphEdit{"<p>Right" + b + "</p>", "<p>Right" + tc.draft + "</p>"}
+		for _, published := range []string{a + c, tc.want} {
+			plan, ok := taskTracePlanItemNote("<p>Left"+published+"</p>", []taskTraceParagraphEdit{update})
+			require.True(t, ok && !plan.disputed)
+			require.Equal(t, "<p>Left"+tc.want+"</p>", plan.base)
+		}
+	}
+	for _, tc := range []struct{ before, after, live string }{
+		{b, d, a + c},
+		{b + c, c + b, a + c},
+		{b + c, b + d + c, a},
+		{b, d + b + c, a},
+		{b, b + c + d, a + c},
+	} {
+		_, ok := taskTraceNoteEdgeAddition(tc.live, taskTraceParagraphEdit{tc.before, tc.after})
+		require.False(t, ok)
+	}
+}
+
 func TestTaskTraceNotePictureReviewKeepsIndependentChanges(t *testing.T) {
 	img := func(digit string) string {
 		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`

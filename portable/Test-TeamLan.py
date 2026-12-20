@@ -4377,6 +4377,306 @@ def test_notice_concurrent_actions(server):
             member.request("POST", actions + "read", {"ids": [late]})
 
 
+def test_uneven_offline_progress(server):
+    """Two stale branches meet a writer who saved multiple times since the last exchange."""
+    with clients(server, "bob", "carol", "diana") as peers:
+        owner, writer, editor, offline = peers
+
+        def save(peer, key, parents, words, undo=False):
+            prior = []
+            for row in peer.rows():
+                tag = re.search(r"<!--tasktrace-team:([A-Za-z0-9_-]+)-->", row["comment"])
+                stable = json.loads(base64.urlsafe_b64decode(tag[1] + "==="))["id"]
+                if stable in parents:
+                    created = datetime.fromisoformat(row["created"].replace("Z", "+00:00")).timestamp()
+                    prior.append((int(created * 1000), stable, row["comment"]))
+            previous = max(prior)[2] if prior else ""
+            meta = {"id": key, "author": writer.name, "editor": peer.name}
+            marker = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{",".join(parents)}">每日进展 · 2026-12-16</h3>'
+            body = "".join(f"<p>{word}</p>" for word in words.split())
+            peer.request("POST", peer.comments, {"comment": f"{heading}{body}<!--tasktrace-team:{marker}-->"},
+                         previous=previous, undo=undo)
+
+        def verify(expected, count):
+            for peer in peers:
+                md = peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+                actual = re.findall(r"[ABCD]\d+", md)
+                check(actual == expected.split(), f"{peer.name}: stale branch in progress {actual}")
+                check(len(peer.rows()) == count, f"{peer.name}: a revision was lost or duplicated")
+
+        save(writer, "base", [], "A0 B0 C0 D0")
+        exchange(*peers)
+        save(writer, "s", ["base"], "A1 B0 C0 D0")
+        exchange(owner, writer, editor)
+        save(writer, "t", ["s", "base"], "A2 B0 C0 D0")
+        exchange(writer, editor)
+        save(writer, "temp", ["t", "s", "base"], "A3 B0 C0 D0")
+        save(writer, "x", ["temp", "base", "s", "t"], "A4 B0 C0 D0")
+        save(editor, "y", ["t", "base", "s"], "A2 B0 C0 D1")
+        save(owner, "u", ["base", "s"], "A1 B1 C0 D0")
+        save(offline, "v", ["base"], "A0 B0 C1 D0")
+        exchange(*peers)
+        verify("A4 B1 C1 D1", 8)
+        offline.stop()
+        offline.start()
+        exchange(*reversed(peers))
+        verify("A4 B1 C1 D1", 8)
+        save(owner, "followup", ["x", "y", "u", "v", "temp", "t", "s", "base"], "A5 B1 C1 D1", undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        exchange(*peers)
+        verify("A5 B1 C1 D1", 9)
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        verify("A4 B1 C1 D1", 8)
+
+
+def test_note_undo_after_review(server):
+    """A losing device can add a fresh picture, then another writer can undo only their own."""
+    pictures = {k: pixel((100 + n * 23, 55, 44)) for n, k in enumerate("ABCD")}
+    for selected, at_start in (("A", False), ("B", True)):
+        with clients(server, "bob", "carol", "eve") as peers:
+            owner, writer, third, reviewer = peers
+            owner.post(checklist(item("entry", "Heading", "Memo"), item("keep", "Neighbor")))
+            exchange(*peers)
+            owner.replace_list("Memo", "Left" + owner.upload(pictures["A"]))
+            writer.replace_list("Memo", "Right" + writer.upload(pictures["B"]))
+            third.replace_list("Memo", "Memo" + third.upload(pictures["C"]), undo=True)
+            step = third.request("GET", "/tasktrace/undo")["id"]
+            owner.sync()
+            writer.sync(conflicts=1)
+            third.sync(conflicts=1)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            caption, late = ("Left", writer) if selected == "A" else ("Right", owner)
+            choice, = [opt["value"] for opt in conflict["options"] if caption in opt["value"]]
+            resolve_choice(reviewer, conflict, choice)
+
+            # This device has not received the decision and still displays
+            # its own rejected caption and photo. Only D is a new change.
+            old, = re.findall(r"<img\b[^>]*>", late.current_list()["comment"])
+            extra = late.upload(pictures["D"])
+            late.replace_list(old, extra + old if at_start else old + extra)
+            late.sync()
+
+            def verify(expected):
+                for peer in peers:
+                    html = peer.current_list()["comment"]
+                    check(caption in html and "Neighbor" in html, f"{peer.name}: lost caption or sibling")
+                    paths = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", html)
+                    check([peer.request("GET", path) for path in paths] == [pictures[k] for k in expected],
+                          f"{peer.name}: expected pictures in order {expected}")
+
+            exchange(*peers)
+            verify("D" + selected + "C" if at_start else selected + "CD")
+            third.request("POST", "/tasktrace/undo", {"id": step})
+            third.stop()
+            third.start()
+            for _ in range(2):
+                exchange(*peers)
+                verify("D" + selected if at_start else selected + "D")
+
+
+def test_daily_revision_partial_undo(server):
+    """Restoring only the historical row must not undo another writer's later deletion."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+
+        def find(peer, key):
+            row, = [r for r in peer.rows() if f"</h3><p>{key}</p>" in r["comment"]]
+            return row
+
+        def save(peer, day, key, parent="", ancestors="", extra="", undo=False, author=None):
+            meta = {"id": key, "author": author or writer.name, "editor": peer.name}
+            tag = base64.urlsafe_b64encode(json.dumps(meta).encode()).decode().rstrip("=")
+            attr = f' data-tasktrace-team-merged="{ancestors or parent}"' if parent else ""
+            body = f'<h3{attr}>每日进展 · 2026-12-{day}</h3><p>{key}</p>{extra}<!--tasktrace-team:{tag}-->'
+            previous = find(peer, parent)["comment"] if parent else ""
+            return peer.request("POST", peer.comments, {"comment": body}, previous=previous, undo=undo)
+
+        def remove(peer, key):
+            row = find(peer, key)
+            peer.request("DELETE", f'{peer.comments}/{row["id"]}', previous=row["comment"], undo=True)
+
+        def undo(peer, code=None):
+            step = peer.request("GET", "/tasktrace/undo")["id"]
+            return peer.request("POST", "/tasktrace/undo", {"id": step}, status=code)
+
+        def markdown(peer):
+            return peer.request("GET", f"/tasks/{peer.task_id}/markdown")["markdown"]
+
+        save(writer, 10, "PartialBase")
+        save(writer, 11, "LegacyBase")
+        save(reader, 10, "DifferentAuthor", author=reader.name)
+        save(writer, 12, "SingleRecord")
+        exchange(*peers)
+        save(writer, 10, "PartialLatest", "PartialBase", "PartialBase,tasktrace-empty-day-v1")
+        save(writer, 11, "LegacyMiddle", "LegacyBase")
+        save(writer, 11, "LegacyLatest", "LegacyMiddle")
+        exchange(*peers)
+        remove(owner, "PartialBase")
+        remove(owner, "LegacyMiddle")
+        remove(owner, "SingleRecord")
+        exchange(*peers)
+        remove(writer, "PartialLatest")
+        remove(writer, "LegacyLatest")
+        exchange(*peers)
+        for _ in range(3):
+            undo(owner)
+        exchange(*peers)
+        reader.stop()
+        reader.start()
+        exchange(*reversed(peers))
+        history = ("PartialBase", "LegacyMiddle", "LegacyBase")
+        for peer in peers:
+            text = markdown(peer)
+            check(all(find(peer, key).get("progress_archived") and key not in text for key in history),
+                  f"{peer.name}: undoing history restored current progress")
+            check(text.count("SingleRecord") == text.count("DifferentAuthor") == 1, "unrelated progress hidden")
+        undo(writer)
+        undo(writer)
+        exchange(*peers)
+        for peer in peers:
+            text = markdown(peer)
+            check(all(not find(peer, key).get("progress_archived") and key not in text for key in history),
+                  f"{peer.name}: active ancestry not recovered")
+            check(text.count("PartialLatest") == text.count("LegacyLatest") == 1, "latest not restored")
+
+        # A modern successor already includes the earlier base. A legacy edit
+        # needs the middle row to prevent the base from becoming current too.
+        picture = pixel((23, 154, 162))
+        save(writer, 13, "EditBase")
+        save(writer, 14, "SafeBase")
+        save(writer, 13, "EditMiddle", "EditBase", extra=writer.upload(picture), undo=True)
+        save(writer, 14, "SafeMiddle", "SafeBase", undo=True)
+        exchange(*peers)
+        save(reader, 13, "EditSuccessor", "EditMiddle")
+        save(reader, 14, "SafeSuccessor", "SafeMiddle", "SafeBase,SafeMiddle,tasktrace-empty-day-v1")
+        exchange(*peers)
+        undo(writer)
+        exchange(*peers)
+        before = {peer.name: peer.history() for peer in peers}
+        undo(writer, 409)
+        exchange(*peers)
+        for peer in peers:
+            text = markdown(peer)
+            check(peer.history() == before[peer.name], f"{peer.name}: rejected undo changed history")
+            check("EditBase" not in text and "SafeBase" not in text and not any("<p>SafeMiddle</p>" in h for h in peer.history()),
+                  f"{peer.name}: incorrect visible history after middle undo")
+            check(text.count("EditSuccessor") == text.count("SafeSuccessor") == 1, "lost subsequent edit")
+            peer.check_image(find(peer, "EditMiddle")["comment"], picture)
+
+        # A snapshot on another date only needs its frozen quote, never a
+        # live predecessor in the revision graph of the edited day.
+        save(writer, 15, "QuotePrevious")
+        save(writer, 15, "QuoteSource", "QuotePrevious", extra=writer.upload(picture), undo=True)
+        exchange(*peers)
+        row = find(reader, "QuoteSource")
+        key = row["id"]
+        src, = re.findall("<img .*?>", row["comment"])
+        quote = (f'<blockquote data-tasktrace-reference="1" data-reference-id="r{"f" * 32}" '
+                 f'data-task-id="{reader.task_id}" data-date="2026-12-15" data-comment-ids="{key}">'
+                 f'<p><strong>引用 2026-12-15 的进展</strong> <a href="/tasks/{reader.task_id}#comment-{key}">'
+                 f'查看原记录</a></p><div data-tasktrace-reference-content="1"><p>QuoteSource</p><p>{src}</p></div></blockquote>')
+        save(reader, 16, "QuoteFollowup", extra=quote, author=reader.name)
+        exchange(*peers)
+        undo(writer)
+        exchange(*peers)
+        for peer in peers:
+            body = find(peer, "QuoteFollowup")["comment"]
+            check('data-tasktrace-source-missing="1"' in body and 'data-comment-ids=""' in body,
+                  f"{peer.name}: stale link after undo")
+            check("QuoteSource" in body and "QuotePrevious" in markdown(peer), "lost snapshot or preceding version")
+            check(not any("</h3><p>QuoteSource</p>" in h for h in peer.history()), "undone revision resurrected")
+            peer.check_image(body, picture)
+
+
+def test_note_lost_picture_gap(server):
+    """After replacing every photo, an insertion between old photos needs review."""
+    pictures = {k: pixel((22, 30 + n * 23, 85)) for n, k in enumerate("ABCDX")}
+    hashes = {hashlib.sha256(data).hexdigest(): k for k, data in pictures.items()}
+
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reviewer = peers
+        old = owner.upload(pictures["B"]) + owner.upload(pictures["X"])
+        owner.post(checklist(item("entry", "Heading", "Memo" + old)))
+        exchange(*peers)
+        for peer in (owner, writer):
+            first, last = re.findall(r"<img\b[^>]*>", peer.current_list()["comment"])
+            if peer is owner:
+                update = peer.upload(pictures["A"]) + peer.upload(pictures["C"])
+            else:
+                update = first + peer.upload(pictures["D"]) + last
+            peer.replace_list(first + last, update)
+
+        owner.sync()
+        writer.sync(conflicts=1)
+        conflict, = reviewer.sync(conflicts=1)["conflicts"]
+        choices = {}
+        for option in conflict["options"]:
+            keys = re.findall(r"tasktrace-team-attachment:([a-f0-9]{64})", option["value"])
+            choices["".join(hashes[key] for key in keys)] = option["value"]
+        check(set(choices) == {"AC", "BDX"}, f"unexpected photo choices {list(choices)}")
+        resolve_choice(reviewer, conflict, choices["BDX"])
+        exchange(*peers)
+        for peer in peers:
+            html = peer.current_list()["comment"]
+            paths = re.findall(r"/api/v[12](/tasks/\d+/attachments/\d+)", html)
+            check("Memo" in html and [peer.request("GET", path) for path in paths] == [pictures[k] for k in "BDX"],
+                  f"{peer.name}: lost the selected photo order or caption")
+
+
+def test_undo_reconnected_progress(server):
+    """A restored copy has a new local ID, but only the identical version may be undone."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+
+        def row(peer, word):
+            result, = [r for r in peer.rows() if f"<p>{word}</p>" in r["comment"]]
+            return result
+
+        def remove_and_restore(word):
+            original = row(owner, word)
+            owner.request("DELETE", f'{owner.comments}/{original["id"]}', previous=original["comment"], undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            exchange(*peers)
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            exchange(*peers)
+
+        def save(day, word, photo=""):
+            data = {"id": word, "author": writer.name, "editor": writer.name}
+            marker = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+            html = f'<h3>每日进展 · 2026-12-{day}</h3><p>{word}</p>{photo}<!--tasktrace-team:{marker}-->'
+            writer.request("POST", writer.comments, {"comment": html}, undo=True)
+            exchange(*peers)
+            return writer.request("GET", "/tasktrace/undo")["id"]
+
+        picture = pixel((30, 70, 150))
+        step = save(10, "ReconnectFirst", writer.upload(picture))
+        previous = row(writer, "ReconnectFirst")["id"]
+        remove_and_restore("ReconnectFirst")
+        restored = row(writer, "ReconnectFirst")
+        check(restored["id"] != previous, "the fixture did not recreate the local row")
+        writer.check_image(restored["comment"], picture)
+        writer.stop()
+        writer.start()
+        writer.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*reversed(peers))
+        for peer in peers:
+            check(not any("ReconnectFirst" in body for body in peer.history()), "undone progress came back")
+
+        step = save(11, "ReconnectSecond")
+        remove_and_restore("ReconnectSecond")
+        original = row(owner, "ReconnectSecond")
+        replacement = original["comment"].replace("<p>ReconnectSecond</p>", "<p>CorrectedText</p>")
+        owner.request("PUT", f'{owner.comments}/{original["id"]}', {"comment": replacement}, previous=original["comment"])
+        exchange(*peers)
+        writer.request("POST", "/tasktrace/undo", {"id": step}, status=409)
+        exchange(*peers)
+        for peer in peers:
+            row(peer, "CorrectedText")
+            check(not any("ReconnectSecond</p>" in body for body in peer.history()), "undo clobbered a correction")
+
+
 def test_concurrent_daily_inline_changes(server):
     """Edit the same author's paragraph from two PCs before either sees the other."""
     with clients(server, "bob", "carol") as peers:
@@ -6719,6 +7019,11 @@ def main():
         test_notice_live_history_access,
         test_notice_legacy_bulk_scope,
         test_notice_concurrent_actions,
+        test_uneven_offline_progress,
+        test_note_undo_after_review,
+        test_daily_revision_partial_undo,
+        test_note_lost_picture_gap,
+        test_undo_reconnected_progress,
         test_concurrent_daily_inline_changes,
         test_note_changes_during_review,
         test_note_changed_dispute,

@@ -165,11 +165,20 @@ function commonProgressBody(heads: ProgressNote[], context: ProgressMergeContext
 
 function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeContext, depth: number) {
 	if (active.length < 3 || context.exhausted) return active
-	// A device that missed the previous round must not drag the other
-	// writers back to its older baseline. Collapse only the display bodies.
+	// Keep writers on the same fork together even after one saves several
+	// more times. Key the group by every first ancestor past the history all
+	// writers share, never by a timestamp or by one arbitrary merge parent.
+	const shared = new Set(context.ancestors(active[0]))
+	for (const head of active.slice(1)) {
+		const history = context.ancestors(head)
+		for (const id of shared) if (!history.has(id)) shared.delete(id)
+	}
 	const groups = new Map<string, ProgressNote[]>()
 	for (const head of active) {
-		const key = JSON.stringify([...context.ancestors(head)].sort())
+		const history = context.ancestors(head)
+		const forks = [...history].filter(id => !shared.has(id) &&
+			!context.index.get(id)?.mergedTeamIds.some(earlier => history.has(earlier) && !shared.has(earlier)))
+		const key = JSON.stringify(forks.sort())
 		const group = groups.get(key)
 		if (group) group.push(head)
 		else groups.set(key, [head])
@@ -177,10 +186,12 @@ function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeCon
 	const combined = new Map<ProgressNote, string | null>()
 	for (const group of groups.values()) {
 		if (group.length < 2 || group.length === active.length) continue
-		const previous = commonProgressBody(group, context, depth)
+		const previous = commonProgressBody(group, context, depth + 1)
 		if (context.exhausted) return active
 		if (!previous) continue
-		combined.set(group[0], deduplicateHtmlImages(mergeBranchBodies(group, previous)))
+		const parts = groupedProgressBodies(group, context, depth + 1)
+		if (context.exhausted) return active
+		combined.set(group[0], deduplicateHtmlImages(mergeBranchBodies(parts, previous)))
 		for (const member of group.slice(1)) combined.set(member, null)
 	}
 	return active.flatMap(head => {

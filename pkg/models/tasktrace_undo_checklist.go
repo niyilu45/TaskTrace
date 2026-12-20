@@ -29,7 +29,9 @@ import (
 // Undo operates on one database. Give each local image reference a stable,
 // reversible name for the shared merge planner. Validate the restored paths
 // and attachment access after merging, just as for unmodified snapshots.
-func taskTraceUndoText(before, after, live string, title bool) (string, bool) {
+type taskTraceUndoTextPlanner func(string, []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool)
+
+func taskTraceUndoText(before, after, live string, planner taskTraceUndoTextPlanner) (string, bool) {
 	references := map[string]string{}
 	for _, body := range []string{before, after, live} {
 		if strings.Contains(body, "tasktrace-team-attachment:") {
@@ -38,10 +40,6 @@ func taskTraceUndoText(before, after, live string, title bool) (string, bool) {
 		for _, path := range taskTraceTeamAttachmentReference.FindAllString(body, -1) {
 			references[path] = "tasktrace-team-attachment:" + taskTraceTeamVersion(path)
 		}
-	}
-	planner := taskTracePlanParagraphs
-	if title {
-		planner = taskTracePlanTitle
 	}
 	plan, ok := planner(taskTraceTeamReplaceAttachments(live, references), []taskTraceParagraphEdit{{
 		before: taskTraceTeamReplaceAttachments(after, references),
@@ -133,7 +131,11 @@ func taskTraceUndoItemValue(before, after, live string) (string, bool) {
 			continue
 		}
 		if (i == itemNote || i == itemBody) && current.fields[i] != saved.fields[i] {
-			merged, ok := taskTraceUndoText(value, saved.fields[i], current.fields[i], i == itemBody)
+			planner := taskTracePlanItemNote
+			if i == itemBody {
+				planner = taskTracePlanTitle
+			}
+			merged, ok := taskTraceUndoText(value, saved.fields[i], current.fields[i], planner)
 			if !ok {
 				return "", false
 			}

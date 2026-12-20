@@ -206,6 +206,24 @@ func TestTaskTraceDailyRepeatedMergeRounds(t *testing.T) {
 		history []*TaskComment
 		want    string
 	}{
+		{"uneven saves after a shared update", []*TaskComment{
+			note(1, "base", "", "<p>A0</p><p>B0</p><p>C0</p>"),
+			note(2, "s", "base", "<p>A1</p><p>B0</p><p>C0</p>"),
+			note(3, "a", "s", "<p>A2</p><p>B0</p><p>C0</p>"),
+			note(4, "x", "base,s,a", "<p>A3</p><p>B0</p><p>C0</p>"),
+			note(5, "y", "s", "<p>A1</p><p>B1</p><p>C0</p>"),
+			note(6, "offline", "base", "<p>A0</p><p>B0</p><p>C1</p>"),
+		}, "<p>A3</p><p>B1</p><p>C1</p>"},
+		{"two levels of lag and a genuine concurrent change", []*TaskComment{
+			note(1, "base", "", "<p>A0</p><p>B0</p><p>C0</p>"),
+			note(2, "s", "base", "<p>A1</p><p>B0</p><p>C0</p>"),
+			note(3, "t", "s", "<p>A2</p><p>B0</p><p>C0</p>"),
+			note(4, "a", "t", "<p>A3</p><p>B0</p><p>C0</p>"),
+			note(5, "x", "a", "<p>A4</p><p>B0</p><p>C0</p>"),
+			note(6, "y", "t", "<p>Other</p><p>B0</p><p>C0</p>"),
+			note(7, "l", "s", "<p>A1</p><p>B1</p><p>C0</p>"),
+			note(8, "offline", "base", "<p>A0</p><p>B0</p><p>C1</p>"),
+		}, "<p>A4</p><p>Other</p><p>B1</p><p>C1</p>"},
 		{"offline edit of an earlier version", []*TaskComment{
 			note(1, "base", "", "<p>A0</p><p>B0</p><p>C0</p>"+quote),
 			note(2, "l", "base", "<p>A1</p><p>B0</p><p>C0</p>"+quote),

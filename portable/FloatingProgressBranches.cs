@@ -276,23 +276,33 @@ internal sealed partial class FloatingWindow {
         if(heads==null || heads.Count!=layer.Count)return null;
         return MergeConnectedProgress(heads,heads.Select(OwnProgressBody).ToList(),work,depth+1);
     }
-    static string MergeConnectedProgress(List<ProgressRevision> heads,List<string> bodies,ProgressMergeWork work,int depth) {
+    // Several saves on one computer don't change where that writer's
+    // history diverged from an offline writer. Include every fork, as the
+    // common version may itself be a merge of multiple earlier edits.
+    static string ProgressForkKey(HashSet<string> history,HashSet<string> common,ProgressMergeWork work) {
+        var forks=history.Where(id=>{
+            if(common.Contains(id))return false;
+            ProgressRevision row;
+            return !work.Index.TryGetValue(id,out row) ||
+                !row.Parents.Any(earlier=>history.Contains(earlier) && !common.Contains(earlier));
+        });
+        return String.Join("",forks.OrderBy(id=>id,StringComparer.Ordinal).Select(id=>id.Length+":"+id));
+    }
+    static string MergeConnectedProgress(List<ProgressRevision> heads,List<string> bodies,ProgressMergeWork work,int depth,bool requireBasis=false) {
+        if(depth>32){work.Aborted=true;return null;}
         if(!work.Take())return null;
         var parents=work.Parents;
         var common=SharedProgressAncestors(heads.Select(row=>parents[row]));
         string original=CommonProgressBody(common,work,depth);
-        if(work.Aborted)return null;
+        if(work.Aborted || (requireBasis && String.IsNullOrEmpty(original)))return null;
         if(heads.Count>=3 && heads.Any(row=>parents[row].Count!=common.Count)) {
-            var groups=Enumerable.Range(0,heads.Count).GroupBy(i=>String.Join("",parents[heads[i]]
-                .OrderBy(id=>id,StringComparer.Ordinal).Select(id=>id.Length+":"+id)),StringComparer.Ordinal);
+            var groups=Enumerable.Range(0,heads.Count).GroupBy(i=>ProgressForkKey(parents[heads[i]],common,work),StringComparer.Ordinal);
             foreach(var group in groups) {
-                if(group.Count()<2)continue;
-                int first=group.First();
-                string basis=CommonProgressBody(parents[heads[first]],work,depth);
+                if(group.Count()<2 || group.Count()==heads.Count)continue;
+                string merged=MergeConnectedProgress(group.Select(i=>heads[i]).ToList(),group.Select(i=>bodies[i]).ToList(),work,depth+1,true);
                 if(work.Aborted)return null;
-                if(String.IsNullOrEmpty(basis))continue;
-                if(!work.Take())return null;
-                bodies[first]=MergeBranchBodies(group.Select(i=>bodies[i]),basis);
+                if(merged==null)continue;
+                bodies[group.First()]=merged;
                 foreach(int i in group.Skip(1))bodies[i]=null;
             }
         }

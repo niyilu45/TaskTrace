@@ -13,7 +13,11 @@ export function progressBase(history: TaskComment[], day: string, author: string
 	// full set seen by this draft, while the API still expects the primary HTML.
 	const siblings = new Set(selected.siblings)
 	const others = siblings.size ? history.filter(note => !note.progress_archived && siblings.has(readTeamCommentMarker(note.comment || '')?.id || '')).map(note => note.comment).sort() : []
-	const version = others.length ? JSON.stringify([source, ...others]) : source
+	// A common predecessor may arrive after both branches, changing the
+	// merged text while every live comment remains byte-for-byte identical.
+	// Only the local draft version includes the projection. The server still
+	// receives the original primary comment as its write precondition.
+	const version = others.length ? JSON.stringify([source, others, selected.html]) : source
 	const preview = others.length ? selected.html + serializeProgressReferences(selected.references) : source
 	return {selected, source, version, preview}
 }

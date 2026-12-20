@@ -250,6 +250,72 @@ func TestTaskTraceUndoSnapshotComments(t *testing.T) {
 	})
 }
 
+func TestTaskTraceUndoRecreatedComment(t *testing.T) {
+	actor := &user.User{ID: 1}
+	for _, scenario := range []string{"created", "updated", "different author", "different task", "replaced", "duplicate", "unmarked", "different creation"} {
+		t.Run(scenario, func(t *testing.T) {
+			db.LoadAndAssertFixtures(t)
+			text := taskTraceTeamAddMarker("<p>saved</p>", "stable-undo", "alice")
+			if scenario == "unmarked" {
+				text = "<p>saved</p>"
+			}
+			snap := &taskTraceUndoCapture{
+				Version: 1, ActorID: actor.ID, Kind: "comment", Method: "create", TaskID: 1, CommentID: 987654,
+				Parts: []string{"comments"}, Guards: []string{"reactions"},
+			}
+			live := &TaskComment{TaskID: 1, AuthorID: actor.ID, Comment: text}
+			before := taskTraceTeamAddMarker("<p>before</p>", "stable-undo", "alice")
+			taskTraceUndoSnapshotDirect(t, func(s *xorm.Session) {
+				_, err := s.Insert(live)
+				require.NoError(t, err)
+				var saved TaskComment
+				exists, err := s.ID(live.ID).Get(&saved)
+				require.NoError(t, err)
+				require.True(t, exists)
+				saved.ID = snap.CommentID
+				switch scenario {
+				case "different author":
+					saved.AuthorID = 2
+				case "different task":
+					saved.TaskID, snap.TaskID = 2, 2
+				case "different creation":
+					saved.Created = saved.Created.Add(-time.Hour)
+				case "replaced":
+					saved.Comment = taskTraceTeamAddMarker("<p>old</p>", "stable-undo", "alice")
+				case "duplicate":
+					_, err = s.Insert(&TaskComment{TaskID: 1, AuthorID: actor.ID, Comment: text})
+					require.NoError(t, err)
+				}
+				row, err := taskTraceUndoRowOf(s, &saved)
+				require.NoError(t, err)
+				snap.After.Parts = map[string][]taskTraceUndoRow{"comments": {row}}
+				if scenario == "updated" {
+					snap.Method = "update"
+					saved.Comment = before
+					original, err := taskTraceUndoRowOf(s, &saved)
+					require.NoError(t, err)
+					snap.Before.Parts = map[string][]taskTraceUndoRow{"comments": {original}}
+				}
+			})
+			payload, err := json.Marshal(snap)
+			require.NoError(t, err)
+			err = taskTraceUndoSnapshotApply(string(payload), actor)
+			switch scenario {
+			case "created":
+				require.NoError(t, err)
+				db.AssertMissing(t, "task_comments", map[string]interface{}{"id": live.ID})
+			case "updated":
+				require.NoError(t, err)
+				db.AssertExists(t, "task_comments", map[string]interface{}{"id": live.ID, "comment": before}, false)
+			default:
+				require.Error(t, err)
+				db.AssertExists(t, "task_comments", map[string]interface{}{"id": live.ID, "comment": text}, false)
+			}
+			db.AssertMissing(t, "task_comments", map[string]interface{}{"id": snap.CommentID})
+		})
+	}
+}
+
 func TestTaskTraceUndoSnapshotRelations(t *testing.T) {
 	actor := &user.User{ID: 1}
 	t.Run("grouped create relation can both undo", func(t *testing.T) {

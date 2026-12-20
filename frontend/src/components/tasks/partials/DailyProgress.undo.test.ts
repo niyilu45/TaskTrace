@@ -640,6 +640,42 @@ describe('daily progress editor isolation', () => {
 		expect(readTeamCommentMarker(saved.body?.comment || '')?.author).toBe(author)
 	})
 
+	it.each(['current', 'alice'])('requires review for %s when a late common parent changes only the merged body', async author => {
+		useTasktraceTeamStore().status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		const revision = (id: number, key: string, body: string) => ({
+			id, created: day + 'T10:00:00Z',
+			comment: '<h3' + (key === 'base' ? '' : ' data-tasktrace-team-merged="base"') + '>每日进展 · ' + day + '</h3>' + body + serializeTeamCommentMarker({id: key, author}),
+		})
+		const base = revision(9, 'base', '<p>A0</p><p>B0</p>')
+		const left = revision(10, 'left', '<p>A1</p><p>B0</p>')
+		const right = revision(11, 'right', '<p>A0</p><p>B1</p>')
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([right, left])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		vi.mocked(taskCommentsCreate).mockResolvedValue({data: {id: 99}} as never)
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>(author === 'current' ? '.daily-progress__editor textarea' : '.member-progress-editor textarea')
+		const submit = () => author === 'current' ? wrapper.get('.daily-progress__heading-row button').trigger('click') : wrapper.get('.member-progress-editor').trigger('submit')
+		expect(editor.element.value).toBe('<p>A1</p><p>B0</p><p>A0</p><p>B1</p>')
+		await editor.setValue('<p>keep this draft</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([left, base, right])
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+		expect(editor.element.value).toBe('<p>keep this draft</p>')
+		const preview = wrapper.get('details.progress-reference')
+		expect(preview.text()).toContain('A1')
+		expect(preview.text()).toContain('B1')
+		expect(preview.text()).not.toMatch(/A0|B0/)
+		await preview.get('button').trigger('click')
+		await editor.setValue('<p>A1</p><p>B1</p><p>reviewed draft</p>')
+		await submit()
+		await flushPromises()
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+		expect(vi.mocked(taskCommentsCreate).mock.calls[0][0].headers).toMatchObject({
+			'X-TaskTrace-Comment-SHA256': createHash('sha256').update(right.comment).digest('hex'),
+		})
+	})
+
 	it.each(['current', 'alice'])('guards %s against a concurrent branch arriving behind the primary version', async author => {
 		const teamStore = useTasktraceTeamStore()
 		teamStore.status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]

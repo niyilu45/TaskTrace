@@ -128,6 +128,46 @@ func taskTraceGalleryImage(block string) string {
 	return taskTracePictureSource(block)
 }
 
+// An insertion between old photos has no reliable position if another
+// version replaced the entire group. Keep the two runs as alternatives,
+// regardless of which arrived first. Edge additions stay outside the group.
+func (layout *taskTraceParagraphLayout) groupUnanchoredPictures() {
+	for start := 0; start < len(layout.original); {
+		end := start
+		original := map[string]bool{}
+		for end < len(layout.original) {
+			src := taskTraceGalleryImage(layout.original[end])
+			if src == "" {
+				break
+			}
+			original[src] = true
+			end++
+		}
+		if end-start >= 2 {
+			first, last := 2*start+1, 2*end-1
+			inserted, replaced := false, false
+			for _, slots := range layout.aligned {
+				anchored, hasPhotos := false, false
+				for i := first; i <= last; i += 2 {
+					src := taskTraceGalleryImage(slots[i])
+					anchored = anchored || original[src]
+					hasPhotos = hasPhotos || src != ""
+					inserted = inserted || i < last && strings.Contains(slots[i+1], "<img ")
+				}
+				replaced = replaced || hasPhotos && !anchored
+			}
+			if inserted && replaced {
+				for _, slots := range layout.aligned {
+					span := slots[first : last+1]
+					span[0] = strings.Join(span, "")
+					clear(span[1:])
+				}
+			}
+		}
+		start = end + 1
+	}
+}
+
 // Keep the public "content" choice intact. Internally compare the title and
 // its trailing gallery separately so renaming an item cannot remove a photo.
 // Each alternative must carry the other writers' independent contributions.

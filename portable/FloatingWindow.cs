@@ -360,9 +360,21 @@ internal sealed partial class FloatingWindow : Form {
         if(String.IsNullOrWhiteSpace(author) && user!=null) {object name;if(user.TryGetValue("username",out name))author=Convert.ToString(name);else if(user.TryGetValue("name",out name))author=Convert.ToString(name);}
         return author??"";
     }
+    static ILookup<bool,Dictionary<string,object>> ProgressByAuthor(List<Dictionary<string,object>> daily,string day) {
+        string local=TeamIdentityName(Environment.UserName);
+        return daily.Where(note=>DayOf(note)==day).Reverse().ToLookup(note=>{
+            // Legacy progress may have no team marker. Never use a different
+            // author's record as the precondition for this user's next save.
+            string author=TeamIdentityName(ProgressAuthor(note));
+            return author=="" || String.Equals(author,local,StringComparison.OrdinalIgnoreCase);
+        });
+    }
     static List<DateTime> ProgressDates(List<Dictionary<string,object>> notes) {
+        return VisibleProgressDates(DailyHistory(notes));
+    }
+    static List<DateTime> VisibleProgressDates(List<Dictionary<string,object>> daily) {
         var dates=new List<DateTime>();DateTime date;
-        foreach(string value in DailyHistory(notes).Select(note=>DayOf(note)).Distinct())if(DateTime.TryParseExact(value,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out date))dates.Add(date.Date);
+        foreach(string value in daily.Select(note=>DayOf(note)).Distinct())if(DateTime.TryParseExact(value,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out date))dates.Add(date.Date);
         return dates;
     }
     static string ProgressBody(string html,long taskId=0) {
@@ -798,7 +810,7 @@ internal sealed partial class FloatingWindow : Form {
                 string conflictingDescription=null,submittedDescription=null;
                 int submittedDescriptionVersion=-1;
                 descriptionPanel.Controls.Add(descriptionHeader,0,0);descriptionPanel.Controls.Add(descriptionEditor,0,1);descriptionPanel.Controls.Add(descriptionActions,0,2);
-                var day=new ProgressDatePicker {Value=DateTime.Today,Dock=DockStyle.Fill};day.SetMarkedDates(ProgressDates(history));
+                var day=new ProgressDatePicker {Value=DateTime.Today,Dock=DockStyle.Fill};
                 var progress=new ProgressHtmlEditor {Dock=DockStyle.Fill,AccessibleName="当天进展与更正，图片直接嵌入正文，双击查看大图，选中后可按退格或 Delete 删除"};
                 var collaboratorGroup=new GroupBox {Text="其他协作人员当天进展",Dock=DockStyle.Fill,Visible=false,Padding=new Padding(8)};
                 var collaboratorProgress=new ProgressHtmlEditor {Dock=DockStyle.Fill,AccessibleName="其他协作人员在所选日期的完整进展"};collaboratorProgress.SetReadOnly(true);collaboratorGroup.Controls.Add(collaboratorProgress);
@@ -838,6 +850,7 @@ internal sealed partial class FloatingWindow : Form {
                 descriptionEditor.ImageDoubleClicked+=async delegate(object sender,ProgressEditorImageEventArgs image){try{await ShowProgressEditorImage(image,dialog,"任务描述图片");}catch(Exception error){feedback.Text="图片预览失败："+error.Message;}};
                 var uploadedProgressFiles=new Dictionary<string,long>();
                 var pendingWrites=new Dictionary<string,PendingProgressWrite>();var drafts=new Dictionary<string,ProgressDraft>();var pictures=new List<PastedImage>();var references=new List<ProgressReference>();
+                var visitedDraftDays=new HashSet<string>();
                 string commentVersion=null,branchVersion="";
                 string selectedDay="",originalBody="",originalText="",lastSaved="",lastCached="",originalDescription=task.ContainsKey("description")?Convert.ToString(task["description"]):"",originalDescriptionEditorHtml="",originalProgressEditorHtml="",originalReferenceSnapshot="";long commentId=0;string currentTeamId="";var mergedIds=new List<long>();var mergedTeamIds=new List<string>();int originalDescriptionVersion=0,originalProgressVersion=0;bool collaborativeProgress=false,needsProgressMerge=false,submitting=false,referenceExpanded=false,taskDeleted=false,loadingDay=false,switchingDay=false,descriptionExpanded=false,descriptionSaving=false,progressDraftRestored=false,updateDiscarded=false;
                 taskName.CanSave=delegate{return !submitting && !descriptionSaving;};
@@ -910,10 +923,21 @@ internal sealed partial class FloatingWindow : Form {
                     if(drafts.TryGetValue(selectedDay,out cached)){string current=snapshot();if(current!=lastCached){WriteDraftCache("progress",id,selectedDay,cached);lastCached=current;}feedback.Text="草稿已自动缓存到 .cache，内容尚未保存；点击保存后才会正式提交。";}
                     else {DeleteDraftCache("progress",id,selectedDay);lastCached="";}
                 };
+                List<Dictionary<string,object>> visibleHistory=null;
+                Action<List<Dictionary<string,object>>,List<Dictionary<string,object>>> setHistory=(latest,daily)=> {
+                    history=latest;visibleHistory=daily;day.SetMarkedDates(VisibleProgressDates(daily));
+                };
+                string displayedMembers="";
+                Func<IEnumerable<Dictionary<string,object>>,string> memberHtml=records=>
+                    String.Join("",VisibleProgressHistoryRows(id,records).Select(row=>row.Html));
+                Action<string,string> showMembers=(source,prepared)=> {
+                    collaboratorProgress.Html=prepared;displayedMembers=source;
+                    collaboratorGroup.Visible=source!="";layout.RowStyles[4].Height=source!=""?180:0;
+                };
                 Action refreshReferences=delegate {
                     var selected=referenceList.SelectedItem as ProgressReference;referenceList.BeginUpdate();referenceList.Items.Clear();foreach(var reference in references)referenceList.Items.Add(reference);referenceList.EndUpdate();
                     if(selected!=null)referenceList.SelectedItem=references.FirstOrDefault(item=>item.Id==selected.Id);if(referenceList.SelectedIndex<0 && references.Count>0)referenceList.SelectedIndex=0;
-                    int choices=DailyHistory(history).Select(note=>DayOf(note)).Distinct().Count(date=>String.CompareOrdinal(date,selectedDay)<0 && !references.Any(item=>item.Date==date));chooseReferences.Enabled=choices>0;previewReference.Enabled=removeReference.Enabled=referenceList.SelectedIndex>=0;
+                    int choices=visibleHistory.Select(note=>DayOf(note)).Distinct().Count(date=>String.CompareOrdinal(date,selectedDay)<0 && !references.Any(item=>item.Date==date));chooseReferences.Enabled=choices>0;previewReference.Enabled=removeReference.Enabled=referenceList.SelectedIndex>=0;
                     toggleReferences.Visible=references.Count>0;toggleReferences.Text=referenceExpanded?"收起引用的历史进展":"展开引用的历史进展（"+references.Count+"）";
                     referenceList.Visible=referenceActions.Visible=referenceExpanded && references.Count>0;layout.RowStyles[5].Height=referenceList.Visible?230:82;
                     referenceLayout.RowStyles[2].Height=referenceActions.Visible?34:0;
@@ -927,51 +951,72 @@ internal sealed partial class FloatingWindow : Form {
                 Action<bool> setReviewRequired=delegate(bool value) {
                     reviewRequired=value;historyButton.AccessibleName=historyButton.Text=value?"核对最新进展":"查看历史进展";
                 };
-                Func<List<Dictionary<string,object>>,Task> loadDay=async delegate(List<Dictionary<string,object>> reviewed) {
-                    loadingDay=true;
+                int historyGeneration=0;
+                bool refreshingProgress=false;
+                Func<bool> canRefreshProgress=()=>!dialog.IsDisposed && !loadingDay && !switchingDay && !submitting &&
+                    !preparingProgressSave && !savingDrafts && !updateDiscarded && historyButton.Enabled;
+                Func<List<Dictionary<string,object>>,bool,Task> loadDay=async delegate(List<Dictionary<string,object>> reviewed,bool reopening) {
+                    int generation=++historyGeneration;
+                    if(!reopening)loadingDay=true;
                     try {
-                    if(loadedDay){
+                    if(loadedDay && !reopening){
                         progress.SetReadOnly(true);referenceGroup.Enabled=false;deleteTask.Enabled=false;
                         feedback.Text="正在读取所选日期的进展…";
                     }
                     var nextHistory=reviewed??(loadedDay?await ReadHistory(id):history);
-                    if(dialog.IsDisposed)return;
+                    if(dialog.IsDisposed || generation!=historyGeneration)return;
                     string targetDay=day.Value.ToString("yyyy-MM-dd");
-                    var allRecords=DailyHistory(nextHistory).Where(note=>DayOf(note)==targetDay).Reverse().ToList();
-                    string localProgressAuthor=TeamIdentityName(Environment.UserName);
+                    var daily=DailyHistory(nextHistory);
+                    var byAuthor=ProgressByAuthor(daily,targetDay);
                     bool nextCollaborative=knownSharedTask ?? nextHistory.Select(note=>ReadFloatingTeamMarker((string)note["comment"]))
                         .Any(marker=>marker!=null && !String.IsNullOrEmpty(marker.id) && !marker.id.StartsWith(LocalProgressMarkerPrefix,StringComparison.Ordinal));
-                    // Legacy records may have no team marker. Use their recorded
-                    // author so someone else's progress cannot become our baseline.
-                    var byAuthor=allRecords.ToLookup(note=>{
-                        string author=TeamIdentityName(ProgressAuthor(note));
-                        return author=="" || String.Equals(author,localProgressAuthor,StringComparison.OrdinalIgnoreCase);
-                    });
                     var records=byAuthor[true].ToList();
-                    var otherRecords=byAuthor[false].ToList();
-                    string collaboratorHtml=String.Join("",ProgressHistoryRows(id,otherRecords).Select(row=>row.Html));
+                    string collaboratorHtml=memberHtml(byAuthor[false]);
                     // Do not publish a new date or change its saved baseline until both
                     // editors are ready. A late read must never cache yesterday's text as today's.
                     string nextBody=String.Join("",records.Select(note=>ProgressBody((string)note["comment"],id)));
-                    var preparedCollaborators=await PrepareInlineEditorHtml(id,collaboratorHtml,true,true);
-                    if(dialog.IsDisposed || targetDay!=day.Value.ToString("yyyy-MM-dd"))return;
-                    var preparedProgress=await PrepareProgressEditorHtml(id,nextBody);
-                    if(dialog.IsDisposed || targetDay!=day.Value.ToString("yyyy-MM-dd"))return;
-                    history=nextHistory;day.SetMarkedDates(ProgressDates(history));
+                    string nextBranchVersion=String.Join("",records.OfType<ConcurrentProgress>().Select(row=>row.BranchVersion));
+                    // A late ancestor can refine the displayed merge without a
+                    // new head. Only the local draft tracks this extra digest.
+                    if(nextBranchVersion!="")nextBranchVersion+=CommentDigest(nextBody);
+                    long nextId=records.Count==0?0:Convert.ToInt64(records.Last()["id"]);
+                    string nextVersion=records.Count==0?"":ProgressBaseVersion(records.Last());
+                    bool changed=nextId!=commentId || nextVersion!=commentVersion || nextBranchVersion!=branchVersion ||
+                        ((records.Count>1 || needsProgressMerge) && nextBody!=originalBody);
+                    bool refreshMembers=!reopening || collaboratorHtml!=displayedMembers;
+                    var preparedCollaborators=refreshMembers?await PrepareInlineEditorHtml(id,collaboratorHtml,true,true):null;
+                    if(dialog.IsDisposed || generation!=historyGeneration || targetDay!=day.Value.ToString("yyyy-MM-dd"))return;
+                    bool replace=!reopening || (changed && !reviewRequired && !pendingWrites.ContainsKey(targetDay) && !progressDirty());
+                    var preparedProgress=replace?await PrepareProgressEditorHtml(id,nextBody):null;
+                    if(dialog.IsDisposed || generation!=historyGeneration || targetDay!=day.Value.ToString("yyyy-MM-dd"))return;
+                    if(reopening && !canRefreshProgress())return;
+                    setHistory(nextHistory,daily);
                     selectedDay=targetDay;collaborativeProgress=nextCollaborative;
-                    collaboratorProgress.Html=preparedCollaborators;
-                    collaboratorGroup.Visible=otherRecords.Count>0;layout.RowStyles[4].Height=otherRecords.Count>0?180:0;
-                    branchVersion=String.Join("",records.OfType<ConcurrentProgress>().Select(row=>row.BranchVersion));
-                    commentId=records.Count==0?0:Convert.ToInt64(records.Last()["id"]);
+                    if(refreshMembers)showMembers(collaboratorHtml,preparedCollaborators);
+                    // Reopening is non-blocking: the user may have typed in either
+                    // editor during the read or even the last picture download.
+                    if(reopening && (!replace || progressDirty())) {
+                        refreshReferences();
+                        if(changed) {
+                            setReviewRequired(true);
+                            feedback.Text="当前输入已保留。此日期另有同步变更，请点击“核对最新进展”。";
+                        }
+                        return;
+                    }
+                    branchVersion=nextBranchVersion;
+                    commentId=nextId;
                     needsProgressMerge=records.Count>1 && branchVersion=="";
-                    commentVersion=records.Count==0?"":ProgressBaseVersion(records.Last());
+                    commentVersion=nextVersion;
                     mergedIds=records.Select(note=>Convert.ToInt64(note["id"])).Concat(records.SelectMany(note=>MergedIds((string)note["comment"]))).Where(value=>value!=commentId).Distinct().ToList();
                     currentTeamId=records.Select(note=>ReadFloatingTeamMarker((string)note["comment"])).Where(marker=>marker!=null).Select(marker=>marker.id).LastOrDefault()??"";
                     mergedTeamIds=records.Select(note=>ReadFloatingTeamMarker((string)note["comment"])).Where(marker=>marker!=null).Select(marker=>marker.id).Concat(records.SelectMany(note=>TeamMergedIds((string)note["comment"]))).Distinct(StringComparer.Ordinal).ToList();
                     originalBody=nextBody;originalText=Plain(Regex.Replace(originalBody,"<img[^>]*>","",RegexOptions.IgnoreCase));
                     references=records.SelectMany(note=>SplitProgressReferences((string)note["comment"],id).References).GroupBy(item=>item.Id).Select(group=>group.First().Copy()).ToList();
                     progress.Html=preparedProgress;pictures=new List<PastedImage>();originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;originalReferenceSnapshot=referenceSnapshot();progressDraftRestored=false;lastSaved=snapshot();ProgressDraft restored=null;
-                    if(drafts.ContainsKey(selectedDay))restored=drafts[selectedDay];else restored=ReadDraftCache<ProgressDraft>("progress",id,selectedDay);
+                    // Once a day has been opened, stash() is authoritative even
+                    // when the user reverted the draft before reviewing a conflict.
+                    if(!reopening && !drafts.TryGetValue(selectedDay,out restored) && visitedDraftDays.Add(selectedDay))
+                        restored=ReadDraftCache<ProgressDraft>("progress",id,selectedDay);
                     // A second device can publish an older sibling without
                     // changing the primary SHA. A draft may not have seen it.
                     setReviewRequired(reviewed==null && restored!=null && ((restored.BaseVersion!=null && restored.BaseVersion!=commentVersion) ||
@@ -982,9 +1027,22 @@ internal sealed partial class FloatingWindow : Form {
                     if(branchVersion!="")feedback.Text=ConcurrentProgressHint+"。已合并显示同日的进展，请核对内容并编辑后再保存。";
                     if(reviewRequired)feedback.Text="此日期已有其他版本。请点击“核对最新进展”，当前草稿已保留。";
                     } finally {
-                        loadingDay=false;
-                        if(!dialog.IsDisposed){progress.SetReadOnly(false);referenceGroup.Enabled=true;deleteTask.Enabled=true;}
+                        if(!reopening) {
+                            loadingDay=false;
+                            if(!dialog.IsDisposed){progress.SetReadOnly(false);referenceGroup.Enabled=true;deleteTask.Enabled=true;}
+                        }
                     }
+                };
+                // Only an explicit request for this already-open task refreshes
+                // it. Switching focus between the owner and popout never polls.
+                editorEntry.Reopened=async delegate {
+                    if(refreshingProgress || !canRefreshProgress())return;
+                    refreshingProgress=true;
+                    int expected=historyGeneration+1;
+                    try {await loadDay(null,true);}
+                    catch(Exception error) {
+                        if(canRefreshProgress() && expected==historyGeneration)feedback.Text="重新读取进展失败，当前内容已保留。"+FloatingRefreshFailure(error);
+                    } finally {refreshingProgress=false;}
                 };
                 Func<Task> switchDay=async delegate {
                     if(submitting || switchingDay || savingDrafts)return;
@@ -993,7 +1051,7 @@ internal sealed partial class FloatingWindow : Form {
                         if(!await progress.FinishPaste(feedback))return;
                         while(!submitting && !dialog.IsDisposed && selectedDay!=day.Value.ToString("yyyy-MM-dd")) {
                             if(autoSaveEnabled)cacheSelectedDay();else stash();
-                            await loadDay(null);
+                            await loadDay(null,false);
                         }
                     } catch(Exception error){
                         restoreSelectedDay();
@@ -1001,17 +1059,17 @@ internal sealed partial class FloatingWindow : Form {
                     } finally {switchingDay=false;}
                 };
                 Task dateSwitchTask=Task.FromResult(0);
-                await loadDay(null);day.ValueChanged+=delegate {if(!submitting && !switchingDay)dateSwitchTask=switchDay();};
+                await loadDay(null,false);day.ValueChanged+=delegate {if(!submitting && !switchingDay)dateSwitchTask=switchDay();};
                 progress.HtmlChanged+=delegate{if(!loadingDay && !submitting)feedback.Text="进展编辑仅缓存到 .cache；点击保存后才会正式提交。";};
                 toggleReferences.LinkClicked+=delegate{referenceExpanded=!referenceExpanded;refreshReferences();};
                 referenceList.SelectedIndexChanged+=delegate{previewReference.Enabled=removeReference.Enabled=referenceList.SelectedIndex>=0;};
                 Func<bool,Task> selectReferences=async delegate(bool verifyPicker) {
-                    if(submitting)return;string targetDay=selectedDay;
+                    if(submitting)return;historyGeneration++;string targetDay=selectedDay;
                     submitting=true;day.Enabled=false;save.Enabled=false;deleteTask.Enabled=false;sharedButton.Enabled=false;historyButton.Enabled=false;referenceGroup.Enabled=false;feedback.Text="正在读取所选日期的最新进展…";
                     try {
                         var latest=await ReadHistory(id);
                         if(dialog.IsDisposed || selectedDay!=targetDay)return;
-                        history=latest;var selected=SelectProgressReferences(id,targetDay,history,references,dialog,verifyPicker);int added=0;
+                        setHistory(latest,DailyHistory(latest));var selected=SelectProgressReferences(id,targetDay,history,references,dialog,verifyPicker);int added=0;
                         foreach(string sourceDay in selected)if(!references.Any(item=>item.Date==sourceDay)){references.Add(ReferenceForDay(id,sourceDay,targetDay,history));added++;}
                         if(added>0){referenceExpanded=true;refreshReferences();referenceList.SelectedIndex=references.Count-1;feedback.Text="已添加 "+added+" 条引用。请在上方填写当天更正，保存后原记录不变。";}else {refreshReferences();feedback.Text="未添加引用。";}
                     } catch(Exception e){if(!dialog.IsDisposed)feedback.Text=e.Message;}
@@ -1021,6 +1079,7 @@ internal sealed partial class FloatingWindow : Form {
                 reminderButton.Click+=async delegate {if(submitting)return;reminderButton.Enabled=false;try{if(await ShowReminderEditor(id,null,dialog)){await LoadTasks();feedback.Text="提醒已保存，并已同步到网页模式。";}}catch(Exception e){feedback.Text="提醒未保存："+e.Message;}finally{if(!dialog.IsDisposed)reminderButton.Enabled=true;}};
                 historyButton.Click+=async delegate {
                     if(submitting || switchingDay || savingDrafts || preparingProgressSave)return;
+                    int generation=++historyGeneration;
                     bool review=reviewRequired;
                     string targetDay=selectedDay;
                     historyButton.Enabled=false;
@@ -1028,7 +1087,7 @@ internal sealed partial class FloatingWindow : Form {
                     feedback.Text="正在读取最新进展…";
                     try {
                         var latest=await ReadHistory(id);
-                        if(dialog.IsDisposed || selectedDay!=targetDay)return;
+                        if(dialog.IsDisposed || generation!=historyGeneration || selectedDay!=targetDay)return;
                         if(review) {
                             if(!await progress.FinishPaste(feedback))return;
                             progress.SetReadOnly(true);
@@ -1039,12 +1098,12 @@ internal sealed partial class FloatingWindow : Form {
                             // be detected again by the next conditional write.
                             stash();
                             pendingWrites.Remove(targetDay);
-                            await loadDay(latest);
+                            await loadDay(latest,false);
                             lastCached="";
                             stash();
-                            feedback.Text="已保留当前输入，请合并需要的改动后再保存。";
+                            feedback.Text=drafts.ContainsKey(targetDay)?"已保留当前输入，请合并需要的改动后再保存。":"已载入核对后的最新进展。";
                         } else {
-                            history=latest;day.SetMarkedDates(ProgressDates(history));
+                            setHistory(latest,DailyHistory(latest));
                             await ShowProgressHistory(id,taskTitle,history,dialog);
                             feedback.Text="历史进展已关闭，可继续编辑。";
                         }
@@ -1083,6 +1142,7 @@ internal sealed partial class FloatingWindow : Form {
                     if(!progressDirty() && !needsProgressMerge){if(finish)feedback.Text="没有需要保存的修改。";return true;}
 
                     submitting=true;day.Enabled=false;save.Enabled=false;deleteTask.Enabled=false;sharedButton.Enabled=false;historyButton.Enabled=false;referenceGroup.Enabled=false;progress.SetReadOnly(true);feedback.Text="正在保存当天进展…";
+                    historyGeneration++;
                     bool persisted=false;
                     try {
                         using(BeginFloatingSave())
@@ -1133,7 +1193,17 @@ internal sealed partial class FloatingWindow : Form {
                         persisted=true;setReviewRequired(false);pendingWrites.Remove(selectedDay);uploadedProgressFiles.Clear();needsProgressMerge=false;branchVersion="";originalBody=body;originalText=Plain(body);
                         originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;progressDraftRestored=false;originalReferenceSnapshot=referenceSnapshot();lastSaved=snapshot();drafts.Remove(selectedDay);DeleteDraftCache("progress",id,selectedDay);lastCached="";
                         progress.Html=await PrepareProgressEditorHtml(id,body);originalProgressEditorHtml=progress.Html;originalProgressVersion=progress.ChangeVersion;
-                        history=await ReadHistory(id);day.SetMarkedDates(ProgressDates(history));refreshReferences();feedback.Text="当天进展已正式保存，可以继续编辑。";
+                        var latest=await ReadHistory(id);
+                        setHistory(latest,DailyHistory(latest));refreshReferences();
+                        var byAuthor=ProgressByAuthor(visibleHistory,selectedDay);
+                        var own=byAuthor[true].LastOrDefault();
+                        // Only the acknowledged write is a safe baseline. A sibling
+                        // may arrive with an older timestamp and the same primary SHA.
+                        setReviewRequired(own==null || own is ConcurrentProgress || Convert.ToInt64(own["id"])!=commentId ||
+                            ProgressBaseVersion(own)!=commentVersion);
+                        string members=memberHtml(byAuthor[false]);
+                        if(members!=displayedMembers)showMembers(members,await PrepareInlineEditorHtml(id,members,true,true));
+                        feedback.Text=reviewRequired?"本次进展已保存，另有同步变更。请点击“核对最新进展”后继续编辑。":"当天进展已正式保存，可以继续编辑。";
                         }
                         return true;
                     } catch(Exception error){
@@ -1237,11 +1307,18 @@ internal sealed partial class FloatingWindow : Form {
                         foreach(string dateKey in drafts.Keys.OrderBy(value=>value).ToList()) {
                             if(selectedDay!=dateKey) {
                                 day.Value=DateTime.ParseExact(dateKey,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
-                                await loadDay(null);
+                                await loadDay(null,false);
                             }
                             if(dialog.IsDisposed || selectedDay!=dateKey || !await write(false))return false;
                         }
-                        stash();return drafts.Count==0;
+                        // Title and description remain editable while progress
+                        // saves await the server. Never close over a later edit.
+                        stash();
+                        if(taskName.Saving || descriptionSaving || taskName.Dirty || descriptionDirty() || drafts.Count!=0) {
+                            feedback.Text="保存期间有新的修改，请确认后再次保存。";
+                            return false;
+                        }
+                        return true;
                     } catch(Exception error) {
                         restoreSelectedDay();
                         if(!dialog.IsDisposed)feedback.Text="进展未能全部保存，草稿已保留。"+FloatingSaveFailure(error);

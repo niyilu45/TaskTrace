@@ -18,6 +18,8 @@ package models
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,55 +71,132 @@ func taskTraceRecordProgressRemoval(s *xorm.Session, taskID int64, body string, 
 	if err != nil || !shared {
 		return err
 	}
-	removed := TaskTraceTeamComment{
-		ID:      marker.ID,
-		Deleted: true,
-	}
-	if err = taskTraceRememberCommentDeletes(s, taskID, []TaskTraceTeamComment{removed}); err != nil {
-		return err
-	}
-	if !archiveParents {
-		return nil
-	}
 	parents := taskTraceParentVersions(heading)
-	if len(parents) == 0 {
-		return nil
+	if len(parents) > 0 && (len(parents) != 1 || parents[0] != taskTraceEmptyDayOrigin) {
+		current := taskTraceRevision{
+			day:     day,
+			author:  marker.Author,
+			id:      marker.ID,
+			parents: parents,
+		}
+		if err = taskTraceCheckProgressRemoval(s, taskID, current, archiveParents); err != nil {
+			return err
+		}
 	}
-	return taskTraceArchiveProgressParents(s, taskID, taskTraceRevision{
-		day:     day,
-		author:  marker.Author,
-		id:      marker.ID,
-		parents: parents,
+	return taskTraceStoreCommentDeletes(s, taskID, map[string]string{
+		taskTraceProgressReplayKey(taskID, marker.ID): taskTraceArchiveParent(day, marker.Author, marker.ID),
 	})
 }
 
-func taskTraceArchiveProgressParents(s *xorm.Session, taskID int64, current taskTraceRevision) error {
+func taskTraceCheckProgressRemoval(s *xorm.Session, taskID int64, current taskTraceRevision, archiveParents bool) error {
 	var rows []*TaskComment
-	if err := s.Where("task_id = ?", taskID).Find(&rows); err != nil {
-		return err
+	if err := s.Cols("task_id", "comment").Where("task_id = ? AND comment LIKE ?", taskID, "%"+current.day+"%").Find(&rows); err != nil {
+		return fmt.Errorf("read daily progress for removal: %w", err)
 	}
 	index := taskTraceRevisionIndex{}
 	for _, row := range rows {
 		m, ok := taskTraceTeamReadMarker(row.Comment)
-		if !ok {
+		if !ok || m.ID == current.id || !taskTraceTeamMembersEqual(m.Author, current.author) {
 			continue
 		}
 		h, date := taskTraceProgressVersionHeading(row.Comment)
-		if date != current.day || !taskTraceTeamMembersEqual(m.Author, current.author) {
+		if date == current.day {
+			index[m.ID] = taskTraceRevision{row, date, m.Author, m.ID, taskTraceParentVersions(h)}
+		}
+	}
+	if !archiveParents {
+		if err := taskTraceMarkArchivedProgress(s, rows); err != nil {
+			return err
+		}
+		return index.checkProgressUndo(current)
+	}
+	return index.archiveProgressParents(s, taskID, current)
+}
+
+// Older clients saved only their direct predecessor. Undoing a middle save
+// would disconnect its successor and make both old and new text current.
+func (index taskTraceRevisionIndex) checkProgressUndo(current taskTraceRevision) error {
+	for _, successor := range index {
+		if successor.row.ProgressArchived || !slices.Contains(successor.parents, current.id) {
 			continue
 		}
-		index[m.ID] = taskTraceRevision{row, date, m.Author, m.ID, taskTraceParentVersions(h)}
+		remaining := map[string]bool{}
+		for _, id := range successor.parents {
+			remaining[id] = true
+		}
+		for _, id := range current.parents {
+			if parent := index[id].row; remaining[id] || parent == nil || parent.ProgressArchived {
+				continue
+			}
+			// Modern saves already name all predecessors. Only walk an
+			// incomplete lineage to look for another path to the old text.
+			remaining = index.ancestors(successor)
+			if !remaining[id] {
+				return ErrTaskTraceUndoConflict{"已有后续进展依赖这次修改，撤销会使旧版进展重新显示。请编辑当天进展。"} //nolint:gosmopolitan // Localized TaskTrace undo message.
+			}
+		}
 	}
-	parents := []string{}
+	return nil
+}
+
+func (index taskTraceRevisionIndex) archiveProgressParents(s *xorm.Session, taskID int64, current taskTraceRevision) error {
+	parents := map[string]bool{}
+	missing := map[string]string{}
 	for id := range index.ancestors(current) {
 		if _, ok := index[id]; ok {
-			parents = append(parents, taskTraceArchiveParent(current.day, current.author, id))
+			parents[taskTraceArchiveParent(current.day, current.author, id)] = true
+		} else if id != taskTraceEmptyDayOrigin {
+			missing[taskTraceProgressReplayKey(taskID, id)] = id
 		}
+	}
+	if len(missing) > 0 {
+		// A peer may restore a removed predecessor later. Include only known
+		// deletions and their own ancestors, never arbitrary IDs from HTML.
+		removed, err := taskTraceKnownCommentDeletes(s, taskID)
+		if err != nil {
+			return err
+		}
+		archives, err := taskTraceReadProgressArchives(s, taskID)
+		if err != nil {
+			return err
+		}
+		index.inheritProgressParents(current, missing, removed, archives[taskID], parents)
 	}
 	if len(parents) == 0 {
 		return nil
 	}
-	return taskTraceMergeProgressArchive(s, taskID, taskTraceProgressArchive{taskTraceArchiveCause(current.id): parents}, nil)
+	return taskTraceMergeProgressArchive(s, taskID, taskTraceProgressArchive{
+		taskTraceArchiveCause(current.id): slices.Collect(maps.Keys(parents)),
+	}, nil)
+}
+
+// Old and remote deletions are keyed by ID alone. Their opaque hashes
+// can only be verified against rows for this author and day.
+func (index taskTraceRevisionIndex) inheritProgressParents(current taskTraceRevision, missing map[string]string, removed []TaskTraceTeamSyncCheckpoint, archives taskTraceProgressArchive, parents map[string]bool) {
+	var sameDay map[string]bool
+	for _, row := range removed {
+		id, ok := missing[row.ID]
+		if !ok {
+			continue
+		}
+		parent := taskTraceArchiveParent(current.day, current.author, id)
+		scoped := row.Generation == parent
+		if !scoped && row.Generation != taskTraceUnscopedDelete {
+			continue
+		}
+		parents[parent] = true
+		for _, hash := range archives[taskTraceArchiveCause(id)] {
+			if !scoped && sameDay == nil {
+				sameDay = make(map[string]bool, len(index))
+				for key := range index {
+					sameDay[taskTraceArchiveParent(current.day, current.author, key)] = true
+				}
+			}
+			if scoped || sameDay[hash] {
+				parents[hash] = true
+			}
+		}
+	}
 }
 
 // Batch-load for history pages and sync, never query once per comment.

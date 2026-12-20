@@ -17,7 +17,6 @@
 package models
 
 import (
-	"maps"
 	"slices"
 	"strings"
 
@@ -82,20 +81,50 @@ func (merge *taskTraceDailyMerge) render(ids []string, depth int) string {
 	return taskTraceMarkdownBranchBody(base, parts)
 }
 
-// Merge siblings with identical histories first. Preserve the actual
-// revision IDs, authors and digest used for subsequent saves.
+// Two writers may have seen the same newer revision, then saved a
+// different number of times before an offline device reconnects. Group by
+// the first ancestors after the history shared by everyone. Include every
+// fork in the key so overlapping histories cannot pick an arbitrary side.
+func (merge *taskTraceDailyMerge) forkKeys(ids []string) map[string]string {
+	history := make(map[string]map[string]bool, len(ids))
+	counts := make(map[string]int)
+	for _, id := range ids {
+		history[id] = merge.index.ancestors(merge.index[id])
+		for parent := range history[id] {
+			counts[parent]++
+		}
+	}
+	keys := make(map[string]string, len(ids))
+	for _, id := range ids {
+		var forks []string
+		for parent := range history[id] {
+			if counts[parent] == len(ids) {
+				continue
+			}
+			if !slices.ContainsFunc(merge.index[parent].parents, func(earlier string) bool {
+				return history[id][earlier] && counts[earlier] < len(ids)
+			}) {
+				forks = append(forks, parent)
+			}
+		}
+		slices.Sort(forks)
+		keys[id] = strings.Join(forks, ",")
+	}
+	return keys
+}
+
+// Collapse display content only. Preserve all actual revision IDs, authors
+// and digests for subsequent saves, even in nested offline groups.
 func (merge *taskTraceDailyMerge) bodies(ids []string, depth int) []string {
 	if merge.exhausted {
 		return nil
 	}
 	groups := map[string][]string{}
-	keys := make(map[string]string, len(ids))
+	var keys map[string]string
 	if len(ids) >= 3 {
+		keys = merge.forkKeys(ids)
 		for _, id := range ids {
-			// Parent IDs come from a comma-delimited list.
-			key := strings.Join(slices.Sorted(maps.Keys(merge.index.ancestors(merge.index[id]))), ",")
-			keys[id] = key
-			groups[key] = append(groups[key], id)
+			groups[keys[id]] = append(groups[keys[id]], id)
 		}
 	}
 	bodies := make([]string, 0, len(ids))
@@ -108,10 +137,10 @@ func (merge *taskTraceDailyMerge) bodies(ids []string, depth int) []string {
 			continue
 		}
 		if len(peers) > 1 && len(peers) < len(ids) && id == peers[0] {
-			if base := merge.base(peers, depth); base != "" {
-				var parts []string
-				for _, peer := range peers {
-					parts = append(parts, merge.body(peer))
+			if base := merge.base(peers, depth+1); base != "" {
+				parts := merge.bodies(peers, depth+1)
+				if merge.exhausted {
+					return nil
 				}
 				bodies = append(bodies, taskTraceMarkdownBranchBody(base, parts))
 				delete(groups, keys[id])

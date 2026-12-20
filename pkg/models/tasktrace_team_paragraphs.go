@@ -34,6 +34,7 @@ type taskTraceParagraphLayout struct {
 	positions          map[string]int
 	aligned            map[string][]string
 	moveStart, moveEnd int
+	pictureInsertion   bool
 }
 
 func (layout *taskTraceParagraphLayout) align(body string) []string {
@@ -66,6 +67,9 @@ func (layout *taskTraceParagraphLayout) align(body string) []string {
 		switch {
 		case removed == 0:
 			slots[2*edit.start] = strings.Join(edit.replacement, "")
+			if edit.start > 0 && edit.start < len(layout.original) && strings.Contains(slots[2*edit.start], "<img ") {
+				layout.pictureInsertion = true
+			}
 		case len(edit.replacement) == 0:
 			for i := edit.start; i < edit.end; i++ {
 				slots[2*i+1] = ""
@@ -206,6 +210,9 @@ func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *
 		}
 	}
 	layout.groupMoves()
+	if layout.pictureInsertion {
+		layout.groupUnanchoredPictures()
+	}
 	return &layout
 }
 

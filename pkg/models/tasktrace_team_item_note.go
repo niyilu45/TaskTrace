@@ -270,10 +270,50 @@ func taskTraceMergeNoteRun(shared string, edits []taskTraceParagraphEdit) (strin
 		anchored[i] = taskTraceParagraphEdit{taskTraceNoteAnchor + edit.before, taskTraceNoteAnchor + edit.after}
 	}
 	joined, ok := taskTraceMergeParagraphs(taskTraceNoteAnchor+shared, anchored)
-	if !ok {
+	if ok {
+		return strings.CutPrefix(joined, taskTraceNoteAnchor)
+	}
+	if len(edits) == 1 {
+		// A single original picture may now have additions on both sides.
+		// The block aligner treats that as an ambiguous resize. Only remove
+		// the exact unchanged run: note slots already exclude duplicate photos.
+		edit := edits[0]
+		if edit.after == "" && edit.before != "" {
+			if prefix, suffix, found := strings.Cut(shared, edit.before); found {
+				return prefix + suffix, true
+			}
+		}
+		return taskTraceNoteEdgeAddition(shared, edit)
+	}
+	return "", false
+}
+
+// A device may append to a rejected version before receiving the decision.
+// When the entire old group has been replaced, the block aligner cannot
+// match it to a different number of photos. Only the new edge is an edit.
+// Keep moves, replacements and partial overlaps for explicit review.
+func taskTraceNoteEdgeAddition(shared string, edit taskTraceParagraphEdit) (string, bool) {
+	if shared == "" || edit.before == "" {
 		return "", false
 	}
-	return strings.CutPrefix(joined, taskTraceNoteAnchor)
+	prefix, suffix, ok := strings.Cut(edit.after, edit.before)
+	if !ok || (prefix == "") == (suffix == "") {
+		return "", false
+	}
+	for _, src := range taskTraceTeamAttachmentReference.FindAllString(edit.before, -1) {
+		if strings.Contains(shared, src) {
+			return "", false
+		}
+	}
+	if strings.HasPrefix(shared, prefix) && strings.HasSuffix(shared, suffix) {
+		return shared, true
+	}
+	for _, src := range taskTraceTeamAttachmentReference.FindAllString(prefix+suffix, -1) {
+		if strings.Contains(shared, src) {
+			return "", false
+		}
+	}
+	return prefix + shared + suffix, true
 }
 
 // A conflict over one picture is not a conflict over its neighbors.

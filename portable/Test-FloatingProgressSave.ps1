@@ -72,7 +72,7 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         string path=request.RequestUri.AbsolutePath,method=request.Method.Method;
         if(path=="/api/v2/oauth/token" && method=="POST"){Renewals++;return Reply(new{access_token="test.jwt.token",refresh_token="new-refresh-token"});}
         if(path=="/api/v2/tasktrace/team" && method=="GET")return Reply(new {enabled=true,username=Environment.UserName,
-            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67,69},owner=Environment.UserName}}});
+            bindings=new[]{new{root_task_id=43,task_ids=new[]{43,56,67,69,70,71},owner=Environment.UserName}}});
         if(path=="/api/v2/tasktrace/undo" && method=="GET")return Reply(new {id=0,label=""});
         if(path=="/api/v2/projects" && method=="GET")return Reply(new {items=new object[0],total=0});
         if(path=="/api/v2/tasktrace/tasks/44/priority" && method=="PUT") {
@@ -1125,6 +1125,238 @@ internal sealed partial class FloatingWindow {
         if(failure!=null)throw failure;
         Console.WriteLine("PASS same-author concurrent day protects a draft from a new sibling and saves once against the raw primary SHA.");
     }
+    async Task TestProgressRefreshAfterSave(ProgressSaveHttp fake) {
+        const int id=70;
+        string today=DateTime.Today.ToString("yyyy-MM-dd");
+        string heading="<h3>每日进展 · "+today+"</h3>";
+        fake.Seed(id,heading+"<p>共同起点</p>"+FloatingTeamMarkerHtml("own-base",Environment.UserName));
+        var ui=await OpenSaveUi(id);
+        Exception failure=null;
+        TaskCompletionSource<bool> release=null;
+        try {
+            var popup=await OpenPopout(ui.Dialog);
+            var mirror=SaveControls(popup).OfType<ProgressHtmlEditor>().Single();
+            var other=SaveControls(ui.Dialog).OfType<ProgressHtmlEditor>().Single(editor=>editor.AccessibleName.StartsWith("其他协作人员"));
+            var history=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="查看历史进展");
+            var failures=new List<string>();
+            int writes=fake.DailyWrites;
+            // Pause the actual read following the write. Neither editor may accept a
+            // second draft until the save is confirmed and both views are current.
+            release=fake.HeldHistory=new TaskCompletionSource<bool>();
+            mirror.SimulateUserHtmlForTest("<p>分离编辑框首次提交</p>");
+            ui.Save.PerformClick();
+            await SaveUntil(()=>fake.DailyWrites==writes+1 && fake.HeldHistory==null,"Missing first post-save refresh");
+            SaveCheck(ui.Editor.IsReadOnly && mirror.IsReadOnly,"The popout was writable during a save");
+            fake.Seed(id,heading+"<p>成员刚刚提交</p>"+FloatingTeamMarkerHtml("peer","other-member"));
+            var peer=fake.Notes(id).Last();
+            release.SetResult(true);
+            await SaveUntil(()=>ui.Save.Enabled,"The first post-save refresh did not return");
+            if(!other.Visible || !other.IsReadOnly || !Plain(other.Html).Contains("成员刚刚提交"))
+                failures.Add("A newly received member entry was absent from the same-day preview");
+            if(Plain(ui.Editor.Html)!="分离编辑框首次提交" || Plain(mirror.Html)!=Plain(ui.Editor.Html) ||
+                unsavedUpdateEditors.Last().IsDirty() || history.Text!="查看历史进展")
+                failures.Add("A different author conflicted with or replaced saved local text");
+
+            release=fake.HeldHistory=new TaskCompletionSource<bool>();
+            SilentProgressEdit(ui,"原编辑框第二次提交");
+            SaveControls(popup).OfType<Button>().Single(button=>button.Text=="保存").PerformClick();
+            await SaveUntil(()=>fake.DailyWrites==writes+2 && fake.HeldHistory==null,"Missing second post-save refresh");
+            fake.Notes(id).Remove(peer);
+            // A previously offline device edited the same author's progress from
+            // the common base. Its older timestamp leaves the primary SHA unchanged.
+            fake.Seed(id,"<h3 data-tasktrace-team-merged=\"own-base\">每日进展 · "+today+"</h3><p>离线设备同时编辑</p>"+
+                FloatingTeamMarkerHtml("sibling",Environment.UserName));
+            fake.Notes(id).Last()["created"]=fake.Notes(id).First()["created"];
+            SaveCheck(DailyHistory(fake.Notes(id)).Single() is ConcurrentProgress,"The fixture did not generate a real sibling");
+            release.SetResult(true);
+            await SaveUntil(()=>ui.Save.Enabled,"The second post-save refresh did not return");
+            if(other.Visible || Plain(other.Html)!="")failures.Add("A removed member entry remained visible");
+            if(history.Text!="核对最新进展" || !ui.Feedback.Text.Contains("已保存") || !ui.Feedback.Text.Contains("核对"))
+                failures.Add("An unseen revision after committing was not disclosed: "+ui.Feedback.Text);
+            if(Plain(mirror.Html)!="原编辑框第二次提交" || unsavedUpdateEditors.Last().IsDirty())
+                failures.Add("A post-save refresh changed or dirtied the local editor");
+            SaveCheck(failures.Count==0,String.Join("\r\n",failures));
+            mirror.SimulateUserHtmlForTest("<p>下一份本地草稿</p>");
+            int attempts=fake.DailyAttempts;
+            ui.Save.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled,"Conflict guard did not return");
+            SaveCheck(fake.DailyAttempts==attempts && Plain(ui.Editor.Html)=="下一份本地草稿" &&
+                unsavedUpdateEditors.Last().IsDirty(),"A follow-up edit silently consumed an unseen sibling");
+            history.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && history.Text=="查看历史进展","Review did not finish");
+            SaveCheck(Plain(mirror.Html)=="下一份本地草稿","Review lost the popout draft");
+            mirror.SimulateUserHtmlForTest("<p>核对后确认</p>");
+            await PressSave(ui,fake,writes+3,"Confirmed progress did not save");
+            SaveCheck(history.Text=="查看历史进展" && SavedDay(fake,id,DateTime.Today)=="核对后确认" &&
+                TeamMergedIds((string)fake.Notes(id).Last()["comment"]).Contains("sibling"),"Reviewed sibling missing from final save");
+        } catch(Exception error){failure=error;}
+        if(release!=null)release.TrySetResult(true);
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+        Console.WriteLine("PASS save refresh shows new and removed member progress and protects popout drafts from an unseen sibling.");
+    }
+    async Task TestReopenedProgress(ProgressSaveHttp fake) {
+        const int id=71;
+        string heading="<h3>每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3>";
+        fake.Seed(id,heading+"<p>原始内容</p>"+FloatingTeamMarkerHtml("first",Environment.UserName));
+        var first=fake.Notes(id).Single();
+        var ui=await OpenSaveUi(id);
+        Exception failure=null;
+        TaskCompletionSource<bool> release=null;
+        try {
+            var popup=await OpenPopout(ui.Dialog);
+            var mirror=SaveControls(popup).OfType<ProgressHtmlEditor>().Single();
+            var other=SaveControls(ui.Dialog).OfType<ProgressHtmlEditor>().Single(editor=>editor.AccessibleName.StartsWith("其他协作人员"));
+            var history=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="查看历史进展");
+            first["comment"]=heading+"<p>网页最新内容</p>"+FloatingTeamMarkerHtml("first",Environment.UserName);
+            await EditProgress(id,"same window");
+            await SaveUntil(()=>Plain(mirror.Html)=="网页最新内容","Double-clicking the open editor did not refresh its clean copy",1200);
+            SaveCheck(!unsavedUpdateEditors.Last().IsDirty(),"Refreshing a clean linked editor created an unsaved draft");
+
+            // The re-open begins before a save and finishes after it. Its late
+            // preview (including an attachment) must not replace newer content.
+            using(var bitmap=new Bitmap(8,6))
+            using(var stream=new MemoryStream()) {
+                bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
+                fake.SeedAttachment(9701,stream.ToArray());
+            }
+            fake.Seed(id,heading+"<p>滞后的成员内容<img src=\"/api/v1/tasks/71/attachments/9701\"></p>"+FloatingTeamMarkerHtml("other","other-member"));
+            var peer=fake.Notes(id).Last();
+            release=fake.HeldDownload=new TaskCompletionSource<bool>();
+            int reads=fake.HistoryReads;
+            await EditProgress(id,"refresh 1");
+            await SaveUntil(()=>fake.HeldDownload==null,"Reopening did not read a new member picture");
+            await EditProgress(id,"refresh 2");
+            SaveCheck(fake.HistoryReads==reads+1,"Reopening duplicated an in-flight refresh");
+            peer["comment"]=heading+"<p>最新成员进展</p>"+FloatingTeamMarkerHtml("other","other-member");
+            mirror.SimulateUserHtmlForTest("<p>保存时输入的新内容</p>");
+            await PressSave(ui,fake,fake.DailyWrites+1,"Saving while a reopened preview loaded did not finish");
+            release.SetResult(true);
+            await Task.Delay(150);
+            SaveCheck(Plain(other.Html).Contains("最新成员进展") && other.ImageCount==0 && Plain(mirror.Html)=="保存时输入的新内容" &&
+                history.Text=="查看历史进展" && !unsavedUpdateEditors.Last().IsDirty(),"A late preview undid the save or showed a stale conflict");
+
+            // A draft begun while the GET is pending must survive verbatim.
+            release=fake.HeldHistory=new TaskCompletionSource<bool>();
+            await EditProgress(id,"edit while loading");
+            await SaveUntil(()=>fake.HeldHistory==null,"Missing requested refresh");
+            mirror.SimulateUserHtmlForTest("<p>网络等待时的本地草稿</p>");
+            var saved=fake.Notes(id).Last();
+            saved["comment"]=((string)saved["comment"]).Replace("保存时输入的新内容","另一个窗口刚刚修改");
+            peer["comment"]=heading+"<p>成员再次新增</p>"+FloatingTeamMarkerHtml("other","other-member");
+            release.SetResult(true);
+            await SaveUntil(()=>history.Text=="核对最新进展" && Plain(other.Html).Contains("成员再次新增"),
+                "Reopening did not distinguish a same-author conflict from an independent peer update");
+            SaveCheck(Plain(mirror.Html)=="网络等待时的本地草稿" && Plain(ui.Editor.Html)==Plain(mirror.Html) &&
+                unsavedUpdateEditors.Last().IsDirty(),"An in-flight refresh replaced the unsaved linked draft");
+        } catch(Exception error){failure=error;}
+        if(release!=null)release.TrySetResult(true);
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+        Console.WriteLine("PASS explicit reactivation refreshes clean progress once, rejects late responses and protects new local drafts.");
+    }
+    async Task TestLateProgressBaseline(ProgressSaveHttp fake) {
+        string heading=">每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3>";
+        foreach(int id in new[]{76,77}) {
+            string fork="<h3 data-tasktrace-team-merged=\"base\""+heading;
+            fake.Seed(id,fork+"<p>A1</p><p>B0</p>"+FloatingTeamMarkerHtml("a",Environment.UserName));
+            fake.Seed(id,fork+"<p>A0</p><p>B1</p>"+FloatingTeamMarkerHtml("b",Environment.UserName));
+            var ui=await OpenSaveUi(id);
+            Exception failure=null;
+            try {
+                SaveCheck(Plain(ui.Editor.Html)=="A1\r\nB0\r\nA0\r\nB1","Expected both alternatives until the common base arrives");
+                var history=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="查看历史进展");
+                var popup=await OpenPopout(ui.Dialog);
+                var mirror=SaveControls(popup).OfType<ProgressHtmlEditor>().Single();
+                if(id==77) {
+                    mirror.SimulateUserHtmlForTest("<p>同步前的草稿</p>");
+                    ui.Day.Value=DateTime.Today.AddDays(-1);
+                    await SaveUntil(()=>!ui.Editor.IsReadOnly && Plain(ui.Editor.Html)=="","Could not leave unmerged date");
+                }
+                fake.Seed(id,"<h3"+heading+"<p>A0</p><p>B0</p>"+FloatingTeamMarkerHtml("base",Environment.UserName));
+                if(id==76) {
+                    await EditProgress(id,"refresh clean");
+                    await SaveUntil(()=>Plain(ui.Editor.Html)=="A1\r\nB1","Missing merged view after a delayed base");
+                    SaveCheck(Plain(mirror.Html)==Plain(ui.Editor.Html) && !unsavedUpdateEditors.Last().IsDirty(),"Late base made a clean editor dirty");
+                } else {
+                    ui.Day.Value=DateTime.Today;
+                    await SaveUntil(()=>!ui.Editor.IsReadOnly && Plain(ui.Editor.Html)=="同步前的草稿","Delayed base replaced the local draft");
+                    SaveCheck(Plain(mirror.Html)==Plain(ui.Editor.Html) && history.Text=="核对最新进展" && unsavedUpdateEditors.Last().IsDirty(),"Unseen merge did not require review");
+                }
+            } catch(Exception error){failure=error;}
+            await CloseSaveUi(ui);
+            if(failure!=null)throw failure;
+        }
+        Console.WriteLine("PASS delayed common ancestor refreshes a clean day and protects a draft despite unchanged branch heads.");
+    }
+    async Task TestReviewRevertedDraft(ProgressSaveHttp fake) {
+        const int id=72;
+        string day=DateTime.Today.ToString("yyyy-MM-dd");
+        string saved="<h3>每日进展 · "+day+"</h3><p>原文</p>"+FloatingTeamMarkerHtml("original",Environment.UserName);
+        fake.Seed(id,saved);
+        WriteDraftCache("progress",id,day,new ProgressDraft{Html="<p>已撤销的旧草稿</p>",BaseVersion=CommentDigest(saved)});
+        var ui=await OpenSaveUi(id);
+        Exception failure=null;
+        try {
+            var history=SaveControls(ui.Dialog).OfType<Button>().Single(button=>button.Text=="查看历史进展");
+            SaveCheck(Plain(ui.Editor.Html)=="已撤销的旧草稿","Recovery fixture did not load the cached draft");
+            fake.Notes(id).Single()["comment"]=saved.Replace("原文","其他设备的新版本");
+            await EditProgress(id,"review fixture");
+            await SaveUntil(()=>history.Text=="核对最新进展","Missing same-author conflict");
+            SilentProgressEdit(ui,"原文");
+            SaveCheck(!unsavedUpdateEditors.Last().IsDirty(),"Reverting the draft did not clear dirty state");
+            history.PerformClick();
+            await SaveUntil(()=>ui.Save.Enabled && history.Text=="查看历史进展","Review did not complete");
+            SaveCheck(Plain(ui.Editor.Html)=="其他设备的新版本" && !unsavedUpdateEditors.Last().IsDirty(),
+                "Review restored the obsolete cached draft over the newer version");
+            ui.Day.Value=DateTime.Today.AddDays(-1);
+            await SaveUntil(()=>Plain(ui.Editor.Html)=="" && !ui.Editor.IsReadOnly,"Could not leave reviewed date");
+            ui.Day.Value=DateTime.Today;
+            await SaveUntil(()=>Plain(ui.Editor.Html)!="" && !ui.Editor.IsReadOnly,"Could not revisit reviewed date");
+            SaveCheck(Plain(ui.Editor.Html)=="其他设备的新版本" && !unsavedUpdateEditors.Last().IsDirty(),
+                "Switching dates revived a reverted recovery draft");
+        } catch(Exception error){failure=error;}
+        await CloseSaveUi(ui);
+        if(failure!=null)throw failure;
+        Console.WriteLine("PASS review and date switches respect a reverted recovery draft.");
+    }
+    async Task TestEditsDuringClose(ProgressSaveHttp fake) {
+        foreach(int id in new[]{73,74,75}) {
+            var ui=await OpenSaveUi(id);
+            Exception failure=null;
+            TaskCompletionSource<bool> release=null;
+            try {
+                var controls=SaveControls(ui.Dialog).ToList();
+                var name=controls.OfType<TaskNameEditor>().Single();
+                var description=controls.OfType<ProgressHtmlEditor>().Single(editor=>editor.AccessibleName.StartsWith("任务描述"));
+                if(id==73) {
+                    controls.OfType<Button>().Single(button=>button.Text=="查看/编辑任务描述").PerformClick();
+                    var browser=(WebBrowser)description.Controls[0];
+                    await SaveUntil(()=>browser.Document!=null && browser.Document.GetElementById("progress-editor")!=null,"Description did not open");
+                }
+                SilentProgressEdit(ui,"关闭时保存进展");
+                int writes=fake.DailyWrites;
+                release=fake.HeldHistory=new TaskCompletionSource<bool>();
+                ui.Dialog.Close();
+                await SaveUntil(()=>fake.DailyWrites==writes+1 && fake.HeldHistory==null,"Close did not reach the post-save read");
+                if(id==73)SaveCheck(description.SimulateUserHtmlForTest("<p>关闭期间的新描述</p><img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6AAAAAElFTkSuQmCC'>"),"Description edit failed");
+                if(id==74)name.Input.Text="关闭期间的新名称";
+                release.SetResult(true);
+                await SaveUntil(()=>ui.Lifetime.IsCompleted || ui.Save.Enabled,"Close did not finish saving");
+                SaveCheck(fake.DailyWrites==writes+1 && SavedDay(fake,id,DateTime.Today)=="关闭时保存进展","Close lost or duplicated the saved progress");
+                if(id==75)await SaveUntil(()=>ui.Lifetime.IsCompleted,"An unchanged window failed to close");
+                else {
+                    SaveCheck(!ui.Dialog.IsDisposed && unsavedUpdateEditors.Last().IsDirty(),"Closing discarded input made during a pending read");
+                    SaveCheck(id==73?Plain(description.Html)=="关闭期间的新描述" && description.ImageCount==1:name.Input.Text=="关闭期间的新名称",
+                        "Closing modified the new input");
+                }
+            } catch(Exception error){failure=error;}
+            if(release!=null)release.TrySetResult(true);
+            if(!ui.Lifetime.IsCompleted)await CloseSaveUi(ui);
+            if(failure!=null)throw failure;
+        }
+        Console.WriteLine("PASS save-and-close keeps late description images and task names and closes clean editors.");
+    }
     async Task TestGuardedProgressCreation(ProgressSaveHttp fake) {
         string heading="<h3>每日进展 · "+DateTime.Today.ToString("yyyy-MM-dd")+"</h3>";
         foreach(int taskId in new[]{67,68}) {
@@ -1301,6 +1533,11 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestProtectedProgressUpdate(fake);
                     if(!baseline)await host.TestGuardedProgressCreation(fake);
                     if(!baseline)await host.TestConcurrentProgressBranches(fake);
+                    if(!baseline)await host.TestProgressRefreshAfterSave(fake);
+                    if(!baseline)await host.TestReopenedProgress(fake);
+                    if(!baseline)await host.TestLateProgressBaseline(fake);
+                    if(!baseline)await host.TestReviewRevertedDraft(fake);
+                    if(!baseline)await host.TestEditsDuringClose(fake);
                     if(!baseline)await host.TestDescriptionConflicts(fake);
                     if(!baseline)await host.TestSubtaskRename(fake);
                 }
@@ -1339,6 +1576,10 @@ $displayPattern='            dialog.Show();'+[char]10+'            dialog.Activa
 if(!$windowText.Contains($displayPattern)){throw 'Hidden test dialog instrumentation could not find ShowEditorWindowAsync.'}
 $windowText=$windowText.Replace($displayPattern,'            dialog.Opacity=0;dialog.ShowInTaskbar=false;dialog.Show();')
 $windowText=$windowText.Replace('showChildren(parent);dialog.ShowDialog(this);','showChildren(parent);dialog.Opacity=0;dialog.ShowDialog(this);')
+# Answer only the save-on-close prompt in the hidden test copy.
+$closePattern='var choice=MessageBox\.Show\(dialog,unsavedText\+[^\n]*'
+if([regex]::Matches($windowText,$closePattern).Count -ne 1){throw 'Could not locate progress save-on-close prompt.'}
+$windowText=[regex]::Replace($windowText,$closePattern,'var choice=DialogResult.Yes;')
 [IO.File]::WriteAllText($windowSource,$windowText,[Text.UTF8Encoding]::new($true))
 # Keep the review dialog off screen and confirm through its real button.
 $historySource=Join-Path $copiedSources 'FloatingProgressReferences.cs'

@@ -28,11 +28,15 @@ func taskTraceProgressReplayPrefix(taskID int64) string {
 	return fmt.Sprintf("pr:%016x:", taskID)
 }
 
+func taskTraceProgressReplayKey(taskID int64, id string) string {
+	return taskTraceProgressReplayPrefix(taskID) + taskTraceTeamVersion(id)[:44]
+}
+
 func taskTraceCheckProgressReplay(s *xorm.Session, taskID int64, id string) error {
 	if !taskTraceTeamEnabled() {
 		return nil
 	}
-	key := taskTraceProgressReplayPrefix(taskID) + taskTraceTeamVersion(id)[:44]
+	key := taskTraceProgressReplayKey(taskID, id)
 	found, err := s.ID(key).Exist(&TaskTraceTeamSyncCheckpoint{})
 	if err != nil || !found {
 		return err
@@ -44,31 +48,53 @@ func taskTraceCheckProgressReplay(s *xorm.Session, taskID int64, id string) erro
 	return errTaskTraceCommentConflict{}
 }
 
+// Use a single indexed range read, not a query per historical deletion.
+func taskTraceKnownCommentDeletes(s *xorm.Session, taskID int64) ([]TaskTraceTeamSyncCheckpoint, error) {
+	prefix := taskTraceProgressReplayPrefix(taskID)
+	var known []TaskTraceTeamSyncCheckpoint
+	if err := s.Where("id >= ? AND id < ?", prefix, prefix+"g").Find(&known); err != nil {
+		return nil, fmt.Errorf("read deleted comment identities: %w", err)
+	}
+	return known, nil
+}
+
 // Remote tombstones no longer have bodies. Remember their IDs locally, without
 // creating parent archives or transmitting this replay guard to other devices.
 func taskTraceRememberCommentDeletes(s *xorm.Session, taskID int64, comments []TaskTraceTeamComment) error {
-	prefix := taskTraceProgressReplayPrefix(taskID)
-	removed := map[string]bool{}
+	removed := map[string]string{}
 	for _, c := range comments {
 		if c.Deleted && c.ID != "" {
-			removed[prefix+taskTraceTeamVersion(c.ID)[:44]] = true
+			removed[taskTraceProgressReplayKey(taskID, c.ID)] = taskTraceUnscopedDelete
 		}
 	}
+	return taskTraceStoreCommentDeletes(s, taskID, removed)
+}
+
+const taskTraceUnscopedDelete = "removed"
+
+// A local deletion carries the author/day/ID hash. A bodyless sync event
+// must never downgrade it to an unscoped replay guard.
+func taskTraceStoreCommentDeletes(s *xorm.Session, taskID int64, removed map[string]string) error {
 	if len(removed) == 0 {
 		return nil
 	}
-	// Use a single indexed range read, not a query per historical deletion.
-	var known []TaskTraceTeamSyncCheckpoint
-	if err := s.Where("id >= ? AND id < ?", prefix, prefix+"g").Find(&known); err != nil {
-		return fmt.Errorf("read deleted comment identities: %w", err)
+	known, err := taskTraceKnownCommentDeletes(s, taskID)
+	if err != nil {
+		return err
 	}
 	for _, row := range known {
+		if scope, ok := removed[row.ID]; ok && scope != taskTraceUnscopedDelete && scope != row.Generation {
+			row.Generation = scope
+			if _, err := s.ID(row.ID).Cols("generation").Update(&row); err != nil {
+				return fmt.Errorf("scope deleted progress identity: %w", err)
+			}
+		}
 		delete(removed, row.ID)
 	}
-	for key := range removed {
+	for key, scope := range removed {
 		if _, err := s.Insert(&TaskTraceTeamSyncCheckpoint{
 			ID:         key,
-			Generation: "removed",
+			Generation: scope,
 		}); err != nil {
 			return fmt.Errorf("remember deleted comment identity: %w", err)
 		}

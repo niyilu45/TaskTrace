@@ -346,6 +346,20 @@ internal sealed partial class FloatingWindow {
             rows.Add(ProgressTestEdit(day,4,"Y",parents,"<p>A1</p><p>B2</p>"));
             if(display()!="<p>A2</p><p>B2</p>")throw new Exception("Missing ancestors invalidated known historical siblings: "+display());
         }
+        foreach(bool competing in new[]{false,true}) {
+            rows.Clear();
+            rows.Add(ProgressTestEdit(day,1,"base","","<p>A0</p><p>B0</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,2,"s","base","<p>A1</p><p>B0</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,3,"t","s","<p>A2</p><p>B0</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,4,"a","t","<p>A3</p><p>B0</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,5,"x","base,t,s,a","<p>A4</p><p>B0</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,6,"y","t",competing?"<p>Other</p><p>B0</p><p>C0</p>":"<p>A2</p><p>B0</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,7,"l","base,s","<p>A1</p><p>B1</p><p>C0</p>"));
+            rows.Add(ProgressTestEdit(day,8,"offline","base","<p>A0</p><p>B0</p><p>C1</p>"));
+            string expected="<p>A4</p>"+(competing?"<p>Other</p>":"")+"<p>B1</p><p>C1</p>";
+            rows.Reverse();
+            if(display()!=expected)throw new Exception("Unequal offline edits lost a change or replayed an older version: "+display());
+        }
         Console.WriteLine("PASS nested historical subgroups and later edits after missing or unrelated deleted parents.");
     }
     static void TestConcurrentProgress(string day) {

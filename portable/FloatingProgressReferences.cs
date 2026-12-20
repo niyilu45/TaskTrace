@@ -186,7 +186,10 @@ internal sealed partial class FloatingWindow {
     }
     sealed class ProgressHistoryRow {public string Date,Html,Text;public int ImageCount;}
     List<ProgressHistoryRow> ProgressHistoryRows(long taskId,List<Dictionary<string,object>> history) {
-        return DailyHistory(history).GroupBy(note=>DayOf(note)).OrderByDescending(group=>group.Key).Select(group=>{
+        return VisibleProgressHistoryRows(taskId,DailyHistory(history));
+    }
+    List<ProgressHistoryRow> VisibleProgressHistoryRows(long taskId,IEnumerable<Dictionary<string,object>> daily) {
+        return daily.GroupBy(note=>DayOf(note)).OrderByDescending(group=>group.Key).Select(group=>{
             var ordered=group.OrderBy(note=>Convert.ToInt64(note["id"])).ToList();
             bool hasTeamAuthors=ordered.Count>1 || ordered.Any(note=>ReadFloatingTeamMarker((string)note["comment"])!=null);
             var html=new StringBuilder();var summaries=new List<string>();

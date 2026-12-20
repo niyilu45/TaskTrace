@@ -407,6 +407,23 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
 	})
 
+	it.each([true, false])('preserves nested offline edits after unequal saves, competing = %s', competing => {
+		const notes = [
+			revision(1, 'base', paragraphs('A0', 'B0', 'C0', 'D0'), ''),
+			revision(2, 's', paragraphs('A1', 'B0', 'C0', 'D0')),
+			revision(3, 't', paragraphs('A2', 'B0', 'C0', 'D0'), 's'),
+			revision(4, 'a', paragraphs('A3', 'B0', 'C0', 'D0'), 't'),
+			revision(5, 'x', paragraphs('A4', 'B0', 'C0', 'D0'), 'base,t,s,a', '03.100'),
+			revision(6, 'y', paragraphs(competing ? 'Other' : 'A2', 'B0', 'C0', 'D1'), 't', '03.200'),
+			revision(7, 'l', paragraphs('A1', 'B1', 'C0', 'D0'), 'base,s', '03.300'),
+			revision(8, 'offline', paragraphs('A0', 'B0', 'C1', 'D0'), 'base', '03.400'),
+		]
+		const expected = competing ? paragraphs('A4', 'Other', 'B1', 'C1', 'D1') : paragraphs('A4', 'B1', 'C1', 'D1')
+		const edit = mergedDay(notes.reverse(), day, 'alice')
+		expect(edit).toMatchObject({html: expected, teamId: 'offline', siblings: ['x', 'y', 'l']})
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+	})
+
 	it('merges a newer group before applying the edit of an older offline device', () => {
 		const quote = serializeProgressReferences([{id: 'r0123456789abcdef0123456789abcdef', taskId: 7, date: '2026-12-15', commentIds: [55], html: '<p>live quote</p>'}])
 		const notes = [

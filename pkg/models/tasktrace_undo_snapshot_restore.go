@@ -156,7 +156,7 @@ func (snap *taskTraceUndoCapture) validateCurrent(current taskTraceUndoState, re
 					return taskTraceUndoConflict()
 				}
 				merged, ok := taskTraceUndoText(taskTraceUndoString(snap.Before.Task, field),
-					taskTraceUndoString(snap.After.Task, field), taskTraceUndoString(current.Task, field), false)
+					taskTraceUndoString(snap.After.Task, field), taskTraceUndoString(current.Task, field), taskTracePlanParagraphs)
 				if !ok {
 					return taskTraceUndoConflict()
 				}
@@ -355,6 +355,56 @@ func taskTraceUndoTaskWrite(s *xorm.Session, a web.Auth, id int64) error {
 	can, err := task.CanUpdate(s, a)
 	return taskTraceUndoRequire(can, err)
 }
+
+// A collaborator can delete a comment and then restore it. On another
+// device the shared revision survives but its local row ID may change.
+// Only try this after lookup by ID failed. Recheck permissions against
+// the live row, then let validateCurrent compare the full original body,
+// author, creation time and reactions with the locked database snapshot.
+func (snap *taskTraceUndoCapture) reconnectComment(s *xorm.Session, missing error) error {
+	rows := snap.After.Parts["comments"]
+	if len(rows) != 1 || taskTraceUndoInt(rows[0], "ID") != snap.CommentID ||
+		taskTraceUndoInt(rows[0], "TaskID") != snap.TaskID {
+		return missing
+	}
+	body := taskTraceUndoString(rows[0], "Comment")
+	marker, ok := taskTraceTeamReadMarker(body)
+	if !ok || taskTraceTeamIsOutstanding(body) || taskTraceActivityItem(body) != "" {
+		return missing
+	}
+	if len(snap.Before.Parts["reactions"]) != 0 || len(snap.After.Parts["reactions"]) != 0 {
+		return taskTraceUndoConflict()
+	}
+	var candidates []TaskComment
+	if err := s.Cols("id", "comment").Where("task_id = ? AND comment LIKE ?", snap.TaskID, "%<!--tasktrace-team:%").Find(&candidates); err != nil {
+		return fmt.Errorf("locate restored shared comment: %w", err)
+	}
+	var found int64
+	for _, row := range candidates {
+		current, marked := taskTraceTeamReadMarker(row.Comment)
+		if !marked || current.ID != marker.ID {
+			continue
+		}
+		if found != 0 || current != marker || row.Comment != body {
+			return taskTraceUndoConflict()
+		}
+		found = row.ID
+	}
+	if found == 0 {
+		return taskTraceUndoConflict()
+	}
+	id := json.RawMessage(strconv.FormatInt(found, 10))
+	for _, row := range snap.Before.Parts["comments"] {
+		if taskTraceUndoInt(row, "ID") != snap.CommentID || taskTraceUndoInt(row, "TaskID") != snap.TaskID {
+			return taskTraceUndoConflict()
+		}
+		row["ID"] = id
+	}
+	snap.CommentID = found
+	rows[0]["ID"] = id
+	return nil
+}
+
 func (snap *taskTraceUndoCapture) checkPermissions(s *xorm.Session, a web.Auth) error {
 	switch snap.Kind {
 	case "task":
@@ -385,23 +435,30 @@ func (snap *taskTraceUndoCapture) checkPermissions(s *xorm.Session, a web.Auth) 
 		// an empty body would treat every protected sibling as deleted and
 		// miss a revoked grant on the very item being restored.
 		comment := &TaskComment{ID: snap.CommentID, TaskID: snap.TaskID}
-		if snap.Method == "create" {
-			can, err := comment.CanDelete(s, a)
-			return taskTraceUndoRequire(can, err)
-		}
-		if len(snap.Before.Parts["comments"]) != 1 {
-			return taskTraceUndoConflict()
-		}
-		row := snap.Before.Parts["comments"][0]
-		comment.Comment = taskTraceUndoString(row, "Comment")
-		if snap.Method == "delete" {
-			if taskTraceUndoInt(row, "AuthorID") != a.GetID() {
-				return ErrGenericForbidden{}
+		check := comment.CanDelete
+		if snap.Method != "create" {
+			if len(snap.Before.Parts["comments"]) != 1 {
+				return taskTraceUndoConflict()
 			}
-			can, err := comment.CanCreate(s, a)
-			return taskTraceUndoRequire(can, err)
+			row := snap.Before.Parts["comments"][0]
+			comment.Comment = taskTraceUndoString(row, "Comment")
+			if snap.Method == "delete" {
+				if taskTraceUndoInt(row, "AuthorID") != a.GetID() {
+					return ErrGenericForbidden{}
+				}
+				can, err := comment.CanCreate(s, a)
+				return taskTraceUndoRequire(can, err)
+			}
+			check = comment.CanUpdate
 		}
-		can, err := comment.CanUpdate(s, a)
+		can, err := check(s, a)
+		if IsErrTaskCommentDoesNotExist(err) {
+			if err := snap.reconnectComment(s, err); err != nil {
+				return err
+			}
+			comment.ID = snap.CommentID
+			can, err = check(s, a)
+		}
 		return taskTraceUndoRequire(can, err)
 	case "outstanding":
 		if err := taskTraceUndoTaskWrite(s, a, snap.TaskID); err != nil {

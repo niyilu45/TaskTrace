@@ -76,13 +76,41 @@ func TestTaskTraceUndoChecklist(t *testing.T) {
 	})
 }
 
+func TestTaskTraceUndoIndependentNotePicture(t *testing.T) {
+	const a = `<img src="/api/v1/tasks/7/attachments/3"/>`
+	const b = `<img src="/api/v1/tasks/7/attachments/4"/>`
+	const c = `<img src="/api/v1/tasks/7/attachments/5"/>`
+	row := func(value string) string {
+		return `Body<aside data-tasktrace-outstanding-note="true" hidden=""><p>` + value + "</p></aside>"
+	}
+	for _, tc := range []struct{ before, saved, current, want string }{
+		{"Memo", "Memo" + b, "Left" + a + b, "Left" + a},
+		{"Memo", "Memo" + b, "Left" + a + b + c, "Left" + a + c},
+		{"Memo", "Memo" + b, "Right" + b + a, "Right" + a},
+		{"Memo", "Edited", "Edited" + a, "Memo" + a},
+		{"Memo" + b, "Memo", "Updated", "Updated" + b},
+	} {
+		value, ok := taskTraceUndoItemValue(row(tc.before), row(tc.saved), row(tc.current))
+		require.True(t, ok)
+		require.Equal(t, "<p>"+tc.want+"</p>", parseTeamItemParts(value).fields[itemNote])
+	}
+	for _, tc := range []struct{ before, saved, current string }{
+		{"Memo", "Memo" + b, "New" + a},
+		{"Memo", "Edited", "Revised" + a},
+		{"Memo", "Memo" + a + b, "Memo" + b + a},
+	} {
+		_, ok := taskTraceUndoItemValue(row(tc.before), row(tc.saved), row(tc.current))
+		require.False(t, ok)
+	}
+}
+
 func TestTaskTraceUndoIndependentText(t *testing.T) {
 	const picture = `<img src="/api/v1/tasks/7/attachments/3"/>`
 	const note = `<aside data-tasktrace-outstanding-note="true" hidden=""><p>One</p><p>Two</p></aside>`
 	const draft = `<aside data-tasktrace-outstanding-note="true" hidden=""><p>Draft</p><p>Two</p></aside>`
 	const other = `<aside data-tasktrace-outstanding-note="true" hidden=""><p>Draft</p><p>Revised</p></aside>`
 
-	got, ok := taskTraceUndoText("<p>One</p>", "<p>Draft</p>", "<p>Draft</p>"+picture, false)
+	got, ok := taskTraceUndoText("<p>One</p>", "<p>Draft</p>", "<p>Draft</p>"+picture, taskTracePlanParagraphs)
 	require.True(t, ok)
 	require.Equal(t, "<p>One</p>"+picture, got)
 	got, ok = taskTraceUndoItemValue("Body"+note, "Body"+draft, "Body"+picture+other)
@@ -92,9 +120,9 @@ func TestTaskTraceUndoIndependentText(t *testing.T) {
 	got, ok = taskTraceUndoItemValue("Body", "Revised", "Revised"+picture)
 	require.True(t, ok)
 	require.Contains(t, got, "Body"+picture)
-	_, ok = taskTraceUndoText("<p>First</p>", "<p>Draft</p>", "<p>Other</p>", false)
+	_, ok = taskTraceUndoText("<p>First</p>", "<p>Draft</p>", "<p>Other</p>", taskTracePlanParagraphs)
 	require.False(t, ok)
-	_, ok = taskTraceUndoText("<p>First</p>", "<p>Draft</p>", "<p>Draft</p><p>tasktrace-team-attachment:test</p>", false)
+	_, ok = taskTraceUndoText("<p>First</p>", "<p>Draft</p>", "<p>Draft</p><p>tasktrace-team-attachment:test</p>", taskTracePlanParagraphs)
 	require.False(t, ok)
 	_, ok = taskTraceUndoItemValue("Body"+note, "Body"+draft, "Body"+note)
 	require.False(t, ok)
