@@ -129,3 +129,37 @@ func TestTaskTraceTeamPrioritiesFollowImportedMoves(t *testing.T) {
 	taskTraceRouteLocalPriorities(binding, manifest, current, nil, nil)
 	require.Equal(t, map[string]int{"child:held": 1, "child:other": 3}, binding.OutstandingPriorities)
 }
+
+func TestTaskTraceTeamPrioritiesWaitForDestination(t *testing.T) {
+	const list = `<ul><li data-id="entry">Waiting</li></ul>`
+	for _, destination := range []string{"child", "root", "next"} {
+		t.Run(destination, func(t *testing.T) {
+			binding := &TaskTraceTeamBinding{
+				Base:                  map[string]TaskTraceTeamBase{"root": {Outstanding: list}},
+				OutstandingPriorities: map[string]int{"root:entry": 0, "root:unrelated": 3},
+			}
+			manifest := &TaskTraceTeamManifest{ItemRoutes: map[string]taskTraceItemRoute{
+				"root/outstanding/entry":     {From: "root", To: "child", Item: "entry"},
+				"root/outstanding/unrelated": {From: "root", To: "child", Item: "unrelated"},
+			}}
+			pending := map[string]bool{"child": true}
+			taskTraceRouteLocalPriorities(binding, manifest, TaskTraceTeamSnapshot{}, nil, pending)
+			// The source is now empty but the child could not be imported.
+			binding.Base = map[string]TaskTraceTeamBase{}
+			taskTraceRouteLocalPriorities(binding, manifest, TaskTraceTeamSnapshot{}, nil, pending)
+			require.Equal(t, map[string]bool{"root:entry": true}, binding.DeferredPriorities)
+
+			if destination == "root" {
+				delete(manifest.ItemRoutes, "root/outstanding/entry")
+			} else {
+				manifest.ItemRoutes["root/outstanding/entry"] = taskTraceItemRoute{From: "root", To: destination, Item: "entry"}
+			}
+			if destination != "child" {
+				manifest.ItemRoutes["child/outstanding/entry"] = taskTraceItemRoute{From: "child", To: destination, Item: "entry"}
+			}
+			taskTraceRouteLocalPriorities(binding, manifest, TaskTraceTeamSnapshot{}, nil, nil)
+			require.Empty(t, binding.DeferredPriorities)
+			require.Equal(t, map[string]int{destination + ":entry": 0, "root:unrelated": 3}, binding.OutstandingPriorities)
+		})
+	}
+}

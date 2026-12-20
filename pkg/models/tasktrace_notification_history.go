@@ -45,6 +45,7 @@ type TaskTraceNotificationHistoryEntry struct {
 
 type taskTraceNotificationHistoryRecord struct {
 	TaskTraceNotificationHistoryEntry
+	Origin     *taskTraceNoticeOrigin      `json:"team_origin,omitempty"`
 	ProjectID  int64                       `json:"project_id,omitempty"`
 	Alternates []taskTraceTeamNoticeTarget `json:"team_targets,omitempty"`
 }

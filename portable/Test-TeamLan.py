@@ -6190,6 +6190,179 @@ def test_direct_move_after_intermediate_decision(server):
                         check("Neighbor" in peer.current_list()["comment"], "lost neighboring entry")
 
 
+def test_same_destination_priorities(server):
+    """A member cannot see the destination during a shared move and possible return."""
+    for returned in (True, False):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reader = peers
+            owner.post(checklist(item("entry", "Title", "Memo"), item("keep", "Neighbor")))
+            exchange(*peers)
+            for i, peer in enumerate(peers):
+                peer.request("PUT", f"/tasktrace/tasks/{peer.task_id}/priority",
+                             dict(outstanding_id="entry", priority=i))
+                peer.sync()
+            for peer in (owner, writer):
+                transfer(peer, peer.task_id, node_id(peer, "child"))
+                peer.task_id = node_id(peer, "child")
+            owner.replace_list("Memo", "New note")
+            writer.replace_list("Title", "New title")
+            owner.sync()
+            writer.sync()
+            change_access(owner, reader, "child", False, readable=False)
+            reader.sync()
+            check(not task_entries(reader, reader.task_id), "retired item returned")
+            reader.stop()
+            reader.start()
+            reader.sync()
+            if returned:
+                transfer(owner, owner.task_id, node_id(owner, "root"))
+                owner.sync()
+                change_access(owner, reader, "root/outstanding/entry", True)
+            change_access(owner, reader, "child", True)
+            for _ in range(2):
+                exchange(*peers)
+                for i, peer in enumerate(peers):
+                    expected, old = ("root", "child") if returned else ("child", "root")
+                    row, = task_entries(peer, node_id(peer, expected))
+                    check(not task_entries(peer, node_id(peer, old)), "duplicate after parallel moves")
+                    check("New title" in row and "New note" in row, "lost a concurrent edit")
+                    check(f'data-priority="{i}"' in row, f"{peer.name}: priority lost on {expected}")
+                    check(not peer.state["bindings"][0].get("deferred_priorities"), "priority still deferred")
+            manifest = read_json(owner.folder / "manifest.json")
+            check("deferred_priorities" not in manifest and "outstanding_priorities" not in manifest,
+                  "personal priority tracking reached the shared manifest")
+
+
+def test_staggered_line_agreement(server):
+    """Agreement on a disputed line survives an independent addition by either writer."""
+    for boundary, offline_adds, has_tail, prepend in (
+        ("<br/>", False, True, False), ("</p><p>", True, True, False),
+        ("<br/>", True, False, False), ("</p><p>", False, False, False),
+        ("<br/>", False, True, True), ("</p><p>", True, True, True),
+        ("<br/>", True, False, True), ("</p><p>", False, False, True),
+    ):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, observer = peers
+
+            def edit(peer, before, after):
+                change_task(peer, description=f"<p>{after}</p>")
+                peer.replace_list(before, after)
+
+            tail = boundary + "Tail" if has_tail else ""
+            original, interim, final = (word + tail for word in ("Original", "Interim", "Final"))
+            combined = "Added" + boundary + final if prepend else final + boundary + "Added"
+            owner.post(checklist(item("entry", "Review", original)))
+            change_task(owner, description=f"<p>{original}</p>")
+            exchange(*peers)
+            edit(owner, original, interim)
+            owner.sync()
+            edit(writer, original, combined if offline_adds else final)
+            conflicts = writer.sync(conflicts=2)["conflicts"]
+            check({row["field"] for row in conflicts} == {"description", "outstanding:entry"},
+                  "a stale replacement alone must still require review")
+            edit(owner, interim, final if offline_adds else combined)
+            owner.sync()
+            observer.stop()
+            observer.start()
+            for order in (reversed(peers), peers):
+                exchange(*order)
+                for peer in peers:
+                    check_task(peer, description=f"<p>{combined}</p>")
+                    note, = re.findall(r"<aside[^>]*>(.*?)</aside>", peer.current_list()["comment"], re.S)
+                    check(note == f"<p>{combined}</p>", f"{peer.name}: incorrect note after agreement: {note}")
+
+
+def test_notifications_via_parent(server):
+    """An addressed notification reaches a device that imported only the overlapping link."""
+    for via_parent in (True, False):
+        with clients(server, "bob", "carol") as (owner, bob, carol), ExitStack() as stack:
+            def sync(peer):
+                status = peer.request("POST", SYNC)
+                check(not status["conflicts"], "unexpected parent/child conflict")
+                for binding in status["bindings"]:
+                    check(not binding.get("last_error"), f"{peer.name}: {binding.get('last_error')}")
+                return status
+
+            _, folder, _, parent = share_parent_for_notifications(owner, sync)
+            # One writer has just one link. The reader uses the other, from a second PC.
+            first = carol if via_parent else bob
+            first.stop()
+            second = Peer(server, owner.root / "second-install", first.name)
+            stack.callback(second.stop)
+            second.start()
+            second.project = second.request("POST", "/projects", {"title": "Parent only"})["id"]
+            second.request("POST", "/tasktrace/team/import", dict(link=parent["link"], project_id=second.project))
+            local, = second.state["bindings"]
+            second.task_id = local["node_tasks"]["shared"]
+            writer, reader = (bob, second) if via_parent else (second, carol)
+            source, destination = (owner.folder, folder) if via_parent else (folder, owner.folder)
+            comments = f"/tasks/{reader.task_id}/comments"
+            actions = "/tasktrace/team/notifications/"
+            history = "/tasktrace/notifications/history"
+
+            def publish():
+                writer.sync()
+                sync(owner)
+                sync(owner)  # Reverse direction can require a second pass.
+
+            writer.post("<p>Bob report</p>")
+            publish()
+            notice, = reader.sync()["notifications"]
+            direct, = (source / "notifications" / reader.name).glob("*.json")
+            event = read_json(direct)["id"]
+            row, = reader.request("GET", comments)["items"]
+            check("Bob report" in row["comment"], "report missing")
+            check(notice["id"] == event and notice["actor"] == writer.name and
+                  notice["comment_id"] == row["id"] and notice["task_id"] == reader.task_id and
+                  notice["share_id"] == destination.name, "wrong event identity or local target")
+            check(not list((destination / "notifications" / reader.name).glob("*.json")),
+                  "forwarded report was published a second time")
+
+            # Neither a stale one-way mapping nor a revoked account should suffice.
+            path = source / "share-link.json"
+            previous = read_json(path)
+            write_json(path, dict(previous, notice_links={}))
+            check(not reader.sync()["notifications"], "unconfirmed route used")
+            write_json(path, previous)
+            manifest = read_json(source / "manifest.json")
+            revoked = dict(manifest, members=[name for name in manifest["members"] if name != reader.name])
+            write_json(source / "manifest.json", revoked)
+            check(not reader.sync()["notifications"], "notice shown after membership removal")
+            write_json(source / "manifest.json", manifest)
+            reader.request("POST", actions + "read", {"ids": [event]})
+            reader.stop()
+            reader.start()
+            notice, = reader.sync()["notifications"]
+            check(notice["read"], "lost read receipt after restart")
+            reader.request("POST", actions + "delete", {"ids": [event]})
+            check(direct.exists() and not reader.sync()["notifications"], "clear affected another installation")
+            archived, = reader.request("GET", history)
+            check(archived["team"]["comment_id"] == row["id"], "lost archived comment target")
+            write_json(source / "manifest.json", revoked)
+            check(not reader.request("GET", history), "history ignored source revocation")
+            write_json(source / "manifest.json", manifest)
+
+            # Editing the same comment creates one new event. Disabled notifications stay silent.
+            path = f"/tasks/{writer.task_id}/comments"
+            original, = writer.request("GET", path)["items"]
+            writer.request("PUT", f'{path}/{original["id"]}', {"comment": "<p>Correction</p>"},
+                           previous=original["comment"])
+            publish()
+            edited, = reader.sync()["notifications"]
+            check(edited["id"] != event and edited["comment_id"] == row["id"] and not edited["read"],
+                  "edit was dropped, reattributed or duplicated")
+            writer.request("PUT", "/tasktrace/team/configure", {"share_id": source.name, "notify": False})
+            writer.post("<p>Silent</p>")
+            publish()
+            last, = reader.sync()["notifications"]
+            check(last["id"] == edited["id"], "silent change created a notice")
+            reader.request("POST", "/tasktrace/team/import",
+                           dict(link=owner.link if via_parent else parent["link"], project_id=reader.project))
+            one, = sync(reader)["notifications"]
+            check(one["id"] == edited["id"] and len(reader.request("GET", history)) == 1,
+                  "importing original share replayed cleared or duplicate notices")
+
+
 def test_notice_forwarded_edit(server):
     """Forwarding a discussion edit to an overlapping link must not rename its editor."""
     with clients(server, "bob", "carol") as (owner, member, reader):
@@ -9490,6 +9663,9 @@ def main():
         test_review_title_photo,
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,
+        test_same_destination_priorities,
+        test_staggered_line_agreement,
+        test_notifications_via_parent,
         test_notice_forwarded_edit,
         test_agree_after_task_completion,
         test_overlapping_gallery_uploads,

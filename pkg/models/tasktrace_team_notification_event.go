@@ -118,8 +118,9 @@ func taskTraceTeamMarkEventsRead(username string, ids map[string]bool) error {
 }
 
 type taskTraceTeamNoticeTarget struct {
-	ShareID string `json:"share_id"`
-	NodeID  string `json:"node_id"`
+	Origin  *taskTraceNoticeOrigin `json:"origin,omitempty"`
+	ShareID string                 `json:"share_id"`
+	NodeID  string                 `json:"node_id"`
 }
 
 func taskTraceTeamGroupArchived(records []taskTraceNotificationHistoryRecord) []taskTraceNotificationHistoryRecord {
@@ -128,7 +129,7 @@ func taskTraceTeamGroupArchived(records []taskTraceNotificationHistoryRecord) []
 	for _, r := range records {
 		if n := r.Team; n != nil && taskTraceTeamEventNotice(n.ID) {
 			if i, ok := index[n.ID]; ok {
-				result[i].Alternates = append(result[i].Alternates, taskTraceTeamNoticeTarget{ShareID: n.ShareID, NodeID: n.NodeID})
+				result[i].Alternates = append(result[i].Alternates, taskTraceTeamNoticeTarget{ShareID: n.ShareID, NodeID: n.NodeID, Origin: r.Origin})
 				continue
 			}
 			index[n.ID] = len(result)
@@ -141,6 +142,7 @@ func taskTraceTeamGroupArchived(records []taskTraceNotificationHistoryRecord) []
 // Cache the manifest once per share and comment markers once per task
 // during one history request only. A later request rechecks live access.
 type taskTraceTeamHistoryView struct {
+	routes    map[[2]string]*taskTraceNoticeRoute
 	username  string
 	manifests map[string]*TaskTraceTeamManifest
 	targets   taskTraceTeamNoticeIndex
@@ -148,6 +150,7 @@ type taskTraceTeamHistoryView struct {
 
 func newTaskTraceTeamHistoryView(username string) *taskTraceTeamHistoryView {
 	return &taskTraceTeamHistoryView{
+		routes:    map[[2]string]*taskTraceNoticeRoute{},
 		username:  username,
 		manifests: map[string]*TaskTraceTeamManifest{},
 		targets:   taskTraceTeamNoticeIndex{},
@@ -157,7 +160,7 @@ func newTaskTraceTeamHistoryView(username string) *taskTraceTeamHistoryView {
 // Archive one copy, but keep the other routes to that same event. Resolve
 // each against current permissions, never exposing a revoked target.
 func (view *taskTraceTeamHistoryView) resolve(s *xorm.Session, team *taskTraceTeamState, record *taskTraceNotificationHistoryRecord) *TaskTraceTeamNotification {
-	primary := taskTraceTeamNoticeTarget{ShareID: record.Team.ShareID, NodeID: record.Team.NodeID}
+	primary := taskTraceTeamNoticeTarget{ShareID: record.Team.ShareID, NodeID: record.Team.NodeID, Origin: record.Origin}
 	var visible *TaskTraceTeamNotification
 	for _, target := range append([]taskTraceTeamNoticeTarget{primary}, record.Alternates...) {
 		binding := taskTraceTeamFindBinding(team, target.ShareID)
@@ -179,6 +182,9 @@ func (view *taskTraceTeamHistoryView) resolve(s *xorm.Session, team *taskTraceTe
 		n.ShareID, n.NodeID = target.ShareID, target.NodeID
 		n.TaskID, n.CommentID = 0, 0
 		view.targets.resolve(s, binding, &n)
+		if target.Origin != nil && !view.linked(binding, manifest, target.Origin, &n) {
+			continue
+		}
 		if taskTraceTeamNoticeVisible(binding, &n) && taskTraceTeamCanReadNotice(manifest, view.username, &n) {
 			visible = &n
 			if taskTraceTeamResolvedNotice(&n) {

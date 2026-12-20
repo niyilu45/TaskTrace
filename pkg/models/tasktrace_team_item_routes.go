@@ -326,26 +326,34 @@ func taskTraceAcknowledgeRoutedEdits(manifest *TaskTraceTeamManifest, observed [
 // snapshots and the manifest always remain free of personal preferences.
 func taskTraceRouteLocalPriorities(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, current TaskTraceTeamSnapshot, held taskTraceHeldItems, pending map[string]bool) {
 	tasks := taskTraceTeamTaskMap(current)
+	var deferred map[string]bool
 	for _, r := range manifest.ItemRoutes {
 		// A held edit stays at its source until this device can import the
 		// move. Moving its priority early loses it if the item moves back.
 		if list := held[r.From]; list != nil && list.local[r.Item] != "" {
 			continue
 		}
-		if pending[r.From] && pending[r.To] {
-			continue
-		}
-		if taskTraceTeamBaseValue(binding.Base[r.From], r.field()) == "" {
-			continue
-		}
 		old := taskTraceTeamOutstandingPriorityKey(r.From, r.Item)
-		if priority, ok := binding.OutstandingPriorities[old]; ok {
-			if _, set := taskTraceTeamOutstandingPriorities(tasks[r.To].Outstanding)[r.Item]; !set {
-				binding.OutstandingPriorities[taskTraceTeamOutstandingPriorityKey(r.To, r.Item)] = priority
-			}
-			delete(binding.OutstandingPriorities, old)
+		priority, ok := binding.OutstandingPriorities[old]
+		if !ok || (!binding.DeferredPriorities[old] && taskTraceTeamBaseValue(binding.Base[r.From], r.field()) == "") {
+			continue
 		}
+		// A hidden destination cannot acquire a local baseline yet. Remember
+		// the verified source while its row disappears, so the next pull can
+		// follow a redirected route or keep the priority if the move reverses.
+		if pending[r.To] {
+			if deferred == nil {
+				deferred = map[string]bool{}
+			}
+			deferred[old] = true
+			continue
+		}
+		if _, set := taskTraceTeamOutstandingPriorities(tasks[r.To].Outstanding)[r.Item]; !set {
+			binding.OutstandingPriorities[taskTraceTeamOutstandingPriorityKey(r.To, r.Item)] = priority
+		}
+		delete(binding.OutstandingPriorities, old)
 	}
+	binding.DeferredPriorities = deferred
 }
 
 // Only the order seen on this device can be edited. Preserve the slots of

@@ -399,3 +399,103 @@ func TestTaskTraceNoteCaptionAndNewLine(t *testing.T) {
 		require.False(t, ok && !plan.disputed, "do not hide a different caption or moved picture")
 	}
 }
+
+func TestTaskTraceStaggeredLineAgreement(t *testing.T) {
+	for _, boundary := range []string{
+		"</p><p>",
+		"<br/>",
+	} {
+		body := func(lines ...string) string { return "<p>" + strings.Join(lines, boundary) + "</p>" }
+		shared := body("Interim", "Tail")
+		offline := taskTraceParagraphEdit{
+			before: body("Original", "Tail"),
+			after:  body("Final", "Tail"),
+		}
+		direct := taskTraceParagraphEdit{
+			before: shared,
+			after:  body("Final", "Tail", "Added"),
+		}
+		for _, planner := range []taskTraceBlockPlanner{
+			taskTracePlanParagraphs,
+			taskTracePlanItemNote,
+		} {
+			for _, edits := range [][]taskTraceParagraphEdit{
+				{
+					offline,
+					direct,
+				},
+				{
+					direct,
+					offline,
+				},
+			} {
+				plan, ok := planner(shared, edits)
+				require.True(t, ok && !plan.disputed)
+				require.Equal(t, direct.after, plan.base)
+			}
+
+			// Prepending next to the replacement is also unambiguous when
+			// both editors explicitly chose the same first line.
+			top := direct
+			top.after = body("Added", "Final", "Tail")
+			combined, ok := planner(shared, []taskTraceParagraphEdit{top, offline})
+			require.True(t, ok && !combined.disputed)
+			require.Equal(t, top.after, combined.base)
+			combined, ok = planner(top.after, []taskTraceParagraphEdit{offline})
+			require.True(t, ok && !combined.disputed)
+			require.Equal(t, top.after, combined.base)
+
+			// Matching older drafts cannot overrule the published line.
+			stale := direct
+			stale.before = body("Older", "Tail")
+			edits := []taskTraceParagraphEdit{
+				offline,
+				stale,
+			}
+			plan, ok := planner(shared, edits)
+			require.True(t, ok && plan.disputed && plan.sharedChoice)
+			require.Equal(t, body("Interim", "Tail", "Added"), plan.base)
+			require.Contains(t, plan.choices, direct.after)
+
+			stale.after = body("Third", "Tail")
+			plan, ok = planner(shared, []taskTraceParagraphEdit{
+				offline,
+				direct,
+				stale,
+			})
+			require.True(t, ok && plan.disputed)
+			require.Contains(t, plan.choices, direct.after)
+			require.Contains(t, plan.choices, body("Third", "Tail", "Added"))
+
+			current := body("Interim")
+			one := taskTraceParagraphEdit{
+				before: body("Original"),
+				after:  body("Final"),
+			}
+			two := taskTraceParagraphEdit{
+				before: current,
+				after:  body("Final", "Added"),
+			}
+			edits = []taskTraceParagraphEdit{
+				one,
+				two,
+			}
+			plan, ok = planner(current, edits)
+			require.True(t, ok && !plan.disputed)
+			require.Equal(t, two.after, plan.base)
+			plan, ok = planner(two.after, edits[:1])
+			require.True(t, ok && !plan.disputed)
+			require.Equal(t, two.after, plan.base)
+
+			for _, extra := range []string{
+				"Original",
+				"Final",
+				" ",
+			} {
+				edits[1].after = body("Final", extra)
+				plan, ok = planner(current, edits)
+				require.False(t, ok && !plan.disputed, "ambiguous extension %q", extra)
+			}
+		}
+	}
+}

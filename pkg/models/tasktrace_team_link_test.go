@@ -26,7 +26,7 @@ func TestTaskTraceTeamShareLinkOwnerAuthority(t *testing.T) {
 		Secret:     "private-test-secret",
 		Owner:      "owner",
 	}
-	require.NoError(t, taskTraceTeamPublishLink(&owner, "OWNER"))
+	require.NoError(t, taskTraceTeamPublishLink(&owner, "OWNER", nil))
 	expected := taskTraceTeamEncodeLinkPaths("\\\\OWNER\\teamData", []string{"\\\\10.0.0.8\\teamData"}, owner.ShareID, owner.Secret)
 	require.Equal(t, expected, taskTraceTeamBindingLink(&owner))
 
@@ -40,7 +40,7 @@ func TestTaskTraceTeamShareLinkOwnerAuthority(t *testing.T) {
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.NotContains(t, string(before), owner.Secret)
-	require.NoError(t, taskTraceTeamPublishLink(&member, "member"))
+	require.NoError(t, taskTraceTeamPublishLink(&member, "member", nil))
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, before, after, "a member cannot publish a replacement address")
@@ -54,7 +54,7 @@ func TestTaskTraceTeamShareLinkOwnerAuthority(t *testing.T) {
 	require.Equal(t, expected, taskTraceTeamBindingLink(&member))
 	stat, err := os.Stat(path)
 	require.NoError(t, err)
-	require.NoError(t, taskTraceTeamPublishLink(&owner, owner.Owner))
+	require.NoError(t, taskTraceTeamPublishLink(&owner, owner.Owner, nil))
 	statAfter, err := os.Stat(path)
 	require.NoError(t, err)
 	require.Equal(t, stat.ModTime(), statAfter.ModTime(), "unchanged links must not be rewritten")
@@ -161,4 +161,55 @@ func TestTaskTraceTeamShareLinkThroughSyncAndImport(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, offline.Bindings, 1)
 	require.Equal(t, expected, offline.Bindings[0].Link)
+}
+
+// A link to the same local row is meaningful only in one owner's repository.
+func TestTaskTraceNoticeLinks(t *testing.T) {
+	parent := TaskTraceTeamBinding{
+		ShareID: "01a12345-6789-4201-8456-123456789012", Repository: t.TempDir(), Owner: "alice", Secret: "first",
+		NodeTasks:  map[string]int64{"parent": 12, "child": 15, "removed": 18, "pending": 0},
+		TaskStates: map[string]TaskTraceTeamTaskState{"removed": {Deleted: true}},
+	}
+	child := TaskTraceTeamBinding{
+		ShareID: "01a12345-6789-4201-8456-123456789013", Repository: parent.Repository, Owner: "ALICE", Secret: "second",
+		NodeTasks: map[string]int64{"root": 15, "other": 18, "pending": 0},
+	}
+	bindings := []TaskTraceTeamBinding{parent, child}
+	require.Equal(t, taskTraceNoticeLinks{child.ShareID: {"root": "child"}}, parent.noticeLinks(bindings))
+	for _, other := range []TaskTraceTeamBinding{
+		{ShareID: "../elsewhere", Repository: child.Repository, Owner: child.Owner, NodeTasks: child.NodeTasks},
+		{ShareID: child.ShareID, Repository: t.TempDir(), Owner: child.Owner, NodeTasks: child.NodeTasks},
+		{ShareID: child.ShareID, Repository: child.Repository, Owner: "bob", NodeTasks: child.NodeTasks},
+	} {
+		require.Nil(t, parent.noticeLinks([]TaskTraceTeamBinding{parent, other}))
+	}
+
+	require.NoError(t, taskTraceTeamPublishLink(&parent, "alice", bindings))
+	_, links := taskTraceTeamBindingAddress(&parent)
+	current := TaskTraceTeamManifest{
+		Schema: taskTraceTeamSchema, ShareID: parent.ShareID, Owner: "alice", Members: []string{"alice", "bob"},
+		TokenHash: taskTraceTeamTokenHash(parent.Secret),
+	}
+	source := current
+	source.ShareID, source.TokenHash = child.ShareID, taskTraceTeamTokenHash(child.Secret)
+	path := filepath.Join(taskTraceTeamShareDir(child.Repository, child.ShareID), "manifest.json")
+	require.NoError(t, taskTraceTeamWriteJSON(path, source))
+	require.Nil(t, links.route(&parent, &current, "bob", child.ShareID), "no reciprocal map")
+	require.NoError(t, taskTraceTeamPublishLink(&child, "alice", bindings))
+	origin := &taskTraceNoticeOrigin{ShareID: child.ShareID, NodeID: "root"}
+	notice := &TaskTraceTeamNotification{NodeID: "child", CommentID: 45, OutstandingID: "entry"}
+	route := links.route(&parent, &current, "bob", child.ShareID)
+	require.True(t, route.permits(origin, notice, "bob"))
+	notice.CommentID = 0
+	require.False(t, route.permits(origin, notice, "bob"), "missing local comment")
+	notice.CommentID = 45
+	source.Permissions = map[string][]TaskTraceTeamMemberPermission{
+		taskTraceTeamPermissionKey("root", "entry"): {{Username: "bob"}},
+	}
+	require.NoError(t, taskTraceTeamWriteJSON(path, source))
+	route = links.route(&parent, &current, "bob", child.ShareID)
+	require.False(t, route.permits(origin, notice, "bob"), "source item denied")
+	source.TokenHash = taskTraceTeamTokenHash("changed")
+	require.NoError(t, taskTraceTeamWriteJSON(path, source))
+	require.Nil(t, links.route(&parent, &current, "bob", child.ShareID), "source link revoked")
 }

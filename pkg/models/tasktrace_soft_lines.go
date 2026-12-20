@@ -109,6 +109,7 @@ func taskTracePlanLines(shared string, changes []taskTraceParagraphEdit, refine 
 			break
 		}
 	}
+	original = taskTraceLineAnchor(original, shared, br, changes)
 	layout := taskTraceParagraphLayout{
 		positions: map[string]int{},
 		aligned:   map[string][]string{},

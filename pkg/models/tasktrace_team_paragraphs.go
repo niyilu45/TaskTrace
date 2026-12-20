@@ -198,6 +198,64 @@ type taskTraceParagraphPlan struct {
 	disputed, sharedChoice bool
 }
 
+// Match one replaced plain line at the edge of an otherwise identical
+// sequence. An extra line may be on either side of the agreed text.
+func taskTraceLineEdge(short, long, boundary string) (func(string) bool, bool) {
+	plain := func(block string) bool {
+		return strings.HasPrefix(block, "<p>") && strings.HasSuffix(block, "</p>") &&
+			strings.Count(block, "<") == 2 && taskTraceNonblankParagraph(block)
+	}
+	if tail, ok := strings.CutPrefix(long, strings.TrimSuffix(short, "</p>")+boundary); ok {
+		prefix := "<p>"
+		if i := strings.LastIndex(short, boundary); i >= 0 {
+			prefix = short[:i+len(boundary)]
+		}
+		return func(body string) bool {
+			line, found := strings.CutPrefix(body, prefix)
+			return found && plain("<p>"+line)
+		}, plain("<p>" + tail)
+	}
+	if head, ok := strings.CutSuffix(long, boundary+strings.TrimPrefix(short, "<p>")); ok {
+		suffix := "</p>"
+		if i := strings.Index(short, boundary); i >= 0 {
+			suffix = short[i:]
+		}
+		return func(body string) bool {
+			line, found := strings.CutSuffix(body, suffix)
+			return found && plain(line+"</p>")
+		}, plain(head + "</p>")
+	}
+	return nil, false
+}
+
+// When a single replacement also has an extra line, an exact shorter
+// draft can anchor the split. The same anchor recognizes the shorter edit
+// after publication. Each writer still has to agree from their own baseline.
+func taskTraceLineAnchor(original, shared, boundary string, changes []taskTraceParagraphEdit) string {
+	short, long := changes[0].after, changes[0].after
+	for _, edit := range changes[1:] {
+		if len(edit.after) < len(short) {
+			short = edit.after
+		}
+		if len(edit.after) > len(long) {
+			long = edit.after
+		}
+	}
+	if short == long {
+		long = shared
+	}
+	matches, ok := taskTraceLineEdge(short, long, boundary)
+	if !ok || !matches(short) || (shared != long && !matches(shared)) {
+		return original
+	}
+	for _, edit := range changes {
+		if !matches(edit.before) || edit.before == short || (edit.after != short && edit.after != long) {
+			return original
+		}
+	}
+	return short
+}
+
 func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *taskTraceParagraphLayout {
 	if len(changes) == 0 || (!strings.Contains(shared, "</p>") && !strings.Contains(shared, "<img ")) {
 		return nil
@@ -210,6 +268,7 @@ func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *
 			original = change.before
 		}
 	}
+	original = taskTraceLineAnchor(original, shared, "</p><p>", changes)
 	layout := taskTraceParagraphLayout{positions: map[string]int{}, aligned: map[string][]string{}}
 	if layout.align(original) == nil {
 		return nil
@@ -251,7 +310,7 @@ func (layout *taskTraceParagraphLayout) plan(shared string, changes []taskTraceP
 	var plan taskTraceParagraphPlan
 	current := layout.aligned[shared]
 	merged := slices.Clone(current)
-	proposed := make([]bool, len(merged))
+	direct := make([]bool, len(merged))
 	disputed := make([]bool, len(merged))
 	changedShared := make([]bool, len(merged))
 	for _, change := range changes {
@@ -260,23 +319,25 @@ func (layout *taskTraceParagraphLayout) plan(shared string, changes []taskTraceP
 			if value == before[i] {
 				continue
 			}
-			if current[i] != before[i] {
+			if (direct[i] || changedShared[i]) && merged[i] != value {
+				disputed[i] = true
+			}
+			if current[i] == before[i] {
+				direct[i] = true
+			} else {
 				changedShared[i] = true
 			}
-			if (current[i] != before[i] && current[i] != value) || (proposed[i] && merged[i] != value) {
-				disputed[i] = true
-				merged[i] = current[i]
-			} else if !disputed[i] {
-				merged[i] = value
-			}
-			proposed[i] = true
+			merged[i] = value
 		}
 	}
 	variants := map[int][]string{}
 	for i, conflict := range disputed {
-		if !conflict {
+		// A matching edit from the published line confirms an older draft.
+		// Changing only a neighboring line cannot confirm it.
+		if !conflict && (merged[i] == current[i] || direct[i]) {
 			continue
 		}
+		merged[i], disputed[i] = current[i], true
 		if i%2 == 0 {
 			if added, ok := layout.joinInsertions(i, current[i], changes); ok {
 				merged[i], disputed[i] = added, false
