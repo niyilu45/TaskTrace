@@ -5382,6 +5382,141 @@ def test_notice_withdrawn_discussion(server):
             second.stop()
 
 
+def test_grouped_daily_review(server):
+    """Two reviewers see both drafts, or two writers share just one draft."""
+    for review_both in (True, False):
+        with clients(server, "bob", "carol", "dave") as peers:
+            left, right, reviewer, extra = peers
+            cases = {
+                21: ("A2 B1", "A1 B2", "A2 B2 C1 D1 E0", "A2 B1 C1 D1 E1"),
+                22: ("A0 B1", "A1 B0", "A0 B0 C1 D1 E0", "A0 B1 C1 D1 E1"),
+                23: ("B1", "A1 B2", "B2 C1 D1 E0", "B1 C1 D1 E1"),
+            }
+            for day in cases:
+                save_reviewed_revision(right, right, day, "base", "A0 B0 C0 D0 E0")
+            exchange(*peers)
+            for day in cases:
+                save_reviewed_revision(left, right, day, "left", "A1 B0 C0 D0 E0", ("base",))
+                save_reviewed_revision(right, right, day, "right", "A0 B1 C0 D0 E0", ("base",))
+            left.sync()
+            if not review_both:
+                extra.sync()
+            # Hide all publications that already carry the left edit.
+            hidden = []
+            try:
+                for peer in ([left] if review_both else [left, extra]):
+                    path = left.folder / "actors" / peer.name / (peer.state["device_id"] + ".json")
+                    if path.exists():
+                        path.rename(path.with_suffix(".offline"))
+                        hidden.append(path)
+                right.sync()
+            finally:
+                for path in hidden:
+                    path.with_suffix(".offline").rename(path)
+            reviewer.sync()
+            if review_both:
+                extra.sync()
+            sizes = (2, 2, 3, 3 if review_both else 2)
+            check([len(p.rows()) for p in peers] == [n * len(cases) for n in sizes], "wrong initial histories")
+            both = ("left", "right", "base")
+            expected = {}
+            for day, (first, second, reviewed, separate) in cases.items():
+                save_reviewed_revision(reviewer, right, day, "review", first + " C0 D0 E0", both)
+                save_reviewed_revision(left, right, day, "side-l", "A1 B0 C1 D0 E0", ("left", "base"))
+                save_reviewed_revision(right, right, day, "side-r", "A0 B1 C0 D1 E0", ("right", "base"))
+                if review_both:
+                    save_reviewed_revision(extra, right, day, "second", second + " C0 D0 E0", both)
+                else:
+                    save_reviewed_revision(extra, right, day, "second", "A1 B0 C0 D0 E1", ("left", "base"))
+                expected[day] = reviewed if review_both else separate
+            exchange(*peers)
+            check_daily_projection(peers, right, expected, 7 * len(cases))
+            extra.stop()
+            extra.start()
+            exchange(*reversed(peers))
+            check_daily_projection(peers, right, expected, 7 * len(cases))
+
+
+def test_interrupted_resolution(server):
+    """A decision survives a partial publish without treating the restart as a second computer."""
+    for stage in ("snapshot", "state", "revert", "child"):
+        with clients(server, "bob") as peers:
+            owner, member = peers
+            reviewer, writer = peers if stage == "child" else (member, owner)
+            row = competing_titles(writer, reviewer)
+            decision = dict(share_id=owner.share, resolutions=[dict(conflict_id=row["id"], value="First title")])
+            actor, = (owner.folder / "actors" / reviewer.name).glob("*.json")
+            target = actor if stage == "snapshot" else reviewer.data / "team-sync.json"
+            if stage == "child":
+                child = reviewer.task("New child", reviewer.task_id)
+            # Windows allows reads but blocks replacement of the open file.
+            with target.open("rb"):
+                reviewer.request("POST", RESOLVE, decision, status=422)
+            check_task(reviewer, title="Second title")
+            reviewer.stop()
+            writer.sync()
+            check_task(writer, title="First title")
+            if stage == "child":
+                nodes = writer.state["bindings"][0]["node_tasks"]
+                node, = set(nodes) - {"root", "child"}
+                writer.request("PATCH", f"/tasks/{nodes[node]}", dict(title="Revised child"))
+            change_task(writer, title="Later edit")
+            writer.sync()
+            reviewer.start()
+            if stage == "state":
+                reviewer.sync()
+            else:
+                change_task(reviewer, title="Shared")
+                conflict = expect_title_conflict(reviewer, "Shared", "Later edit")
+                resolve_choice(reviewer, conflict, "Shared")
+            exchange(*peers)
+            check(list(actor.parent.glob("*.json")) == [actor], "interrupted review split the writer identity")
+            for peer in peers:
+                check_task(peer, title="Later edit" if stage == "state" else "Shared")
+                if stage == "child":
+                    ids = peer.state["bindings"][0]["node_tasks"]
+                    check(set(ids) == set(nodes), "duplicate child after review")
+                    task = peer.request("GET", f"/tasks/{ids[node]}")
+                    check(task["title"] == "Revised child", "child revision lost after review")
+            if stage == "child":
+                check(reviewer.state["bindings"][0]["node_tasks"][node] == child, "detached child after review")
+
+    # An old dialog must not replace the unfinished journal by resolving
+    # a different row. Both edits must survive until the next full sync.
+    with clients(server, "bob") as peers:
+        owner, reviewer = peers
+        change_task(owner, title="First title", description="First note")
+        change_task(reviewer, title="Second title", description="Second note")
+        owner.sync()
+        rows = reviewer.sync(conflicts=2)["conflicts"]
+
+        def first_choice(row):
+            value = next(o["value"] for o in row["options"] if o["value"].startswith("First"))
+            return dict(share_id=owner.share, resolutions=[dict(conflict_id=row["id"], value=value)])
+
+        choices = {row["field"]: first_choice(row) for row in rows}
+        with (reviewer.data / "team-sync.json").open("rb"):
+            reviewer.request("POST", RESOLVE, choices["title"], status=422)
+        reviewer.stop()
+        reviewer.start()
+        change_task(reviewer, title="Shared")
+        rejected = reviewer.request("POST", RESOLVE, choices["description"], status=409)
+        check(rejected["code"] == 4099, "missing stale review rejection")
+        owner.sync(conflicts=1)
+        change_task(owner, title="Later title")
+        owner.sync(conflicts=1)
+        current = reviewer.sync(conflicts=2)["conflicts"]
+        expected = {"title": {"Later title", "Shared"}, "description": {"First note", "Second note"}}
+        actual = {row["field"]: {o["value"] for o in row["options"]} for row in current}
+        check(actual == expected, f"missing choices after recovery: {actual}")
+        selected = {"title": "Shared", "description": "First note"}
+        answers = [dict(conflict_id=row["id"], value=selected[row["field"]]) for row in current]
+        reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=answers), status=201)
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, **selected)
+
+
 def test_note_ownership(server):
     """Concurrent title and memo edits must not promote copied child notes to the parent."""
     with clients(server, "bob", "carol") as peers:
@@ -8190,6 +8325,8 @@ def main():
         test_restore_reviewed_removal,
         test_restore_with_different_removal_base,
         test_notice_withdrawn_discussion,
+        test_grouped_daily_review,
+        test_interrupted_resolution,
         test_note_ownership,
         test_nested_checklist_undo,
         test_review_title_photo,

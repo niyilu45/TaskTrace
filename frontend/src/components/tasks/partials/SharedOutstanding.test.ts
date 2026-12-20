@@ -881,6 +881,44 @@ describe('outstanding item images', () => {
 		expect(history[0].comment).toContain('New note')
 	})
 
+	it('merges a changed title with an independent note and photo after a timed-out first save', async () => {
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Submitted')
+		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
+		await click('添加遗留事项')
+		await wrapper.get('textarea').setValue('My next draft')
+		const extra = '<img src="/api/v1/tasks/42/attachments/7"><aside data-tasktrace-outstanding-note="true" hidden><p>Colleague note</p></aside>'
+		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!.replace('</li>', extra + '</li>')}]
+		await click('添加遗留事项')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment.match(/data-id=/g)).toHaveLength(1)
+		expect(history[0].comment).toContain('My next draft')
+		expect(history[0].comment).toContain('Colleague note')
+		expect(history[0].comment.match(/attachments\/7/g)).toHaveLength(1)
+	})
+
+	it.each(['title', 'note', 'picture'])('keeps a timed-out draft when the receipt replaced its %s', async field => {
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Submitted')
+		await click('添加遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>Original note</p>')
+		await paste('photo.png')
+		create.mockImplementationOnce(async ({body}) => {
+			const original = field === 'title' ? 'Submitted' : field === 'note' ? 'Original note' : 'attachments/1'
+			history = [{id: 70, comment: body.comment!.replace(original, 'Other content')}]
+			throw new TaskSaveTimeoutError()
+		})
+		await click('添加遗留事项')
+		expect(wrapper.get('[role="alert"]').text()).toContain('同一内容')
+		expect(wrapper.get('textarea').element.value).toBe('Submitted')
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toContain('Other content')
+	})
+
 	it('does not replace a late first save when another member already edited it', async () => {
 		await open()
 		await startNew()
@@ -1112,6 +1150,31 @@ describe('outstanding item images', () => {
 		await click('保存修改')
 		expect(history[0].comment).toContain(body)
 		expect(history[0].comment).toContain('My note')
+	})
+
+	it.each([true, false])('blocks an empty item after competing removals, local title cleared = %s', async clearTitle => {
+		const title = '<p>Title</p>'
+		const image = '<p><img src="/api/v1/tasks/42/attachments/9"></p>'
+		const row = (body: string) => shared('<li data-id="first">' + body + '<aside data-tasktrace-outstanding-note="true" hidden><p>Keep note</p></aside></li>')
+		history = [{id: 1, comment: row(title + image)}]
+		await open()
+		await click('编辑')
+		if (clearTitle) await wrapper.get('textarea').setValue('')
+		else await click('移除图片 1')
+		const concurrent = row(clearTitle ? title : image)
+		history[0].comment = concurrent
+		await click('保存修改')
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toBe(concurrent)
+		expect(wrapper.get('[role="alert"]').text()).toContain('正文会为空')
+		expect(wrapper.get('textarea').element.value).toBe(clearTitle ? '' : 'Title')
+		if (clearTitle) await wrapper.get('textarea').setValue('Correction')
+		else await paste('replacement.png')
+		await click('保存修改')
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain(clearTitle ? 'Correction' : 'attachments/1')
+		expect(history[0].comment).not.toContain('attachments/9')
+		expect(history[0].comment).toContain('Keep note')
 	})
 
 	it('merges non-overlapping changes to the same item from another window', async () => {

@@ -179,31 +179,46 @@ function commonProgressBody(heads: ProgressNote[], context: ProgressMergeContext
 	if (!context.exhausted) return deduplicateHtmlImages(mergeBranchBodies(drafts, base))
 }
 
-// One editor may have reviewed two independent drafts before the other
-// writers met. Compare each side against what it shared with that editor,
-// then merge those results against the review. Never pick between several
-// possible reviewers or reconstruct a missing comparison from a timestamp.
-function mergeReviewedProgress(active: ProgressNote[], counts: Map<string, number>, context: ProgressMergeContext, depth: number) {
-	let shared = 0
-	for (const count of counts.values()) {
-		if (count === 1 || count === active.length) continue
-		if (count !== 2) return
-		shared++
+// A review may have several concurrent edits, as may each of its side
+// branches. Only compare group representatives when every revision shared
+// across groups was read by two complete groups, with one common reviewer.
+function progressReviewGroup(groups: ProgressNote[][], counts: Map<string, number>, context: ProgressMergeContext, total: number) {
+	if (groups.length < 3) return
+	const first = new Map<string, number>()
+	const links = groups.map(() => 0)
+	let required = 0
+	for (const [i, group] of groups.entries()) {
+		const seen = new Set<string>()
+		for (const head of group) {
+			for (const id of context.ancestors(head)) {
+				const count = counts.get(id)
+				if (count === 1 || count === total || seen.has(id)) continue
+				seen.add(id)
+				const other = first.get(id)
+				if (other === undefined) {
+					first.set(id, i)
+					continue
+				}
+				if (other < 0 || count !== group.length + groups[other].length) return
+				first.set(id, -1)
+				links[other]++
+				links[i]++
+				required++
+			}
+		}
 	}
-	if (shared < 2) return
-	const participants: ProgressNote[] = []
-	let review: ProgressNote | undefined
-	for (const head of active) {
-		let paired = 0
-		for (const id of context.ancestors(head)) if (counts.get(id) === 2) paired++
-		if (paired) participants.push(head)
-		if (paired === shared) review = head
-	}
-	if (participants.length < 3 || !review || !progressBlocks(review.ownProgress)?.length) return
+	if (links.every(count => count > 0)) return groups[links.indexOf(required)]?.[0].teamId
+}
+
+function mergeReviewedProgress(active: ProgressNote[], groups: ProgressNote[][], reviewId: string, context: ProgressMergeContext, depth: number) {
+	const participants = new Set(groups.map(group => group[0].teamId))
+	const writers = active.filter(head => participants.has(head.teamId))
+	const review = writers.find(head => head.teamId === reviewId)
+	if (!review || !progressBlocks(review.ownProgress)?.length) return
 
 	const alternatives: ProgressNote[] = []
-	const reviewer = participants.indexOf(review)
-	for (const [i, other] of participants.entries()) {
+	const reviewer = writers.indexOf(review)
+	for (const [i, other] of writers.entries()) {
 		if (other === review) continue
 		const pair = i < reviewer ? [other, review] : [review, other]
 		const previous = commonProgressBody(pair, context, depth + 1)
@@ -211,8 +226,8 @@ function mergeReviewedProgress(active: ProgressNote[], counts: Map<string, numbe
 		alternatives.push({...other, ownProgress: deduplicateHtmlImages(mergeBranchBodies(pair, previous))})
 	}
 	const ownProgress = deduplicateHtmlImages(mergeBranchBodies(alternatives, review.ownProgress))
-	const rest = new Set(participants.slice(1))
-	return active.filter(head => !rest.has(head)).map(head => head === participants[0] ? {...head, ownProgress} : head)
+	const rest = new Set(writers.slice(1))
+	return active.filter(head => !rest.has(head)).map(head => head === writers[0] ? {...head, ownProgress} : head)
 }
 
 function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeContext, depth: number) {
@@ -224,9 +239,6 @@ function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeCon
 	for (const head of active) {
 		for (const id of context.ancestors(head)) counts.set(id, (counts.get(id) || 0) + 1)
 	}
-	const reviewed = mergeReviewedProgress(active, counts, context, depth)
-	if (reviewed) return reviewed
-	if (context.exhausted) return active
 	function sharedBySome(id: string) {
 		const count = counts.get(id) || 0
 		return count > 1 && count < active.length
@@ -242,22 +254,28 @@ function groupedProgressBodies(active: ProgressNote[], context: ProgressMergeCon
 		if (group) group.push(head)
 		else groups.set(key, [head])
 	}
+	const branches = [...groups.values()]
+	let reviewer = progressReviewGroup(branches, counts, context, active.length)
 	const combined = new Map<ProgressNote, string | null>()
-	for (const group of groups.values()) {
+	for (const group of branches) {
 		if (group.length < 2 || group.length === active.length) continue
 		const previous = commonProgressBody(group, context, depth + 1)
 		if (context.exhausted) return active
-		if (!previous) continue
+		if (!previous) {
+			reviewer = undefined
+			continue
+		}
 		const parts = groupedProgressBodies(group, context, depth + 1)
 		if (context.exhausted) return active
 		combined.set(group[0], deduplicateHtmlImages(mergeBranchBodies(parts, previous)))
 		for (const member of group.slice(1)) combined.set(member, null)
 	}
-	return active.flatMap(head => {
+	const merged = active.flatMap(head => {
 		const text = combined.get(head)
 		if (text === undefined) return [head]
 		return text === null ? [] : [{...head, ownProgress: text}]
 	})
+	return reviewer ? mergeReviewedProgress(merged, branches, reviewer, context, depth) ?? merged : merged
 }
 
 // Find the connected component containing the newest version. Deletions may

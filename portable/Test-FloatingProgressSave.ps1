@@ -33,6 +33,8 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     long sequence=100;
     readonly Dictionary<long,byte[]> attachments=new Dictionary<long,byte[]>();
     internal int AttachmentWrites;
+    internal bool LoseImageReply;
+    internal string LastImageName;
     internal int DailyAttempts,DailyWrites,DailyPosts,DailyPuts,HistoryReads;
     internal bool FailNextProgress,FailNextOutstanding,FailNextAttachment;
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
@@ -119,6 +121,8 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
             long attachmentId=++sequence;
             attachments[attachmentId]=await multipart.First().ReadAsByteArrayAsync();
             AttachmentWrites++;
+            LastImageName=multipart.First().Headers.ContentDisposition.FileName.Trim('"');
+            if(LoseImageReply){LoseImageReply=false;throw new HttpRequestException("fixture: lost upload reply");}
             return Reply(new {success=new[]{new {id=attachmentId}},errors=new object[0]});
         }
         if(parts.Length==7 && parts[5]=="attachments" && method=="GET") {
@@ -640,6 +644,14 @@ internal sealed partial class FloatingWindow {
             var cached=ReadDraftCache<OutstandingDraftCache>("outstanding",id,"new").Pictures;
             SaveCheck(cached.Count==2 && cached[0].Bytes.SequenceEqual(replacement) && cached[1].Bytes.SequenceEqual(picture),
                 "Changing picture order did not update the draft");
+            int beforeUpload=fake.AttachmentWrites;
+            fake.LoseImageReply=true;
+            try{await UploadOutstandingPictures(id,new List<PastedImage>{one});}catch(HttpRequestException){}
+            string interrupted=fake.LastImageName;
+            SaveCheck(!fake.LoseImageReply && one.Id==0 && fake.AttachmentWrites==beforeUpload+1,"Lost upload reply was not simulated");
+            await UploadOutstandingPictures(id,cached);
+            SaveCheck(interrupted.StartsWith("tasktrace-progress-") && fake.LastImageName==interrupted && cached[1].Id>0,
+                "The same pending picture changed its server upload identity after restoring a draft");
             replaceDraftPictures(new List<PastedImage>());
             replaceDraftPictures=null;
             Console.WriteLine("PASS outstanding draft cache retains same-count picture replacement and order.");
@@ -672,6 +684,49 @@ internal sealed partial class FloatingWindow {
         } catch(Exception error){failure=error;}
         if(dialog!=null && !dialog.IsDisposed){unsavedUpdateEditors.Last().Discard();dialog.Close();}
         await SaveUntil(()=>lifetime.IsCompleted,"New outstanding note editor did not close");await lifetime;
+        if(failure!=null)throw failure;
+    }
+    async Task TestOutstandingBodyConflict(ProgressSaveHttp fake,bool clearTitle) {
+        long id=clearTitle?95:96;
+        const string title="<p>保留正文</p>";
+        string image="<p><img src=\"/api/v1/tasks/"+id+"/attachments/9901\"></p>";
+        var row=new PendingItem{Id="shared",Html=title+image,NoteHtml="<p>备注</p>",Priority=3};
+        fake.Seed(id,OutstandingListHtml(new[]{row}));
+        var lifetime=EditOutstanding(id,false,false,row.Id);
+        Form dialog=null;Exception failure=null;
+        try {
+            await SaveUntil(()=>{dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>form.Text=="遗留事项 · 所有日期共享");return dialog!=null;},"Shared editor did not open");
+            var controls=SaveControls(dialog).ToList();
+            var input=controls.OfType<TextBox>().Single(box=>box.AccessibleName=="遗留事项内容");
+            var save=controls.OfType<Button>().Single(button=>button.Text=="保存修改");
+            var feedback=dialog.Controls[0].Controls.OfType<Label>().Last();
+            if(clearTitle)input.Clear();
+            else controls.OfType<Button>().Single(button=>button.Text=="移除已有图片").PerformClick();
+            row.Html=clearTitle?title:image;
+            string latest=OutstandingListHtml(new[]{row});
+            fake.Notes(id).Single()["comment"]=latest;
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled && feedback.Text!="正在保存遗留事项…","Competing removals did not finish");
+            SaveCheck(Convert.ToString(fake.Notes(id).Single()["comment"])==latest && unsavedUpdateEditors.Last().IsDirty() &&
+                feedback.Text.Contains("其他窗口"),"Independent removals emptied the shared item: "+feedback.Text);
+            if(clearTitle)input.Text="合并后保留的新正文";
+            else {
+                using(var bitmap=new Bitmap(8,8))
+                using(var stream=new MemoryStream()){
+                    bitmap.Save(stream,System.Drawing.Imaging.ImageFormat.Png);
+                    replaceDraftPictures(new List<PastedImage>{new PastedImage{Bytes=stream.ToArray()}});
+                }
+            }
+            save.PerformClick();
+            await SaveUntil(()=>save.Enabled && !unsavedUpdateEditors.Last().IsDirty(),"Corrected body did not save");
+            var saved=ReadShared(fake.Notes(id)).Items.Single();
+            SaveCheck((clearTitle?Plain(saved.Html)==input.Text:saved.Html.Contains("<img")) && !saved.Html.Contains("9901") &&
+                Plain(saved.NoteHtml)=="备注","Correction lost content or restored an image");
+            Console.WriteLine("PASS native competing removals block an empty item and accept a correction, clearTitle="+clearTitle);
+        } catch(Exception error){failure=error;}
+        if(dialog!=null && !dialog.IsDisposed){unsavedUpdateEditors.Last().Discard();dialog.Close();}
+        await SaveUntil(()=>lifetime.IsCompleted,"Shared editor did not close");
+        await lifetime;
         if(failure!=null)throw failure;
     }
     async Task TestWebOutstandingNotes(ProgressSaveHttp fake) {
@@ -1631,6 +1686,8 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestProgressPopout(fake);
                     if(!baseline)await host.TestOutstandingUploadFailure(fake);
                     if(!baseline)await host.TestWebOutstandingNotes(fake);
+                    if(!baseline)await host.TestOutstandingBodyConflict(fake,true);
+                    if(!baseline)await host.TestOutstandingBodyConflict(fake,false);
                     if(!baseline)await host.TestBoundedSaveRecovery(fake);
                     if(!baseline)await host.TestFirstProgressAttempt(fake);
                     if(!baseline)await host.TestEditorContentSafety(fake);

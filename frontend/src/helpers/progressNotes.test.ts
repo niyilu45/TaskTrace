@@ -463,6 +463,33 @@ describe('offline revisions of the same shared progress', () => {
 	})
 
 	it.each([
+		{review: 'A2 B1', other: 'A1 B2 C0 D0 E0', parents: 'L,R,base', want: 'A2 B2 C1 D1 E0'},
+		{review: 'A0 B1', other: 'A1 B0 C0 D0 E0', parents: 'L,R,base', want: 'A0 B0 C1 D1 E0'},
+		{review: 'B1', other: 'A1 B2 C0 D0 E0', parents: 'L,R,base', want: 'B2 C1 D1 E0'},
+		{review: 'A2 B1', other: 'A1 B0 C0 D0 E1', parents: 'L,base', want: 'A2 B1 C1 D1 E1'},
+		{review: 'A2 B1', other: 'A3 B1 C0 D0 E0', parents: 'L,R,base', want: 'A2 A3 B1 C1 D1 E0'},
+	])('merges groups editing the same review or a side branch into $want', ({review, other, parents, want}) => {
+		const body = (words: string) => paragraphs(...words.split(' '))
+		const notes = [
+			revision(1, 'base', body('A0 B0 C0 D0 E0'), ''),
+			revision(2, 'L', body('A1 B0 C0 D0 E0')),
+			revision(3, 'R', body('A0 B1 C0 D0 E0')),
+			revision(4, 'review', body(review + ' C0 D0 E0'), 'L,R,base', '03.000'),
+			revision(5, 'sideL', body('A1 B0 C1 D0 E0'), 'L,base', '04.000'),
+			revision(6, 'sideR', body('A0 B1 C0 D1 E0'), 'R,base', '05.000'),
+			revision(7, 'extra', body(other), parents, '06.000'),
+		]
+		const edit = mergedDay(notes, day, 'alice')
+		expect(edit.html).toBe(body(want))
+		expect(edit.siblings.sort()).toEqual(['review', 'sideL', 'sideR'])
+		expect(finalProgressNotes(notes.reverse()).map(note => note.progress)).toEqual([body(want)])
+		const seen = 'review,sideL,sideR,extra,L,R,base'
+		notes.push(revision(8, 'later', body(want.replace('C1', 'C2')), seen, '07.000'),
+			revision(9, 'last', body(want.replace('D1', 'D2')), seen, '07.100'))
+		expect(mergedDay(notes, day, 'alice').html).toBe(body(want.replace('C1 D1', 'C2 D2')))
+	})
+
+	it.each([
 		{review: ['A2', 'B2'], time: '02.000'},
 		{review: ['A0', 'B0'], time: '05.000'},
 		{review: ['B2'], time: '03.500'},

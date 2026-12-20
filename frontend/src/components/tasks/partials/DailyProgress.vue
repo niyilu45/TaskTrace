@@ -280,6 +280,8 @@ const message = ref('')
 const lastSaved = ref('')
 let version = 0
 let historyRefreshVersion = 0
+let appliedRefreshVersion = 0
+let deferredEditorRefresh = false
 
 const imageCount = computed(() => countProgressImages(progress.value))
 const canSave = computed(() => !!autoCommentId.value || references.value.length > 0 || imageCount.value > 0 || !isEditorContentEmpty(progress.value))
@@ -314,6 +316,7 @@ function applyBase({selected, version: baseVersion}: ProgressBase, keepInput = f
 	autoTeamId.value = selected.teamId
 	mergedIds.value = selected.mergedIds
 	mergedTeamIds.value = selected.mergedTeamIds
+	deferredEditorRefresh = false
 	originalVersion = baseVersion
 	const refs = normalizeProgressReferences(selected.references)
 	lastSaved.value = snapshot(selected.html, refs)
@@ -480,7 +483,14 @@ async function memberSaved() {
 	await refreshHistory()
 }
 
-async function refreshHistory() {
+function applySynchronizedProgress() {
+	const base = progressBase(referenceHistory.value, date.value, currentUsername.value)
+	const changed = base.version !== originalVersion || base.selected.id !== autoCommentId.value
+	applyBase(base)
+	if (changed) message.value = loadedProgressMessage()
+}
+
+async function refreshHistory(fresh = false) {
 	if (restoring.value) return false
 	const before = snapshot()
 	const day = date.value
@@ -488,13 +498,14 @@ async function refreshHistory() {
 	const request = ++historyRefreshVersion
 	const taskId = props.taskId
 	try {
-		const history = await readTaskHistory(taskId)
+		const history = await readTaskHistory(taskId, {fresh})
 		if (request !== historyRefreshVersion || taskId !== props.taskId || busyMembers.size > 0) return false
+		appliedRefreshVersion = request
 		referenceHistory.value = history
 		if (pristine && day === date.value && !restoring.value && !saving.value && !importingMedia.value && snapshot() === before && before === lastSaved.value) {
-			const hadProgress = !!autoCommentId.value
-			applyBase(progressBase(history, day, currentUsername.value))
-			if (hadProgress !== !!autoCommentId.value) message.value = loadedProgressMessage()
+			applySynchronizedProgress()
+		} else if (!saving.value && snapshot() !== lastSaved.value) {
+			deferredEditorRefresh = true
 		}
 		return true
 	} catch {
@@ -515,17 +526,24 @@ watch([progress, references], () => {
 	stash()
 	rememberCurrentDraft()
 	if (!restoring.value && snapshot() !== lastSaved.value) message.value = '内容尚未保存；自动保存只会缓存到 .cache，点击“保存进展”后才会正式提交。'
+	else if (deferredEditorRefresh && !restoring.value && !saving.value && !importingMedia.value) applySynchronizedProgress()
 }, {deep: true})
+
+async function loadReferenceHistory() {
+	const taskId = props.taskId, request = version
+	const before = appliedRefreshVersion
+	const history = await readTaskHistory(taskId)
+	if (request !== version || taskId !== props.taskId) return false
+	// Sync may have replaced the entire list while the picker was reading.
+	if (appliedRefreshVersion === before) referenceHistory.value = history
+	return true
+}
 
 async function openReferencePicker() {
 	if (saving.value || restoring.value || referenceLoading.value) return
-	const taskId = props.taskId
-	const request = version
 	referenceLoading.value = true
 	try {
-		const history = await readTaskHistory(taskId)
-		if (request !== version || taskId !== props.taskId) return
-		referenceHistory.value = history
+		if (!await loadReferenceHistory()) return
 		selectedReferenceDates.value = []
 		showReferencePicker.value = true
 	} catch {
@@ -543,17 +561,14 @@ function cancelReferencePicker() {
 async function confirmReferences() {
 	if (saving.value || restoring.value || referenceLoading.value || selectedReferenceDates.value.length === 0) return
 	const taskId = props.taskId
-	const request = version
 	const selectedDates = [...selectedReferenceDates.value]
 	referenceLoading.value = true
 	try {
-		const history = await readTaskHistory(taskId)
-		if (request !== version || taskId !== props.taskId) return
-		referenceHistory.value = history
+		if (!await loadReferenceHistory()) return
 		let added = 0
 		for (const sourceDate of selectedDates) {
 			if (references.value.some(item => item.date === sourceDate)) continue
-			const reference = createProgressReference(taskId, sourceDate, date.value, mergedDay(history, sourceDate))
+			const reference = createProgressReference(taskId, sourceDate, date.value, mergedDay(referenceHistory.value, sourceDate))
 			if (reference) {
 				references.value.push(reference)
 				added++
@@ -598,6 +613,8 @@ async function save() {
 			visibleSignature = editorContentSignature(html)
 		}
 	}
+	const historyAtStart = appliedRefreshVersion
+	let verifyHistory = false
 	saving.value = true
 	++historyRefreshVersion
 	try {
@@ -643,9 +660,18 @@ async function save() {
 		mergedIds.value = []
 		mergedTeamIds.value = []
 		lastSaved.value = JSON.stringify([day, editorContentSignature(body), submittedReferences])
-		referenceHistory.value = [...latestHistory.filter(note => note.id !== saved.id), {...saved, comment: originalVersion}]
 		++historyRefreshVersion
 		const dirty = snapshot() !== lastSaved.value
+		const synchronized = appliedRefreshVersion !== historyAtStart
+		if (!synchronized) {
+			referenceHistory.value = [...latestHistory.filter(note => note.id !== saved.id), {...saved, comment: originalVersion}]
+		} else {
+			// An intervening read that saw the new id already includes our write,
+			// possibly with a later correction or archive. Otherwise it could
+			// predate the write or follow a deletion. Resolve that with a fresh read.
+			verifyHistory = !!commentId || !referenceHistory.value.some(note => note.id === saved.id)
+		}
+		deferredEditorRefresh = synchronized && !verifyHistory && dirty
 		if (dirty) {
 			stash()
 			rememberCurrentDraft()
@@ -660,6 +686,7 @@ async function save() {
 			} catch { /* Remove legacy browser drafts. */ }
 		}
 		message.value = dirty ? '提交的进展已正式保存；仍有新修改尚未保存。' : '当天进展已正式保存，可继续修改。'
+		if (synchronized && !verifyHistory && !dirty && !importingMedia.value) applySynchronizedProgress()
 		emit('saved')
 	} catch (cause) {
 		if (current()) message.value = taskSaveFailureMessage(cause)
@@ -671,6 +698,7 @@ async function save() {
 		}
 	} finally {
 		saving.value = false
+		if (verifyHistory && current()) void refreshHistory(true)
 	}
 }
 

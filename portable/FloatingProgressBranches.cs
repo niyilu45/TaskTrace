@@ -287,19 +287,32 @@ internal sealed partial class FloatingWindow {
         });
         return String.Join("",forks.OrderBy(id=>id,StringComparer.Ordinal).Select(id=>id.Length+":"+id));
     }
-    // If one writer reviewed all the branches, compare each side to its
-    // actual common text with that review before combining their changes.
-    static bool MergeReviewedProgress(List<ProgressRevision> heads,List<string> bodies,HashSet<string> sharedBySome,ProgressMergeWork work,int depth) {
-        if(sharedBySome.Count<2)return false;
-        int reviewer=-1;
-        var participants=new List<int>();
-        for(int i=0;i<heads.Count;i++) {
-            var history=work.Parents[heads[i]];
-            if(!history.Overlaps(sharedBySome))continue;
-            participants.Add(i);
-            if(history.IsSupersetOf(sharedBySome))reviewer=i;
+    // A review and either side can each have concurrent edits. Representatives
+    // are safe only when all members of both groups saw every shared parent.
+    static int ProgressReviewGroup(List<ProgressRevision> heads,List<int[]> groups,Dictionary<string,int> counts,ProgressMergeWork work) {
+        if(groups.Count<3)return -1;
+        var first=new Dictionary<string,int>(StringComparer.Ordinal);
+        var links=new int[groups.Count];
+        int required=0;
+        for(int i=0;i<groups.Count;i++) {
+            var seen=new HashSet<string>(StringComparer.Ordinal);
+            foreach(int member in groups[i])foreach(string id in work.Parents[heads[member]]) {
+                int count,other;
+                if(!counts.TryGetValue(id,out count) || count<2 || !seen.Add(id))continue;
+                if(!first.TryGetValue(id,out other)){first[id]=i;continue;}
+                if(other<0 || count!=groups[other].Length+groups[i].Length)return -1;
+                first[id]=-1;
+                links[other]++;
+                links[i]++;
+                required++;
+            }
         }
-        if(reviewer<0 || participants.Count<3 || (ProgressBlocks(bodies[reviewer])??new List<string>()).Count==0)return false;
+        int index=Array.IndexOf(links,required);
+        return index<0 || links.Contains(0)?-1:groups[index][0];
+    }
+    static bool MergeReviewedProgress(List<ProgressRevision> heads,List<string> bodies,List<int[]> groups,int reviewer,ProgressMergeWork work,int depth) {
+        if((ProgressBlocks(bodies[reviewer])??new List<string>()).Count==0)return false;
+        var participants=groups.Select(group=>group[0]).ToArray();
         var alternatives=new List<string>();
         foreach(int i in participants) {
             if(i==reviewer)continue;
@@ -321,23 +334,28 @@ internal sealed partial class FloatingWindow {
         string original=CommonProgressBody(common,work,depth);
         if(work.Aborted || (requireBasis && String.IsNullOrEmpty(original)))return null;
         if(heads.Count>=3 && heads.Any(row=>parents[row].Count!=common.Count)) {
-            var seen=new HashSet<string>(StringComparer.Ordinal);
-            var sharedBySome=new HashSet<string>(StringComparer.Ordinal);
-            bool pairsOnly=true;
-            foreach(var head in heads)foreach(string id in parents[head])
-                if(!common.Contains(id) && !seen.Add(id) && !sharedBySome.Add(id))pairsOnly=false;
-            if(pairsOnly && MergeReviewedProgress(heads,bodies,sharedBySome,work,depth))
-                return MergeBranchBodies(bodies.Where(body=>body!=null),original);
-            if(work.Aborted)return null;
-            var groups=Enumerable.Range(0,heads.Count).GroupBy(i=>ProgressForkKey(parents[heads[i]],sharedBySome,work),StringComparer.Ordinal);
+            var counts=new Dictionary<string,int>(StringComparer.Ordinal);
+            foreach(var head in heads)foreach(string id in parents[head]) {
+                if(common.Contains(id))continue;
+                int count;
+                counts.TryGetValue(id,out count);
+                counts[id]=count+1;
+            }
+            var sharedBySome=new HashSet<string>(counts.Where(pair=>pair.Value>1).Select(pair=>pair.Key),StringComparer.Ordinal);
+            var groups=Enumerable.Range(0,heads.Count)
+                .GroupBy(i=>ProgressForkKey(parents[heads[i]],sharedBySome,work),StringComparer.Ordinal)
+                .Where(group=>group.Key!="").Select(group=>group.ToArray()).ToList();
+            int reviewer=ProgressReviewGroup(heads,groups,counts,work);
             foreach(var group in groups) {
-                if(group.Key=="" || group.Count()<2 || group.Count()==heads.Count)continue;
+                if(group.Length<2 || group.Length==heads.Count)continue;
                 string merged=MergeConnectedProgress(group.Select(i=>heads[i]).ToList(),group.Select(i=>bodies[i]).ToList(),work,depth+1,true);
                 if(work.Aborted)return null;
-                if(merged==null)continue;
-                bodies[group.First()]=merged;
+                if(merged==null){reviewer=-1;continue;}
+                bodies[group[0]]=merged;
                 foreach(int i in group.Skip(1))bodies[i]=null;
             }
+            if(reviewer>=0)MergeReviewedProgress(heads,bodies,groups,reviewer,work,depth);
+            if(work.Aborted)return null;
         }
         return MergeBranchBodies(bodies.Where(body=>body!=null),original);
     }

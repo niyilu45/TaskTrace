@@ -96,6 +96,10 @@ func taskTraceJournalNewChildren(checkpoint *TaskTraceTeamSyncCheckpoint, bindin
 }
 
 func (j *taskTraceTeamSyncJournal) recoverChildren(s *xorm.Session, manifest *TaskTraceTeamManifest, actor, device string, pruned map[string]bool) error {
+	// Adding verified children changes the hash of the recovery baseline.
+	// Never promote a missing or mismatched publication to a trusted one.
+	trusted := len(j.Introduced) != 0 && j.Previous != nil && j.Before.LastSnapshotHash != "" &&
+		taskTraceTeamSnapshotHash(*j.Previous) == j.Before.LastSnapshotHash
 	for _, child := range j.Introduced {
 		node := child.Task.NodeID
 		if _, shared := manifest.Base[node]; !shared || pruned[node] {
@@ -123,10 +127,13 @@ func (j *taskTraceTeamSyncJournal) recoverChildren(s *xorm.Session, manifest *Ta
 			j.Previous.Tasks = append(j.Previous.Tasks, child.Task)
 		}
 	}
+	if trusted {
+		j.Before.LastSnapshotHash = taskTraceTeamSnapshotHash(*j.Previous)
+	}
 	return nil
 }
 
-func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor, device string, pruned map[string]bool, previousOverride ...*TaskTraceTeamSnapshot) (*TaskTraceTeamSyncCheckpoint, *TaskTraceTeamSnapshot, bool, error) {
+func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor, device string, pruned map[string]bool, resolving bool, previousOverride ...*TaskTraceTeamSnapshot) (*TaskTraceTeamSyncCheckpoint, *TaskTraceTeamSnapshot, bool, error) {
 	if !s.IsInTx() {
 		return nil, nil, false, errors.New("team synchronization requires a database transaction")
 	}
@@ -150,6 +157,10 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 				return nil, nil, false, err
 			}
 			if !found || committed.Generation != journal.Generation {
+				// Only a full sync can safely recover an interrupted publication.
+				if resolving {
+					return nil, nil, false, errTaskTraceStaleResolution{}
+				}
 				// Keep personal preferences and a relocated repository path. Only the
 				// synchronization metadata must return to the pre-transaction state.
 				if err := journal.recoverChildren(s, manifest, actor, device, pruned); err != nil {
@@ -171,9 +182,14 @@ func taskTraceTeamBeginSync(s *xorm.Session, binding *TaskTraceTeamBinding, mani
 	}
 	if !recovered {
 		var err error
+		writer := binding.WriterDeviceID
 		previous, err = taskTraceTeamWriterBaseline(binding, manifest, actor, device, committedJournal, previousOverride)
 		if err != nil {
 			return nil, nil, false, err
+		}
+		// A dialog from a copied installation has not reviewed the other writer's edits.
+		if resolving && binding.WriterDeviceID != writer {
+			return nil, nil, false, errTaskTraceStaleResolution{}
 		}
 	}
 	checkpoint := &TaskTraceTeamSyncCheckpoint{ID: id, Generation: uuid.NewString()}

@@ -426,7 +426,7 @@ internal sealed partial class FloatingWindow {
         var tags=new List<string>();
         foreach(var picture in pictures){
             if(picture.Id==0)
-                picture.Id=await UploadEditorFile(id,picture.Bytes,"outstanding-"+Guid.NewGuid().ToString("N")+".png","image/png");
+                picture.Id=await UploadEditorFile(id,picture.Bytes,picture.UploadName(),"image/png");
             if(!retained.Add("/api/v2/tasks/"+id+"/attachments/"+picture.Id))continue;
             tags.Add("<p><img src=\"/api/v1/tasks/"+id+"/attachments/"+picture.Id+"\" alt=\"遗留事项图片\"></p>");
         }
@@ -527,7 +527,7 @@ internal sealed partial class FloatingWindow {
                 // Pasted buffers are immutable. Hash each one once and let removed pictures be collected.
                 var pictureHashes=new System.Runtime.CompilerServices.ConditionalWeakTable<byte[],string>();
                 Func<string> draftSnapshot=delegate{
-                    var images=pictures.Select(picture=>new{picture.Id,digest=picture.Bytes==null?"":pictureHashes.GetValue(picture.Bytes,bytes=>{
+                    var images=pictures.Select(picture=>new{picture.Id,picture.UploadId,digest=picture.Bytes==null?"":pictureHashes.GetValue(picture.Bytes,bytes=>{
                         using(var hash=System.Security.Cryptography.SHA256.Create())return Convert.ToBase64String(hash.ComputeHash(bytes));
                     })}).ToArray();
                     return json.Serialize(new{text=input.Text,note=noteEditor.Html,priority=priority.SelectedIndex,appearance=SelectedAppearance(appearance),pictures=images,remove=removeExistingImages,draft=draftId});
@@ -724,6 +724,9 @@ internal sealed partial class FloatingWindow {
                             string latestHtml=existing==null?originalHtml:existing.Html??"";
                             string body=textChanged?OutstandingTextHtml(input.Text)+OutstandingImagesHtml(latestHtml):latestHtml;
                             if(removeExistingImages)body=OutstandingGalleryTag.Replace(body,"");
+                            // Each editor may have kept the part (text or picture) the other removed.
+                            if(pictures.Count==0 && !HasOutstandingNote(body))
+                                throw new Exception("其他窗口已移除这条事项的文字或图片，合并后正文会为空。输入已保留，请补充文字或图片后再保存。");
                             string uploaded=await UploadOutstandingPictures(id,pictures,body);body+=uploaded;
                             string savedNote=existing==null?originalNoteHtml:existing.NoteHtml??"";
                             if(noteChanged) {

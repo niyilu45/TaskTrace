@@ -100,12 +100,14 @@ type CachedDraft = {progress?: string, references?: ProgressReference[], source?
 const conflict = ref<ProgressBase | null>(null)
 let originalVersion = ''
 let hasCachedDraft = false
+let deferredRefresh = false
 
 function currentDraft() {
 	return {progress: progress.value, references: normalizeProgressReferences(references.value), images: [], source: originalVersion}
 }
 
 function applyBase({selected, version: baseVersion}: ProgressBase, keepInput = false) {
+	deferredRefresh = false
 	originalVersion = baseVersion
 	if (!keepInput) progress.value = selected.html
 	references.value = normalizeProgressReferences(selected.references)
@@ -130,7 +132,10 @@ async function load() {
 	const identity = JSON.stringify([props.taskId, props.date, memberKey.value])
 	// A synchronization refresh may update other members while this editor
 	// contains a draft. Reload pristine editors, but keep an active edit intact.
-	if (identity === loadedIdentity && (saving.value || importingMedia.value || (!restoring.value && !unchanged.value))) return
+	if (identity === loadedIdentity && (saving.value || importingMedia.value || (!restoring.value && !unchanged.value))) {
+		if (!saving.value && !unchanged.value) deferredRefresh = true
+		return
+	}
 	loadedIdentity = identity
 	hasCachedDraft = false
 	const request = ++version
@@ -164,6 +169,12 @@ watch(snapshot, () => {
 			message.value = ''
 			void deleteTaskTraceDraft('progress', props.taskId, cacheDay.value).catch(() => {})
 		} else forgetRememberedTaskTraceDraft('progress', props.taskId, cacheDay.value)
+		// Reverting the last local edit releases the original version. Show
+		// changes that arrived while typing without restoring a stale draft.
+		if (deferredRefresh && unchanged.value && !saving.value && !importingMedia.value) {
+			applyBase(progressBase(props.history, props.date, props.author))
+			message.value = ''
+		}
 	}
 	if (!restoring.value && !unchanged.value) message.value = '内容尚未保存；自动保存只缓存到 .cache，点击保存后才会正式提交。'
 })
@@ -229,6 +240,7 @@ async function save() {
 		pendingCreate = undefined
 		if (!current()) return
 		if (editorContentSignature(progress.value) === visibleSignature) progress.value = body
+		deferredRefresh = false
 		originalVersion = saved.comment || write.comment
 		conflict.value = null
 		loadedId.value = saved.id

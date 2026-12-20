@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -3029,7 +3030,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	pruned := removed.prunedNodes()
 	// A copied installation has no pruned rows at its new writer path yet.
 	publishedWriter := binding.writerDevice(state.DeviceID)
-	checkpoint, previousLocal, recovered, err := taskTraceTeamBeginSync(s, binding, &manifest, actor, state.DeviceID, pruned, previousOverride...)
+	checkpoint, previousLocal, recovered, err := taskTraceTeamBeginSync(s, binding, &manifest, actor, state.DeviceID, pruned, false, previousOverride...)
 	if err != nil {
 		return err
 	}
@@ -4099,8 +4100,12 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
-	reviewed := binding.Conflicts
-	planned, err := taskTraceTeamPlanResolutions(binding, &manifest, u.Username, records, request.Resolutions)
+	// Planning removes selected rows and snapshot construction discovers children
+	// and attachments. Keep the pre-review binding intact for transaction recovery.
+	review := *binding
+	review.NodeTasks = maps.Clone(binding.NodeTasks)
+	review.LocalAttachments = maps.Clone(binding.LocalAttachments)
+	planned, err := taskTraceTeamPlanResolutions(&review, &manifest, u.Username, records, request.Resolutions)
 	if err != nil {
 		return nil, err
 	}
@@ -4108,25 +4113,33 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	if err != nil {
 		return nil, err
 	}
+	if !s.IsInTx() {
+		if err := s.Begin(); err != nil {
+			return nil, err
+		}
+	}
 	if err := db.ReserveWrite(s); err != nil {
 		return nil, fmt.Errorf("reserve local conflict resolution: %w", err)
 	}
-	if binding.ResolutionAcks == nil {
-		binding.ResolutionAcks = map[string]string{}
-	}
-	previous, err := taskTraceTeamReadPublishedView(binding, u.Username, binding.writerDevice(state.DeviceID))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if err := taskTraceCheckWriterBeforeResolve(s, binding, &manifest, u.Username, state.DeviceID, previous); err != nil {
-		return nil, err
-	}
-	before, err := taskTraceTeamBuildSnapshot(s, binding, u.Username, state.DeviceID)
+	before, err := taskTraceTeamBuildSnapshot(s, &review, u.Username, state.DeviceID)
 	if err != nil {
 		return nil, err
 	}
-	if err := taskTraceCheckReviewedVersions(binding, &manifest, reviewed, planned, before, live, records); err != nil {
+	if err := taskTraceCheckReviewedVersions(&review, &manifest, binding.Conflicts, planned, before, live, records); err != nil {
 		return nil, err
+	}
+	removed, err := taskTraceTeamRemovedLocalViews(s, binding)
+	if err != nil {
+		return nil, err
+	}
+	pruned := removed.prunedNodes()
+	checkpoint, previous, _, err := taskTraceTeamBeginSync(s, binding, &manifest, u.Username, state.DeviceID, pruned, true)
+	if err != nil {
+		return nil, err
+	}
+	*binding = review
+	if binding.ResolutionAcks == nil {
+		binding.ResolutionAcks = map[string]string{}
 	}
 	binding.retireResolvedConflicts(records, previous, before, live, &manifest)
 	for _, choice := range request.Resolutions {
@@ -4169,6 +4182,9 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 	}
 	taskTraceTeamReconcileLocalCommentEvents(&snapshot, previous, time.Now().UTC())
 	taskTraceTeamKeepSuspendedDeletes(&snapshot, previous, &manifest, nil)
+	if err := taskTraceJournalNewChildren(checkpoint, binding, snapshot); err != nil {
+		return nil, err
+	}
 	if err := taskTraceTeamWriteResolutions(binding, records); err != nil {
 		return nil, err
 	}
@@ -4204,8 +4220,16 @@ func TaskTraceTeamResolve(s *xorm.Session, a web.Auth, request TaskTraceTeamReso
 		})
 		published.Tasks = taskTraceTeamLatestCommentEventSnapshot(append(views, snapshot), binding, previous).Tasks
 	}
-	taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, changes, published, nil, nil)
+	var journal taskTraceTeamSyncJournal
+	if err := taskTraceTeamReadJSON(taskTraceTeamJournalPath(checkpoint.ID), &journal); err != nil {
+		return nil, err
+	}
+	journal.DeliveredNotices = taskTraceTeamPublishNotices(s, binding, &manifest, state.DeviceID, u.Username, changes, published, nil, nil)
+	journal.Before.PendingNotices = binding.PendingNotices
 	binding.LastSnapshotHash = taskTraceTeamSnapshotHash(snapshot)
+	if err := taskTraceTeamFinishSync(s, checkpoint, binding, snapshot, pruned, &journal); err != nil {
+		return nil, err
+	}
 	if err := taskTraceTeamSaveState(state); err != nil {
 		return nil, err
 	}

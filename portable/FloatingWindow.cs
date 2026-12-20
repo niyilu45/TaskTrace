@@ -723,7 +723,14 @@ internal sealed partial class FloatingWindow : Form {
         try { await Api("POST", "/projects/" + project.Id + "/tasks", new { title = entry.Text.Trim(), priority = ApiPriority(entryPriority.SelectedIndex) }); search.Clear(); page = 1; await LoadTasks(); HideNewTaskEditor(); created=true; }
         catch(Exception e) { Error(e); } finally { SetBusy(false); if(addRow.Visible)entry.Focus();else if(created)taskSurface.Focus(); }
     }
-    sealed class PastedImage { public byte[] Bytes; public long Id; }
+    sealed class PastedImage {
+        public byte[] Bytes;
+        public long Id;
+        // The upload may commit before a timeout. Keep its replay identity
+        // with the draft even when the server attachment ID is still unknown.
+        public Guid UploadId=Guid.NewGuid();
+        internal string UploadName(){return "tasktrace-progress-"+UploadId.ToString("N")+".png";}
+    }
     const string LocalProgressMarkerPrefix = "local-progress-";
     async Task<long> SaveProgressComment(long taskId,long commentId,string note,bool replayable=false,string version=null,PendingProgressWrite write=null) {
         string method=commentId==0?"POST":"PUT",path="/tasks/"+taskId+"/comments"+(commentId==0?"":"/"+commentId);
@@ -777,7 +784,7 @@ internal sealed partial class FloatingWindow : Form {
         if(!string.IsNullOrWhiteSpace(nextStep)) note += "<p><strong>遗留问题 / 下一步</strong></p><p>" + WebUtility.HtmlEncode(nextStep.Trim()).Replace("\r\n", "<br>").Replace("\n", "<br>") + "</p>";
         if(pictures != null) foreach(var picture in pictures) {
             if(picture.Id == 0)
-                picture.Id=await UploadEditorFile(id,picture.Bytes,"tasktrace-progress-"+Guid.NewGuid().ToString("N")+".png","image/png");
+                picture.Id=await UploadEditorFile(id,picture.Bytes,picture.UploadName(),"image/png");
             note += "<p><img src=\"/api/v1/tasks/" + id + "/attachments/" + picture.Id + "\" alt=\"进展图片\"></p>";
         }
         note += SerializeProgressReferences(references);

@@ -866,6 +866,132 @@ describe('daily progress editor isolation', () => {
 		expect(undoBlockReason.value).toBe('')
 	})
 
+	it.each(['current', 'alice'])('applies a deferred sync when %s undoes the last local edit', async author => {
+		const original = {id: 10, comment: '<h3>每日进展 · ' + day + '</h3><p>original</p>' + serializeTeamCommentMarker({id: 'original', author})}
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([original])
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>(author === 'current' ? '.daily-progress__editor textarea' : '.member-progress-editor textarea')
+		await editor.setValue('<p>typing</p>')
+		vi.mocked(readTaskHistory).mockResolvedValue([{...original, comment: original.comment.replace('<p>original</p>', '<p>corrected</p>')}])
+		expect(await controls().refreshHistory()).toBe(true)
+		await flushPromises()
+		expect(editor.element.value).toBe('<p>typing</p>')
+		await editor.setValue('<p>original</p>')
+		await flushPromises()
+		expect(editor.element.value).toBe('<p>corrected</p>')
+		expect(undoBlockReason.value).toBe('')
+		expect(taskCommentsCreate).not.toHaveBeenCalled()
+	})
+
+	async function startDelayedSave() {
+		useTasktraceTeamStore().status.bindings = [{root_task_id: 81, task_ids: [], owner: 'current', members: ['alice']}]
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
+		vi.mocked(sharedOutstanding).mockReturnValue({id: 1, items: []})
+		let finish!: (result: never) => void
+		vi.mocked(taskCommentsCreate).mockReset().mockImplementationOnce(() => new Promise<never>(resolve => {finish = resolve}))
+		await openDay()
+		const editor = wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea')
+		await editor.setValue('<p>submitted</p>')
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await flushPromises()
+		const saved = {id: 99, comment: vi.mocked(taskCommentsCreate).mock.calls[0][0].body!.comment!}
+		return {editor, saved, finish: () => finish({data: saved} as never)}
+	}
+
+	it.each(['edit', 'deletion'])('preserves a synchronized member %s when an earlier save returns', async change => {
+		const {editor, finish} = await startDelayedSave()
+		const rows = change === 'edit' ? [{...member, comment: member.comment.replace('member text', 'remote correction')}] : []
+		vi.mocked(readTaskHistory).mockResolvedValueOnce(rows).mockRejectedValue(new Error('temporarily offline'))
+		const memberText = () => wrapper.findAll<HTMLTextAreaElement>('.member-progress-editor textarea')[0]?.element.value
+		expect(await controls().refreshHistory()).toBe(true)
+		await flushPromises()
+		const expected = change === 'edit' ? '<p>remote correction</p>' : undefined
+		expect(memberText()).toBe(expected)
+		finish()
+		await flushPromises()
+		expect(memberText()).toBe(expected)
+		expect(editor.element.value).toBe('<p>submitted</p>')
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+	})
+
+	it.each(['correction', 'archive', 'deletion'])('honors a remote %s of the new row before the save response arrives', async change => {
+		const {editor, saved, finish} = await startDelayedSave()
+		const rows = change === 'deletion' ? [] : [{...saved, comment: saved.comment.replace('submitted', 'corrected'), progress_archived: change === 'archive'}]
+		vi.mocked(readTaskHistory).mockResolvedValue(rows)
+		expect(await controls().refreshHistory()).toBe(true)
+		finish()
+		await flushPromises()
+		expect(editor.element.value).toBe(change === 'correction' ? '<p>corrected</p>' : '')
+		expect(wrapper.getComponent(ProgressDatePicker).props('markedDates')).toEqual(change === 'correction' ? [day] : [])
+		expect(undoBlockReason.value).toBe('')
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+	})
+
+	it('keeps later typing based on the submitted version until the synchronized correction is reviewed', async () => {
+		const {editor, saved, finish} = await startDelayedSave()
+		vi.mocked(readTaskHistory).mockResolvedValue([{...saved, comment: saved.comment.replace('submitted', 'remote correction')}])
+		await controls().refreshHistory()
+		await editor.setValue('<p>still typing</p>')
+		finish()
+		await flushPromises()
+		expect(editor.element.value).toBe('<p>still typing</p>')
+		expect(undoBlockReason.value).toContain('每日进展')
+		await wrapper.get('.daily-progress__heading-row button').trigger('click')
+		await flushPromises()
+		expect(wrapper.get('details.progress-reference').text()).toContain('remote correction')
+		expect(taskCommentsCreate).toHaveBeenCalledOnce()
+	})
+
+	it('reconciles a read that preceded the commit without replacing newer typing', async () => {
+		const {editor, saved, finish} = await startDelayedSave()
+		expect(await controls().refreshHistory()).toBe(true)
+		let release!: () => void
+		vi.mocked(readTaskHistory).mockImplementationOnce(() => new Promise(resolve => {release = () => resolve([saved])}))
+		finish()
+		await flushPromises()
+		expect(readTaskHistory).toHaveBeenLastCalledWith(81, {fresh: true})
+		await editor.setValue('<p>typed during verification</p>')
+		release()
+		await flushPromises()
+		expect(wrapper.find('.member-progress-editor').exists()).toBe(false)
+		expect(wrapper.getComponent(ProgressDatePicker).props('markedDates')).toEqual([day])
+		expect(editor.element.value).toBe('<p>typed during verification</p>')
+		expect(undoBlockReason.value).toContain('每日进展')
+	})
+
+	it.each(['task', 'day'])('ignores delayed save verification after switching %s', async target => {
+		const {saved, finish} = await startDelayedSave()
+		await controls().refreshHistory()
+		let release!: () => void
+		vi.mocked(readTaskHistory).mockImplementationOnce(() => new Promise(resolve => {release = () => resolve([member, saved])})).mockResolvedValue([])
+		finish()
+		await flushPromises()
+		expect(release).toBeDefined()
+		if (target === 'task') await wrapper.setProps({taskId: 82})
+		else expect(await controls().switchDate('2026-12-02')).toBe(true)
+		await flushPromises()
+		release()
+		await flushPromises()
+		expect(wrapper.getComponent(ProgressDatePicker).props('markedDates')).toEqual([])
+		expect(wrapper.find('.member-progress-editor').exists()).toBe(false)
+		expect(wrapper.get<HTMLTextAreaElement>('.daily-progress__editor textarea').element.value).toBe('')
+	})
+
+	it('does not reopen an archived member revision when an old reference picker request completes', async () => {
+		const earlier = {...member, id: 5, comment: member.comment.replace(day, '2026-11-30')}
+		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member, earlier])
+		await openDay()
+		let release!: () => void
+		vi.mocked(readTaskHistory).mockImplementationOnce(() => new Promise(resolve => {release = () => resolve([member, earlier])})).mockResolvedValue([earlier])
+		await wrapper.get('.reference-picker button').trigger('click')
+		await controls().refreshHistory()
+		await flushPromises()
+		expect(wrapper.find('.member-progress-editor').exists()).toBe(false)
+		release()
+		await flushPromises()
+		expect(wrapper.find('.member-progress-editor').exists()).toBe(false)
+	})
+
 	it('ignores an old refresh arriving after a new date has loaded', async () => {
 		vi.mocked(readTaskHistory).mockReset().mockResolvedValue([member])
 		await openDay()

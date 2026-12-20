@@ -556,10 +556,14 @@ async function storedImage(source: string): Promise<ImageDraft> {
 	return {attachmentId, source, preview}
 }
 
+function itemDraftBase(item: OutstandingItem, state = outstandingItemState(item)): DraftBase {
+	return {text: state.text, note: item.note || '', imageKeys: state.imageKeys, priority: item.priority ?? TASKTRACE_DEFAULT_PRIORITY}
+}
+
 async function draftFromItem(item: OutstandingItem): Promise<Draft> {
 	const state = outstandingItemState(item)
 	const images = await Promise.all(state.imageSources.map(storedImage))
-	const result = {text: state.text, note: item.note || '', images, itemId: item.id, priority: item.priority ?? TASKTRACE_DEFAULT_PRIORITY, original: '', base: {text: state.text, note: item.note || '', imageKeys: state.imageKeys, priority: item.priority ?? TASKTRACE_DEFAULT_PRIORITY}}
+	const result = {text: state.text, note: item.note || '', images, itemId: item.id, priority: item.priority ?? TASKTRACE_DEFAULT_PRIORITY, original: '', base: itemDraftBase(item, state)}
 	result.original = draftSignature(result)
 	return result
 }
@@ -682,10 +686,10 @@ function sameValues(left: string[], right: string[]) {
 // may no longer have an anchor in the original (e.g. rename the only line
 // while a peer appends an image). Accept only that same draft and receipt.
 const pendingNotes = new WeakMap<Draft, {base: string, mine: string, result: string}>()
-function mergeDraftNote(value: Draft, mine: string, live: string) {
+function mergeDraftNote(value: Draft, mine: string, live: string, base = value.base.note) {
 	const previous = pendingNotes.get(value)
-	if (previous && previous.base === value.base.note && previous.mine === mine && previous.result === live) return live
-	return mergeOutstandingNote(value.base.note, mine, live)
+	if (previous && previous.base === base && previous.mine === mine && previous.result === live) return live
+	return mergeOutstandingNote(base, mine, live)
 }
 
 // Advance only untouched or already-converged fields. A disputed edit must
@@ -1049,6 +1053,48 @@ function onlyPriorityChanged(value: Draft) {
 	return JSON.stringify(original) === JSON.stringify(current)
 }
 
+function mergeItemEdit(current: OutstandingItem, value: Draft, savedNote: string, images: string[], pending?: OutstandingItem) {
+	const base = pending ? itemDraftBase(pending) : value.base
+	const latest = outstandingItemState(current)
+	const textChanged = (pending ? value.text.trim() : value.text) !== base.text
+	const noteChanged = editorContentSignature(savedNote) !== editorContentSignature(base.note)
+	const priorityChanged = value.priority !== base.priority
+	const currentPriority = current.priority ?? TASKTRACE_DEFAULT_PRIORITY
+	if (textChanged && latest.text !== base.text && latest.text !== value.text) throw new Error('Outstanding edit conflict')
+	if (priorityChanged && currentPriority !== base.priority && currentPriority !== value.priority) throw new Error('Outstanding edit conflict')
+
+	const desiredKeys = images.map(attachmentImageKey)
+	const imagesChanged = !sameValues(desiredKeys, base.imageKeys)
+	// A matching ID alone is not a receipt. Previously submitted content
+	// must still be present unless this retry explicitly changes that field.
+	if (pending && ((!textChanged && base.text && latest.text !== base.text) ||
+		(!noteChanged && base.note && editorContentSignature(current.note || '') !== editorContentSignature(base.note)) ||
+		(!imagesChanged && base.imageKeys.some((key, i) => latest.imageKeys[i] !== key)))) {
+		throw new Error('Outstanding edit conflict')
+	}
+	let mergedImages = imagesChanged ? images : latest.imageSources
+	if (imagesChanged && !sameValues(latest.imageKeys, base.imageKeys) && !sameValues(latest.imageKeys, desiredKeys)) {
+		const merged = mergeOutstandingPictures(base.imageKeys, images, latest.imageSources, attachmentImageKey)
+		if (!merged) throw new Error('Outstanding edit conflict')
+		mergedImages = merged
+	}
+	// Both edits can be valid on their own and still leave a blank row when
+	// one editor removed the title and the other removed the last picture.
+	const text = textChanged ? value.text : latest.text
+	if (!text.trim() && !mergedImages.length) throw new Error('Outstanding empty conflict')
+	const html = textChanged ? textHtml(text) + mergedImages.map(imageHtml).join('')
+		: imagesChanged ? editOutstandingImages(current.html, mergedImages) : current.html
+
+	let note = current.note || ''
+	if (noteChanged) {
+		const merged = mergeDraftNote(value, savedNote, note, base.note)
+		if (merged === undefined) throw new Error('Outstanding edit conflict')
+		if (merged !== savedNote && merged !== note) pendingNotes.set(value, {base: base.note, mine: savedNote, result: merged})
+		note = merged
+	}
+	return {...current, html, note, priority: priorityChanged ? value.priority : currentPriority}
+}
+
 const pendingAdds = new WeakMap<Draft, OutstandingItem>()
 
 async function save() {
@@ -1082,50 +1128,24 @@ async function save() {
 		const noteChanged = !targetId || editorContentSignature(savedDraft.note) !== editorContentSignature(savedDraft.base.note)
 		const savedNote = noteChanged ? await persistProgressImages(savedDraft.note, taskId, html => { savedDraft.note = html }) : savedDraft.note
 		for (const picture of savedDraft.images) await persistOutstandingImage(taskId, picture)
-		const result = await changeOutstanding(taskId, existing => {
-			const current = targetId ? existing.find(item => item.id === targetId) : undefined
+		const images = savedDraft.images.map(picture => picture.source || (picture.attachmentId ? `/api/v1/tasks/${taskId}/attachments/${picture.attachmentId}` : picture.preview))
+		const result = await changeOutstanding(taskId, (existing, pendingWrite) => {
+			const current = existing.find(item => item.id === (targetId || savedDraft.itemId))
 			if (targetId && !current) throw new Error('Outstanding item no longer exists')
-			const images = savedDraft.images.map(picture => picture.source || (picture.attachmentId ? `/api/v1/tasks/${taskId}/attachments/${picture.attachmentId}` : picture.preview))
-			let note = savedNote
-			let priority = savedDraft.priority
-			let mergedImages = images
-			if (current) {
-				const latest = outstandingItemState(current)
-				const desiredImageKeys = images.map(attachmentImageKey)
-				const textChanged = savedDraft.text !== savedDraft.base.text
-				const imagesChanged = !sameValues(desiredImageKeys, savedDraft.base.imageKeys)
-				const priorityChanged = savedDraft.priority !== savedDraft.base.priority
-				if (textChanged && latest.text !== savedDraft.base.text && latest.text !== savedDraft.text) throw new Error('Outstanding edit conflict')
-				if (noteChanged) {
-					const merged = mergeDraftNote(savedDraft, savedNote, current.note || '')
-					if (merged === undefined) throw new Error('Outstanding edit conflict')
-					note = merged
-				}
-				if (imagesChanged && !sameValues(latest.imageKeys, savedDraft.base.imageKeys) && !sameValues(latest.imageKeys, desiredImageKeys)) {
-					const merged = mergeOutstandingPictures(savedDraft.base.imageKeys, images, latest.imageSources, attachmentImageKey)
-					if (!merged) throw new Error('Outstanding edit conflict')
-					mergedImages = merged
-				}
-				if (priorityChanged && (current.priority ?? TASKTRACE_DEFAULT_PRIORITY) !== savedDraft.base.priority && (current.priority ?? TASKTRACE_DEFAULT_PRIORITY) !== savedDraft.priority) throw new Error('Outstanding edit conflict')
-				if (!noteChanged) note = current.note || ''
-				else if (note !== savedNote && note !== current.note) pendingNotes.set(savedDraft, {base: savedDraft.base.note, mine: savedNote, result: note})
-				if (!priorityChanged) priority = current.priority ?? TASKTRACE_DEFAULT_PRIORITY
-				if (!textChanged) {
-					const html = imagesChanged ? editOutstandingImages(current.html, mergedImages) : current.html
-					return existing.map(item => item.id === targetId ? {...item, html, note, priority} : item)
-				}
-				if (!imagesChanged) mergedImages = latest.imageSources
+			// After a lost create reply the row may already have been edited.
+			// Rebase just the changes since that submission. An unrelated cached
+			// draft with the same ID still requires an exact match.
+			const pending = targetId ? undefined : pendingAdds.get(savedDraft) ?? (pendingWrite ? submittedAdd : undefined)
+			if (!current || (!targetId && !pending)) {
+				const html = textHtml(savedDraft.text) + images.map(imageHtml).join('')
+				const added = {id: savedDraft.itemId, html, note: savedNote, done: false, priority: savedDraft.priority}
+				if (current && matchesOutstandingAppend(current, added)) return existing
+				if (current) throw new Error('Outstanding edit conflict')
+				submittedAdd = added
+				return [...existing, added]
 			}
-			const html = `${textHtml(savedDraft.text)}${mergedImages.map(imageHtml).join('')}`
-			if (current) return existing.map(item => item.id === targetId ? {...item, html, note, priority} : item)
-			const added = {id: savedDraft.itemId, html, note, done: false, priority: savedDraft.priority}
-			const previous = existing.find(item => item.id === added.id)
-			if (previous && matchesOutstandingAppend(previous, added)) return existing
-			// Replace only fields owned by the exact draft that timed out.
-			const pending = pendingAdds.get(savedDraft)
-			if (previous && (!pending || !matchesOutstandingAppend(previous, pending))) throw new Error('Outstanding edit conflict')
-			submittedAdd = added
-			return previous ? existing.map(item => item === previous ? {...item, html, note, priority} : item) : [...existing, added]
+			const edited = mergeItemEdit(current, savedDraft, savedNote, images, pending)
+			return existing.map(item => item === current ? edited : item)
 		})
 		// The content write already includes the local priority. A second
 		// preference request could race team sync and report a saved item as failed.
@@ -1144,6 +1164,10 @@ async function save() {
 		if (code === 5033 || code === 4036) {
 			const retained = savedDraft.images.length || countProgressImages(savedDraft.note) ? '输入和图片已保留。' : '输入已保留。'
 			error.value = (detail || '无法确认此遗留事项的写权限。') + ' ' + retained
+			return
+		}
+		if (cause instanceof Error && cause.message === 'Outstanding empty conflict') {
+			error.value = '其他窗口已移除这条事项的文字或图片，合并后正文会为空。输入已保留，请补充文字或图片后再保存。'
 			return
 		}
 		error.value = status === 403

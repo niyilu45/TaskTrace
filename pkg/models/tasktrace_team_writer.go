@@ -23,7 +23,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"xorm.io/xorm"
 )
 
 // The original device ID remains the key for local checkpoints and deterministic
@@ -119,20 +118,4 @@ func taskTraceTeamWriterBaseline(binding *TaskTraceTeamBinding, manifest *TaskTr
 		previous.DeviceID = binding.WriterDeviceID
 	}
 	return previous, nil
-}
-
-// A stale conflict dialog cannot safely replace an independently updated
-// snapshot. Let the regular sync fork the writer before reviewing it again.
-func taskTraceCheckWriterBeforeResolve(s *xorm.Session, binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, actor, device string, previous *TaskTraceTeamSnapshot) error {
-	if previous == nil || binding.LastSnapshotHash == "" || taskTraceTeamSnapshotHash(*previous) == binding.LastSnapshotHash {
-		return nil
-	}
-	journal, err := taskTraceReconnectJournal(s, binding, actor, device)
-	if err != nil {
-		return err
-	}
-	if taskTraceWriterDiverged(binding, manifest, actor, device, journal, previous) {
-		return errTaskTraceStaleResolution{}
-	}
-	return nil
 }

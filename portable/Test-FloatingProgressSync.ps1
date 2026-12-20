@@ -265,6 +265,35 @@ internal sealed partial class FloatingWindow {
         }
         Console.WriteLine("PASS repeated daily progress rounds, concurrent first saves, offline subgroup, live references and primary digest.");
     }
+    static void TestGroupedProgressReview(string day) {
+        Func<string,string> body=s=>"<p>"+s.Replace(" ","</p><p>")+"</p>";
+        foreach(var c in new[]{
+            new[]{"A2 B1","A1 B2 C0 D0 E0","L,R,base","A2 B2 C1 D1 E0"},
+            new[]{"A0 B1","A1 B0 C0 D0 E0","L,R,base","A0 B0 C1 D1 E0"},
+            new[]{"B1","A1 B2 C0 D0 E0","L,R,base","B2 C1 D1 E0"},
+            new[]{"A2 B1","A1 B0 C0 D0 E1","L,base","A2 B1 C1 D1 E1"},
+            new[]{"A2 B1","A3 B1 C0 D0 E0","L,R,base","A2 A3 B1 C1 D1 E0"}
+        }) {
+            var notes=new List<Dictionary<string,object>> {
+                ProgressTestEdit(day,1,"base","",body("A0 B0 C0 D0 E0")),
+                ProgressTestEdit(day,2,"L","base",body("A1 B0 C0 D0 E0")),
+                ProgressTestEdit(day,3,"R","base",body("A0 B1 C0 D0 E0")),
+                ProgressTestEdit(day,4,"review","L,R,base",body(c[0]+" C0 D0 E0")),
+                ProgressTestEdit(day,5,"sideL","L,base",body("A1 B0 C1 D0 E0")),
+                ProgressTestEdit(day,6,"sideR","R,base",body("A0 B1 C0 D1 E0")),
+                ProgressTestEdit(day,7,"second",c[2],body(c[1]))
+            };
+            Func<string> display=()=>ProgressBody((string)DailyHistory(notes).Single()["comment"]);
+            if(display()!=body(c[3]))throw new Exception("Grouped edits expected "+c[3]+", got "+display());
+            notes.Reverse();
+            const string parents="review,sideL,sideR,second,L,R,base";
+            notes.Add(ProgressTestEdit(day,8,"later",parents,body(c[3].Replace("C1","C2"))));
+            notes.Add(ProgressTestEdit(day,9,"last",parents,body(c[3].Replace("D1","D2"))));
+            if(display()!=body(c[3].Replace("C1 D1","C2 D2")))throw new Exception("Grouped history changed: "+display());
+        }
+        Console.WriteLine("PASS grouped edits on both sides of a daily review and the next save.");
+    }
+
     static void TestOverlappingProgressReview(string day) {
         const string start="<p>A0</p><p>B0</p><p>C0</p><p>D0</p><p>E0</p>";
         foreach(string review in new[]{"<p>A2</p><p>B2</p>","<p>A0</p><p>B0</p>","<p>B2</p>"}) {
@@ -434,6 +463,7 @@ internal sealed partial class FloatingWindow {
         TestRepeatedProgressRounds(day);
         TestStaggeredProgressReview(day);
         TestOverlappingProgressReview(day);
+        TestGroupedProgressReview(day);
         TestProgressConnections(day);
         TestProgressAncestryBounds(day);
         TestQuotedRecordIdentity();

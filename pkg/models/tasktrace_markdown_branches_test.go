@@ -271,6 +271,36 @@ func TestTaskTraceDailyRepeatedMergeRounds(t *testing.T) {
 	}
 }
 
+func TestTaskTraceDailyReviewGroupSafety(t *testing.T) {
+	groups := map[string][]string{"l": {"l"}, "r": {"r"}, "both": {"both", "other"}}
+	history := map[string]map[string]bool{
+		"l":     {"left": true, "base": true},
+		"r":     {"right": true, "base": true},
+		"both":  {"left": true, "right": true, "base": true, "private": true},
+		"other": {"left": true, "right": true, "base": true, "private": true},
+	}
+	hub := func() string {
+		counts := map[string]int{}
+		for _, row := range history {
+			for parent := range row {
+				counts[parent]++
+			}
+		}
+		return taskTraceDailyReviewHub(groups, history, counts, len(history))
+	}
+	require.Equal(t, "both", hub())
+	// A later edit shared by just one reviewer and one other writer
+	// makes that reviewer's ancestry unsafe to represent the whole group.
+	history["both"]["later"] = true
+	history["l"]["later"] = true
+	require.Empty(t, hub())
+	history["other"]["later"] = true
+	require.Equal(t, "both", hub())
+	history["r"]["ambiguous"] = true
+	history["l"]["ambiguous"] = true
+	require.Empty(t, hub())
+}
+
 func TestTaskTraceDailyStaggeredReview(t *testing.T) {
 	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
 	paragraphs := func(words string) string { return "<p>" + strings.ReplaceAll(words, " ", "</p><p>") + "</p>" }
@@ -339,6 +369,32 @@ func TestTaskTraceDailyStaggeredReview(t *testing.T) {
 			check(t, history, strings.TrimSpace(tc.want+" C1 D1 E1"))
 		})
 	}
+	for _, tc := range []struct{ name, review, other, parents, want string }{
+		{"two reviewers", "A2 B1", "A1 B2 C0 D0 E0", "l,r,base", "A2 B2 C1 D1 E0"},
+		{"two reversions", "A0 B1", "A1 B0 C0 D0 E0", "l,r,base", "A0 B0 C1 D1 E0"},
+		{"reviewer removed a paragraph", "B1", "A1 B2 C0 D0 E0", "l,r,base", "B2 C1 D1 E0"},
+		{"two left writers", "A2 B1", "A1 B0 C0 D0 E1", "l,base", "A2 B1 C1 D1 E1"},
+		{"reviewers disagree", "A2 B1", "A3 B1 C0 D0 E0", "l,r,base", "A2 A3 B1 C1 D1 E0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			history := []*TaskComment{
+				note(1, "base", "", "A0 B0 C0 D0 E0"),
+				note(2, "l", "base", "A1 B0 C0 D0 E0"),
+				note(3, "r", "base", "A0 B1 C0 D0 E0"),
+				note(4, "review", "l,r,base", tc.review+" C0 D0 E0"),
+				note(5, "left", "l,base", "A1 B0 C1 D0 E0"),
+				note(6, "right", "r,base", "A0 B1 C0 D1 E0"),
+				note(7, "second", tc.parents, tc.other),
+			}
+			check(t, history, tc.want)
+			const parents = "review,left,right,second,l,r,base"
+			history = append(history,
+				note(8, "later", parents, strings.Replace(tc.want, "C1", "C2", 1)),
+				note(9, "last", parents, strings.Replace(tc.want, "D1", "D2", 1)))
+			check(t, history, strings.Replace(tc.want, "C1 D1", "C2 D2", 1))
+		})
+	}
+
 	t.Run("crossed partial history", func(t *testing.T) {
 		// The missing comparison with l invalidates the entire special case.
 		check(t, []*TaskComment{
