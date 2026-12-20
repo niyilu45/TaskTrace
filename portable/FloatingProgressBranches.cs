@@ -571,6 +571,55 @@ internal sealed partial class FloatingWindow {
         }
         return null;
     }
+    // A writer can add a line while another edits an earlier caption.
+    // Use the same unique paragraph anchors as the outstanding editor.
+    static string MergeIndependentLines(string original,List<List<string>> choices) {
+        if(!CompleteProgressParagraph(original) || choices.Any(group=>group.Count!=1))return null;
+        var opening=ProgressTags.Match(original);
+        if(!opening.Success)return null;
+        string separator=null;
+        var positions=new Dictionary<string,int>(StringComparer.Ordinal);
+        var photos=new Dictionary<string,int>(StringComparer.Ordinal);
+        List<string> keys=null;
+        string[] source=null,merged=null;
+        foreach(var block in new[]{original}.Concat(choices.Select(group=>group[0]))) {
+            var parts=ProgressLineSlots(block,opening.Value,new Dictionary<string,int>(StringComparer.Ordinal));
+            if(parts==null)return null;
+            var lines=new List<string>();
+            int from=0;
+            for(int i=1;i<parts.Count;i+=2) {
+                if(!parts[i].StartsWith("<",StringComparison.Ordinal))continue;
+                if(separator!=null && separator!=parts[i])return null;
+                separator=parts[i];
+                lines.Add("<p>"+String.Concat(parts.GetRange(from,i-from))+"</p>");
+                from=i+1;
+            }
+            lines.Add("<p>"+String.Concat(parts.GetRange(from,parts.Count-from))+"</p>");
+            if(keys==null)keys=lines.Select(OutstandingBlockKey).ToList();
+            var slots=AlignOutstandingParagraphs(keys,lines,positions);
+            if(slots==null)return null;
+            if(source==null){source=slots;merged=(string[])source.Clone();}
+            for(int i=0;i<slots.Length;i++) {
+                foreach(Match image in ProgressTags.Matches(slots[i])) {
+                    if(!Regex.IsMatch(image.Value,@"^<img\b",RegexOptions.IgnoreCase))continue;
+                    string key=BranchImageKey(image.Value);
+                    int prior;
+                    if(photos.TryGetValue(key,out prior) && prior!=i)return null;
+                    photos[key]=i;
+                }
+                if(slots[i]==source[i] || slots[i]==merged[i])continue;
+                if(merged[i]!=source[i])return null;
+                merged[i]=slots[i];
+            }
+        }
+        if(separator==null)return null;
+        string output=String.Concat(merged);
+        if(output.Length<=7)return null;
+        string content=output.Substring(3,output.Length-7).Replace("</p><p>",separator);
+        if(!content.Contains("<img") && String.IsNullOrWhiteSpace(WebUtility.HtmlDecode(content.Replace(separator,""))))return null;
+        return opening.Value+content+original.Substring(original.Length-4);
+    }
+
     static string CompetingProgressEdits(List<string> original,List<List<string>> groups,List<ProgressEdit> edits,int start,int end) {
         var choices=new List<List<string>>();
         var seen=new HashSet<string>(StringComparer.Ordinal);
@@ -586,15 +635,66 @@ internal sealed partial class FloatingWindow {
             if(seen.Add(String.Join("",blocks)))choices.Add(blocks);
         }
         if(end==start+1) {
-            string combined=MergeProgressEdgeImages(original[start],choices)??MergeProgressLines(original[start],choices);
+            string combined=MergeProgressEdgeImages(original[start],choices)??MergeProgressLines(original[start],choices)??MergeIndependentLines(original[start],choices);
             if(combined!=null)return combined;
         }
         return JoinProgressAlternatives(choices);
+    }
+    static bool AnchorProgressParagraph(string block) {
+        return CompleteProgressParagraph(block) && !String.IsNullOrWhiteSpace(WebUtility.HtmlDecode(ProgressTags.Replace(block,"")));
+    }
+    // If the end of a replacement also occurs as an independent insertion
+    // at that exact gap, keep it once. Empty and pre-existing rows are not anchors.
+    static List<ProgressEdit> AlignProgressInsertions(List<string> original,List<List<string>> groups,List<ProgressEdit> edits) {
+        var gaps=new Dictionary<int,List<string>>();
+        var known=new HashSet<string>(original,StringComparer.Ordinal);
+        var split=new List<ProgressEdit>();
+        foreach(var edit in edits) {
+            var group=groups[edit.Order];
+            if(edit.End-edit.Start==1 && edit.Length>=3) {
+                string anchor=original[edit.Start];
+                int at=group.IndexOf(anchor,edit.Offset,edit.Length),tail=edit.Offset+edit.Length;
+                if(at>edit.Offset && at+1<tail && group.LastIndexOf(anchor,tail-1,edit.Length)==at && AnchorProgressParagraph(anchor)) {
+                    split.Add(new ProgressEdit{Start=edit.Start,End=edit.Start,Order=edit.Order,Offset=edit.Offset,Length=at-edit.Offset});
+                    split.Add(new ProgressEdit{Start=edit.End,End=edit.End,Order=edit.Order,Offset=at+1,Length=tail-at-1});
+                    continue;
+                }
+            }
+            split.Add(edit);
+        }
+        if(!split.Any(e=>e.Start!=e.End && e.Length>e.End-e.Start))return split;
+        foreach(var edit in split.Where(e=>e.Start==e.End)) {
+            var items=groups[edit.Order].GetRange(edit.Offset,edit.Length);
+            List<string> old;
+            if((gaps.TryGetValue(edit.Start,out old) && !old.SequenceEqual(items)) ||
+                items.Any(item=>known.Contains(item) || !AnchorProgressParagraph(item)))items.Clear();
+            gaps[edit.Start]=items;
+        }
+        var aligned=new List<ProgressEdit>();
+        foreach(var edit in split) {
+            int room=edit.Length-(edit.End-edit.Start);
+            if(edit.Start==edit.End || room<=0){aligned.Add(edit);continue;}
+            List<string> prefix,suffix;
+            var blocks=groups[edit.Order];
+            int head=edit.Offset,tail=edit.Offset+edit.Length;
+            int left=gaps.TryGetValue(edit.Start,out prefix) && prefix.Count<=room &&
+                blocks.GetRange(head,prefix.Count).SequenceEqual(prefix)?prefix.Count:0;
+            int right=gaps.TryGetValue(edit.End,out suffix) && suffix.Count<=room &&
+                blocks.GetRange(tail-suffix.Count,suffix.Count).SequenceEqual(suffix)?suffix.Count:0;
+            if(left+right>room){aligned.Add(edit);continue;}
+            if(left>0)aligned.Add(new ProgressEdit{Start=edit.Start,End=edit.Start,Order=edit.Order,Offset=head,Length=left});
+            edit.Offset+=left;
+            edit.Length-=left+right;
+            aligned.Add(edit);
+            if(right>0)aligned.Add(new ProgressEdit{Start=edit.End,End=edit.End,Order=edit.Order,Offset=tail-right,Length=right});
+        }
+        return aligned;
     }
     static string MergeProgressEdits(List<string> original,List<List<string>> groups) {
         if(original==null || original.Count==0)return JoinProgressAlternatives(groups);
         var changes=new List<ProgressEdit>();
         for(int i=0;i<groups.Count;i++)SplitProgressEdits(original,groups[i],i,changes);
+        changes=AlignProgressInsertions(original,groups,changes);
         changes=AlignProgressEdits(original,groups,changes).OrderBy(edit=>edit.Start).ThenBy(edit=>edit.End).ToList();
         var result=new List<string>();
         int cursor=0;

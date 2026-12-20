@@ -51,6 +51,36 @@ describe('independent outstanding note edits', () => {
 		expect(mergeOutstandingNote(base, mine, live)).toBeUndefined()
 	})
 
+	it.each([
+		['A<br>B', 'X<br>B', 'A<br>B<br>C', 'X<br>B<br>C'],
+		['A<br>B', 'A<br>X<br>B', 'A<br>Y', 'A<br>X<br>Y'],
+		['A<br>B<br>C', 'A<br>C', 'X<br>B<br>C', 'X<br>C'],
+		['A<br>B', 'A<br>' + image(8) + '<br>B', 'X<br>B', 'X<br>' + image(8) + '<br>B'],
+		['A<br>B', 'A<br>X', 'A<br>Y', ''],
+		['A<br>B', 'A', 'A<br>Y', ''],
+		['A<br>B', 'A<br>X<br>B', 'A<br>Y<br>B', ''],
+	])('merges only independent lines in %s from %s and %s', (base, a, b, expected) => {
+		for (const [mine, live] of [[a, b], [b, a]]) {
+			const merged = mergeOutstandingNote(p(base), p(mine), p(live))
+			expect(merged).toBe(expected ? p(expected) : undefined)
+		}
+	})
+
+	it('retries a line change with a stable neighboring anchor without duplicating it', () => {
+		const original = p('A<br>B<br>C<br>D')
+		for (const [mine, expected] of [
+			[p('A<br>X<br>B<br>C<br>D'), p('A<br>X<br>B<br>C<br>Y')],
+			[p('A<br>C<br>D'), p('A<br>C<br>Y')],
+		]) {
+			const merged = mergeOutstandingNote(original, mine, p('A<br>B<br>C<br>Y'))
+			expect(merged).toBe(expected)
+			expect(mergeOutstandingNote(original, mine, expected)).toBe(expected)
+		}
+		// A replacement next to a resized region with no surviving
+		// separator cannot prove whether the other editor deleted B or C.
+		expect(mergeOutstandingNote(p('A<br>B<br>C'), p('A<br>C'), p('X<br>C'))).toBeUndefined()
+	})
+
 	it('accepts append-only gallery additions and never guesses about removals or reordering', () => {
 		const key = (value: string) => value
 		const base = ['a', 'b'], mine = [...base, 'x'], live = [...base, 'y']

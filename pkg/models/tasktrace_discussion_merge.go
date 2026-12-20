@@ -563,6 +563,9 @@ func taskTraceCompetingBlocks(base []string, group []taskTraceDiscussionChange, 
 		if merged := taskTraceMergeInlineSlots(base[start], choices); merged != "" {
 			return merged
 		}
+		if merged := taskTraceMergeSoftLines(base[start], choices); merged != "" {
+			return merged
+		}
 	}
 	return taskTraceMarkdownMergeBlocks(choices, true)
 }
@@ -594,6 +597,7 @@ func taskTraceMergeEditedBlocks(base []string, alternatives [][]string) string {
 	for i, blocks := range alternatives {
 		changes = taskTraceSplitBlockChanges(changes, base, blocks, i)
 	}
+	changes = taskTraceAlignDiscussionInsertions(base, changes)
 	changes = taskTraceAlignParagraphRuns(base, alternatives, changes)
 	sort.SliceStable(changes, func(i, j int) bool {
 		if changes[i].start == changes[j].start {

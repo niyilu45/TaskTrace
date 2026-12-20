@@ -139,6 +139,29 @@ internal sealed partial class FloatingWindow {
         verify("A<br><br>B","X<br><br>B","A<br><br>Y","X<br><br>Y");
         verify("A<br/>B<br />C","X<br/>B<br />Z","A<br/>Y<br />Z","X<br/>Y<br />Z");
         verify("A<br>B","X<br>B","A<br>Y","X<br>Y");
+        verify("A<br>B","X<br>B","A<br>B<br>C","X<br>B<br>C");
+        verify("A<br>B","A<br>X<br>B","A<br>Y","A<br>X<br>Y");
+        verify("A","A<br>B","X","X<br>B");
+        verify("A<br>B<br>C","A<br>C","X<br>B<br>C","X<br>C");
+        verify("A<br>B","A<br>"+a+"<br>B","X<br>B","X<br>"+a+"<br>B");
+        verify("A<br>B","A<br><br>B","A<br>Y","A<br><br>Y");
+        string lines="<p>A<br>B</p>",updated="<p>X<br>B</p>",appended="<p>A<br>B<br>C</p>";
+        if(MergeOutstandingHtml(lines,updated,appended)!="<p>X<br>B<br>C</p>" ||
+           MergeOutstandingHtml(lines,appended,updated)!="<p>X<br>B<br>C</p>")throw new Exception("Lost outstanding line");
+        var edits=new[]{"<p>X<br>B<br>C</p>","<p>A<br>C</p>","<p>A<br>B<br>C<br>D</p>"};
+        foreach(string order in new[]{"012","021","102","120","201","210"}) {
+            if(MergeBranchBodies(order.Select(ch=>edits[ch-'0']),"<p>A<br>B<br>C</p>")!="<p>X<br>C<br>D</p>")
+                throw new Exception("Lost one of three concurrent line edits in order "+order);
+        }
+        Func<string,string> para=letters=>String.Concat(letters.Select(ch=>"<p>"+ch+"</p>"));
+        foreach(var tc in new[]{
+            new[]{"AB","ABC","AXC","AXC"},new[]{"AB","CAB","CYB","CYB"},new[]{"AB","AXB","YXB","YXB"},
+            new[]{"AB","ABC","AXCC","AXCC"},new[]{"AB","CAB","AXC","CAXC"},new[]{"A","CAD","CXD","CXD"}
+        }) {
+            var drafts=new[]{para(tc[1]),para(tc[2])};
+            if(MergeBranchBodies(drafts,para(tc[0]))!=para(tc[3]) || MergeBranchBodies(drafts.Reverse(),para(tc[0]))!=para(tc[3]))
+                throw new Exception("Shared insertion misplaced: "+String.Join(" / ",tc));
+        }
         verify("caption"+a,"revised"+a,"caption","revised");
         verify("A"+a+"B","X"+a+"B","A"+a+"Y","X"+a+"Y");
         verify("A"+a+"B","X"+a+"B","A"+b+"B","X"+b+"B");
@@ -157,6 +180,10 @@ internal sealed partial class FloatingWindow {
             }
         };
         separate("A<br>B","X<br>B","Y<br>B");
+        separate("A<br>B","A","A<br>Y");
+        separate("A<br>B","A<br>X<br>B","A<br>Y<br>B");
+        separate("A<br>A","A<br>A<br>B","Y<br>A");
+        separate("A"+a+"<br>B","X"+a+"<br>B","A<br>B<br>"+a);
         separate("A<br>B","B<br>A","A<br>Y");
         separate("A<br>B","<br>B","A<br>");
         separate("A<br>B","X<br>B","A<br><br>Y");

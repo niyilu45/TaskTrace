@@ -6185,6 +6185,215 @@ def test_direct_move_after_intermediate_decision(server):
                         check("Neighbor" in peer.current_list()["comment"], "lost neighboring entry")
 
 
+def test_shared_line_changes(server):
+    """Three separate saves edit, insert and remove lines of one task and its note."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, offline = peers
+        old = "First<br/>Middle<br/>Last"
+        new = "Revised<br/>Last<br/>Next"
+        change_task(owner, description=f"<p>{old}</p>")
+        owner.post(checklist(item("entry", "Review", old)))
+        exchange(*peers)
+        for peer, updated in ((owner, old.replace("First", "Revised")), (writer, old + "<br/>Next"),
+                              (offline, old.replace("Middle<br/>", ""))):
+            change_task(peer, description=f"<p>{updated}</p>")
+            peer.replace_list(old, updated)
+        exchange(owner, writer)
+        offline.stop()
+        offline.start()
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            for peer in peers:
+                check_task(peer, description=f"<p>{new}</p>")
+                html = peer.current_list()["comment"]
+                check(f"<p>{new}</p>" in html and "First" not in html and "Middle" not in html,
+                      f"{peer.name}: note was duplicated or a deleted line came back")
+
+
+def test_shared_daily_insertions(server):
+    """Daily editor history stays intact when a new paragraph is next to another edit."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, late = peers
+        cases = {
+            11: ("A0 B0", "A0 B0 C0", "A0 B1 C0", "A1 B0", "A1 B1 C0"),
+            12: ("A0 B0", "C0 A0 B0", "C0 A1 B0", "A0 B1", "C0 A1 B1"),
+            13: ("A0 B0", "A0 C0 B0", "A1 C0 B0", "A0 B1", "A1 C0 B1"),
+            14: ("A0<br/>B0<br/>C0", "A0<br/>B0<br/>C0<br/>D0", "A1<br/>B0<br/>C0", "A0<br/>C0", "A1 C0 D0"),
+        }
+        for day, values in cases.items():
+            save_reviewed_revision(writer, writer, day, "base", values[0])
+        exchange(*peers)
+        for i, peer in enumerate(peers, 1):
+            for day, values in cases.items():
+                save_reviewed_revision(peer, writer, day, peer.name, values[i], ("base",))
+        exchange(writer, owner)
+        late.stop()
+        late.start()
+        expected = {day: values[-1] for day, values in cases.items()}
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            check_daily_projection(peers, writer, expected, 4 * len(cases))
+
+
+def test_shared_discussion_insertions(server):
+    """A matching insertion next to a changed paragraph occurs only once."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, _ = peers
+        cases = [
+            ("append", "AB", "ABC", "AXC", "AXC"),
+            ("prepend", "AB", "CAB", "CYB", "CYB"),
+            ("middle", "AB", "AXB", "YXB", "YXB"),
+            ("both", "A", "CAD", "CXD", "CXD"),
+            ("repeat", "AB", "ABC", "AXCC", "AXCC"),
+            ("separate", "AB", "CAB", "AXC", "CAXC"),
+        ]
+
+        def paragraphs(label, text):
+            return f"<p>{label}</p>" + "".join(f"<p>{letter}</p>" for letter in text)
+
+        for label, initial, *_ in cases:
+            writer.post(paragraphs(label, initial))
+        exchange(*peers)
+        for peer, column in ((owner, 2), (writer, 3)):
+            rows = peer.rows()
+            for case in cases:
+                label = case[0]
+                row, = [r for r in rows if f"<p>{label}</p>" in r["comment"]]
+                peer.request("PUT", f'{peer.comments}/{row["id"]}', {"comment": paragraphs(label, case[column])},
+                             previous=row["comment"])
+        owner.sync()
+        writer.sync()
+        expected = sorted(paragraphs(case[0], case[-1]) for case in cases)
+        for _ in range(2):
+            exchange(*peers)
+            for peer in peers:
+                visible = sorted(body.split("<!--tasktrace-team:", 1)[0] for body in peer.history())
+                check(visible == expected, f"{peer.name}: missing or duplicated paragraph: {visible}")
+
+
+def test_edited_progress_deleted_reference(server):
+    """When the source returns after a revision, every copy of the quote should relink."""
+    with clients(server, "bob", "carol") as peers:
+        owner, editor, reader = peers
+        for peer in (editor, reader):
+            peer.post(progress(peer.name, "Decoy"))
+        reader.post(progress(reader.name, "Another decoy").replace("2026-12-10", "2026-12-09"))
+
+        def find(peer, key):
+            row, = [r for r in peer.rows() if reviewed_daily_key(r) == key]
+            return row
+
+        def save(peer, key, parent="", quote=""):
+            prior = find(peer, parent)["comment"] if parent else ""
+            if parent:
+                quote, = re.findall(r"<blockquote .*?</blockquote>", prior, re.S)
+            metadata = dict(id=key, author=owner.name, editor=peer.name)
+            marker = base64.urlsafe_b64encode(json.dumps(metadata).encode()).decode().rstrip("=")
+            heading = f'<h3 data-tasktrace-team-merged="{parent}">每日进展 · 2026-12-11</h3>'
+            text = f"{heading}<p>{key}</p>{quote}<!--tasktrace-team:{marker}-->"
+            peer.request("POST", peer.comments, {"comment": text}, previous=prior, status=201)
+
+        owner.post(progress(owner.name, "Source"))
+        source, = owner.rows()
+        source_key = reviewed_daily_key(source)
+        sid = source["id"]
+        check(editor.rows()[0]["id"] == sid, "source ID must match an unrelated local row")
+        ref = (f'<blockquote data-tasktrace-reference="1" data-reference-id="r{"a" * 32}" '
+               f'data-task-id="{owner.task_id}" data-date="2026-12-10" data-comment-ids="{sid}">'
+               f'<p><strong>引用 2026-12-10 的进展</strong> <a href="/tasks/{owner.task_id}#comment-{sid}">'
+               f'查看原记录</a></p><div data-tasktrace-reference-content="1"><p>Source</p></div></blockquote>')
+        save(owner, "Initial", quote=ref)
+        exchange(*peers)
+        owner.request("DELETE", f"{owner.comments}/{sid}", previous=source["comment"], undo=True)
+        step = owner.request("GET", "/tasktrace/undo")["id"]
+        owner.sync()
+        exchange(*peers)
+        for peer in peers:
+            check('data-tasktrace-source-missing="1"' in find(peer, "Initial")["comment"], "expected missing")
+        save(editor, "Bob", "Initial")
+        save(reader, "Carol", "Initial")
+        exchange(*peers)
+        keys = ("Initial", "Bob", "Carol")
+        clocks = {}
+        for peer in peers:
+            for key in keys:
+                row = find(peer, key)
+                clocks[peer.name, key] = row["updated"]
+                check('data-tasktrace-source-missing="1"' in row["comment"] and "#comment-" not in row["comment"],
+                      f"{peer.name}: {key} linked to a stale local comment")
+        editor.stop()
+        editor.start()
+        owner.request("POST", "/tasktrace/undo", {"id": step})
+        exchange(*peers)
+        exchange(*reversed(peers))
+        for peer in peers:
+            restored = find(peer, source_key)
+            href = f'href="/tasks/{peer.task_id}#comment-{restored["id"]}"'
+            for key in keys:
+                row = find(peer, key)
+                body = row["comment"]
+                check(body.count(href) == 1 and f'data-comment-ids="{restored["id"]}"' in body and
+                      'data-tasktrace-source-missing' not in body, f"{peer.name}: {key} missing restored link {href}")
+                check(body.count("Source") == 1, "changed the snapshot")
+                check(row["updated"] == clocks[peer.name, key], f"{peer.name}: relinking {key} changed edit time")
+
+
+def test_attachment_before_first_download(server):
+    """Only the sender can still map these URLs when it reconnects before everyone else."""
+    image, unused, other = (pixel(rgb) for rgb in ((23, 14, 29), (62, 22, 5), (5, 9, 81)))
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, reader = peers
+        picture = writer.upload(image)
+        extra = writer.upload(unused)
+        writer.post(progress(writer.name, "Only copy " + picture))
+        writer.sync()
+        owner.upload(other)
+        for tag, expected in ((picture, image), (extra, unused)):
+            writer.request("DELETE", writer.check_image(tag, expected))
+        unavailable = owner.folder.with_name("offline")
+        owner.folder.rename(unavailable)
+        try:
+            writer.sync(offline=True)
+            writer.stop()
+            writer.start()
+        finally:
+            unavailable.rename(owner.folder)
+        writer.sync()
+        writer.check_image(writer.history()[0], image)
+        exchange(owner, reader, writer)
+        for peer in peers:
+            peer.check_image(peer.history()[0], image)
+            files = peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]
+            contents = [peer.request("GET", f'/tasks/{peer.task_id}/attachments/{f["id"]}') for f in files]
+            check(len(files) == 2 and set(contents) == {image, other},
+                  f"{peer.name}: missing same-name attachment or revived an unused file")
+
+
+def test_deleted_historical_picture(server):
+    """Images retained only in a superseded daily revision must stay removed locally."""
+    image = pixel((16, 29, 189))
+    with clients(server, "bob") as (owner, writer):
+        picture = writer.upload(image)
+        writer.post(progress(writer.name, "Original " + picture))
+        exchange(owner, writer)
+        first, = writer.rows()
+        label = reviewed_daily_key(first)
+        revised = progress(writer.name, "Text only").replace("<h3>", f'<h3 data-tasktrace-team-merged="{label}">')
+        writer.request("POST", writer.comments, {"comment": revised}, previous=first["comment"])
+        writer.request("DELETE", writer.check_image(first["comment"], image))
+        exchange(writer, owner)
+        check(not writer.request("GET", f"/tasks/{writer.task_id}").get("attachments"),
+              "a picture referenced only by an old daily revision was restored")
+        current, = [row for row in writer.rows() if "Text only" in row["comment"]]
+        writer.request("DELETE", f'{writer.comments}/{current["id"]}', previous=current["comment"])
+        writer.stop()
+        writer.start()
+        exchange(writer, owner)
+        check(writer.rows()[0].get("progress_archived"), "the old revision was not archived")
+        check(not writer.request("GET", f"/tasks/{writer.task_id}").get("attachments"),
+              "an archived revision restored a deleted picture")
+
+
 def test_concurrent_daily_inline_changes(server):
     """Edit the same author's paragraph from two PCs before either sees the other."""
     with clients(server, "bob", "carol") as peers:
@@ -6195,6 +6404,8 @@ def test_concurrent_daily_inline_changes(server):
         cases = [
             ("Head<br>First<br>Last<br>Tail", "First", "Open", "Last", "Close", "Head  \nOpen  \nClose  \nTail"),
             ("A<br><br>B", "A", "Left", "B", "Right", "Left\n\nRight"),
+            ("First<br>Last", "First", "Revised", "Last", "Last<br>Next", "Revised  \nLast  \nNext"),
+            ("First<br>Last", "First", "Revised", "Last", "@extra<br>Last", "Revised  \n@extra  \nLast"),
             ("Title@pic", "Title", "New title", "@pic", "", "New title"),
             ("Start@picEnd", "Start", "Begin", "End", "Finish", "Begin@picFinish"),
             ("Caption@pic", "Caption", "Corrected", "@pic", "@pic@extra", "Corrected@pic@extra"),
@@ -8769,6 +8980,12 @@ def main():
         test_review_title_photo,
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,
+        test_shared_line_changes,
+        test_shared_daily_insertions,
+        test_shared_discussion_insertions,
+        test_edited_progress_deleted_reference,
+        test_attachment_before_first_download,
+        test_deleted_historical_picture,
         test_concurrent_daily_inline_changes,
         test_note_changes_during_review,
         test_note_changed_dispute,

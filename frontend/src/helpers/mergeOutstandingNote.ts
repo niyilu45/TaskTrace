@@ -90,6 +90,63 @@ function mergeInline(base: Block, mine: Block, live: Block) {
 	return original.shell.outerHTML
 }
 
+// Reuse the paragraph alignment for plain lines in a shared note or day.
+// Track the original image and text slots across all drafts so a move
+// cannot be mistaken for an independent deletion and insertion.
+export function mergeIndependentLines(base: string, choices: string[][]) {
+	if (!base.includes('<br>') && !choices.some(group => group[0]?.includes('<br>'))) return
+	const inputs = [base, ...choices.map(group => group.length === 1 ? group[0] : '')]
+	const positions = new Map<string, number>()
+	let shell: Element | undefined
+	let source: Block[] | undefined
+	let original: Block[][] | undefined
+	let result: Block[][] | undefined
+	for (const input of inputs) {
+		const {body} = new DOMParser().parseFromString(input, 'text/html')
+		const p = body.firstElementChild
+		if (p?.tagName !== 'P' || body.childNodes.length !== 1) return
+		const wrapper = p.cloneNode(false) as Element
+		shell ??= wrapper
+		if (wrapper.outerHTML !== shell.outerHTML) return
+		const lines = [document.createElement('p')]
+		for (const node of [...p.childNodes]) {
+			if (node instanceof Element && node.tagName === 'BR' && !node.hasAttributes()) {
+				lines.push(document.createElement('p'))
+			} else if (node.nodeType === Node.TEXT_NODE || (node instanceof Element && node.tagName === 'IMG' && imageKey(node))) {
+				lines[lines.length - 1].append(node)
+			} else return
+		}
+		const items = lines.map(element => ({element, key: element.outerHTML}))
+		if (new Set(items.map(blockKey)).size !== items.length) return
+		source ??= items
+		const slots = align(source, items)
+		if (!slots) return
+		original ??= slots
+		result ??= [...slots]
+		for (const [i, slot] of slots.entries()) {
+			for (const line of slot) {
+				const keys = [line.key, ...Array.from(line.element.querySelectorAll('img'), image => 'img:' + imageKey(image))]
+				for (const key of keys) {
+					if (positions.has(key) && positions.get(key) !== i) return
+					positions.set(key, i)
+				}
+			}
+			const previous = original[i].map(blockKey).join('')
+			const next = slot.map(blockKey).join('')
+			const current = result[i].map(blockKey).join('')
+			if (next === previous || next === current) continue
+			if (current !== previous) return
+			result[i] = slot
+		}
+	}
+	if (!shell || !result) return
+	for (const [i, line] of result.flat().entries()) {
+		if (i) shell.append(document.createElement('br'))
+		shell.append(...line.element.childNodes)
+	}
+	if (shell.textContent?.trim() || shell.querySelector('img')) return shell.outerHTML
+}
+
 export function mergeOutstandingNote(base: string, mine: string, live: string): string | undefined {
 	if (mine === base || mine === live) return live
 	if (live === base) return mine
@@ -115,7 +172,8 @@ export function mergeOutstandingNote(base: string, mine: string, live: string): 
 		} else if (b?.key === old.key) {
 			if (a) output.push(a.element.outerHTML)
 		} else {
-			const merged = a && b && mergeInline(old, a, b)
+			const merged = a && b && (mergeInline(old, a, b) ||
+				mergeIndependentLines(old.element.outerHTML, [[a.element.outerHTML], [b.element.outerHTML]]))
 			if (!merged) return
 			output.push(merged)
 		}

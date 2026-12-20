@@ -48,6 +48,10 @@ func (layout *taskTraceParagraphLayout) align(body string) []string {
 	if !ok || strings.Join(blocks, "") != body {
 		return nil
 	}
+	return layout.alignBlocks(body, blocks)
+}
+
+func (layout *taskTraceParagraphLayout) alignBlocks(body string, blocks []string) []string {
 	seen := map[string]bool{}
 	for _, block := range blocks {
 		if seen[block] || (!strings.HasPrefix(block, "<p>") && !strings.HasPrefix(block, "<p ") && taskTracePictureSource(block) == "") {
@@ -219,7 +223,7 @@ func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *
 // Compare every writer to their own original and to the same published
 // state, independently of the order of the snapshots.
 func taskTracePlanParagraphs(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
-	return taskTracePlanBlocks(shared, changes, nil)
+	return taskTracePlanBlocks(shared, changes, taskTracePlanSoftLines)
 }
 
 type taskTraceBlockPlanner func(string, []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool)

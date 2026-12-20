@@ -3067,6 +3067,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err != nil {
 		return fmt.Errorf("prepare local collaboration data: %w", err)
 	}
+	taskTraceTeamRetainReferencedAttachments(binding, &local, previousLocal)
 	if len(pruned) != 0 {
 		published, err := taskTraceTeamReadPublishedView(binding, actor, publishedWriter)
 		if err != nil {
@@ -3425,7 +3426,26 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		visibleList := taskTraceTeamOutstandingHTML(visibleItems, visibleOrder)
 		comments := eventsByNode[node].Comments
 		replacements := taskTraceTeamLocalReplacements(taskID, localTask.Attachments)
-		visible := TaskTraceTeamTask{NodeID: node, Description: canonicalDescription, Outstanding: visibleList, Comments: comments, Attachments: attachments}
+		archive := taskTraceProgressArchive{}
+		for cause, parents := range ownLists[node].ProgressArchive {
+			archive[cause] = parents
+		}
+		for _, row := range rows {
+			if len(row.task.ProgressArchive) == 0 || !taskTraceTeamCan(&manifest, node, "", row.actor, true) {
+				continue
+			}
+			for cause, parents := range row.task.ProgressArchive {
+				archive[cause] = append(archive[cause], parents...)
+			}
+		}
+		visible := TaskTraceTeamTask{
+			NodeID:          node,
+			Description:     canonicalDescription,
+			Outstanding:     visibleList,
+			Comments:        comments,
+			Attachments:     attachments,
+			ProgressArchive: archive,
+		}
 		if err := taskTraceTeamRepairAttachments(s, a, binding, visible, missingFiles[node], replacements); err != nil {
 			return fmt.Errorf("restore referenced attachment: %w", err)
 		}
@@ -3472,18 +3492,6 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 		projection := taskTraceTeamCommentProjection{manifest: &manifest, replacements: replacements, revertedTimes: revertedTimes[node]}
 		if err := taskTraceTeamMergeComments(s, a, binding, node, actor, taskID, comments, projection); err != nil {
 			return fmt.Errorf("merge shared comments: %w", err)
-		}
-		archive := taskTraceProgressArchive{}
-		for cause, parents := range ownLists[node].ProgressArchive {
-			archive[cause] = parents
-		}
-		for _, row := range rows {
-			if len(row.task.ProgressArchive) == 0 || !taskTraceTeamCan(&manifest, node, "", row.actor, true) {
-				continue
-			}
-			for cause, parents := range row.task.ProgressArchive {
-				archive[cause] = append(archive[cause], parents...)
-			}
 		}
 		if err := taskTraceMergeProgressArchive(s, taskID, archive, comments); err != nil {
 			return fmt.Errorf("merge daily revision history: %w", err)

@@ -1,4 +1,5 @@
 import type {TaskComment} from '@/client/generated'
+import {mergeIndependentLines} from './mergeOutstandingNote'
 import {splitProgressReferences, normalizeProgressReferences, serializeProgressReferences} from './progressReferences'
 import {readTeamCommentMarker, stripTeamCommentMarkers} from './tasktraceTeam'
 import {teamMemberKey} from './tasktraceTeamMembers'
@@ -407,6 +408,34 @@ function branchChanges(base: string[], branch: string[], order: number) {
 	return changes
 }
 
+// An appended paragraph may also be the tail of a neighboring replacement.
+// Split only a proven addition, without treating it as part of the original.
+function alignInsertions(base: string[], edits: BlockChange[]) {
+	if (!edits.some(edit => edit.start !== edit.end && edit.replacement.length > edit.end - edit.start)) return edits
+	const gaps = new Map<number, string[]>()
+	const original = new Set(base)
+	for (const {start, end, replacement} of edits) {
+		if (start !== end) continue
+		const other = gaps.get(start)
+		const valid = (!other || other.join('') === replacement.join('')) && replacement.every(block =>
+			!original.has(block) && /^<p[ >]/.test(block) && new DOMParser().parseFromString(block, 'text/html').body.textContent?.trim())
+		gaps.set(start, valid ? replacement : [])
+	}
+	return edits.flatMap(edit => {
+		const {order, start, end, replacement} = edit
+		const extra = replacement.length - (end - start)
+		if (start === end || extra <= 0) return [edit]
+		let left = gaps.get(start) || [], right = gaps.get(end) || []
+		if (left.length > extra || !left.every((block, i) => block === replacement[i])) left = []
+		if (right.length > extra || !right.every((block, i) => block === replacement[replacement.length - right.length + i])) right = []
+		if (left.length + right.length > extra || (!left.length && !right.length)) return [edit]
+		const parts = [{...edit, replacement: replacement.slice(left.length, replacement.length - right.length)}]
+		if (left.length) parts.unshift({order, start, end: start, replacement: left})
+		if (right.length) parts.push({order, start: end, end, replacement: right})
+		return parts
+	})
+}
+
 // Cut a run only where another change starts or ends. Equal ranges stay
 // together so two competing multi-paragraph rewrites keep their own order.
 function splitParagraphRuns(base: string[], branches: string[][], changes: BlockChange[]) {
@@ -559,7 +588,7 @@ function competingChanges(base: string[], start: number, end: number, group: Blo
 	}
 	const variants = [...options.values()]
 	if (end === start + 1) {
-		const merged = combineEdgeImages(base[start], variants) || combineInlineSlots(base[start], variants)
+		const merged = combineEdgeImages(base[start], variants) || combineInlineSlots(base[start], variants) || mergeIndependentLines(base[start], variants)
 		if (merged) return merged
 	}
 	return mergeAlternatives(variants)
@@ -567,7 +596,7 @@ function competingChanges(base: string[], start: number, end: number, group: Blo
 
 function mergeAgainstBase(base: string[], branches: string[][]) {
 	const runs = branches.flatMap((branch, order) => branchChanges(base, branch, order))
-	const changes = splitParagraphRuns(base, branches, runs)
+	const changes = splitParagraphRuns(base, branches, alignInsertions(base, runs))
 		.sort((a, b) => a.start - b.start || a.end - b.end || a.order - b.order)
 
 	const result: string[] = []

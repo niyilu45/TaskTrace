@@ -33,12 +33,16 @@ func taskTracePlanItemNote(shared string, changes []taskTraceParagraphEdit) (tas
 	return taskTraceMergeNotePictures(shared, changes)
 }
 
-// A soft break is a boundary only if every version keeps the same number
-// of lines. Use the same alignment rules as complete paragraphs, so moved
-// lines stay together and duplicate lines still require review.
+// Align inserted and removed lines first. With unchanged line counts we
+// can also reconcile a caption and pictures inside a single line.
 func taskTracePlanNoteBlock(shared string, changes []taskTraceParagraphEdit) (taskTraceParagraphPlan, bool) {
 	const br, boundary = "<br/>", "</p><p>"
 	breaks := strings.Count(shared, br)
+	for _, edit := range changes {
+		if strings.Count(edit.before, br) != breaks || strings.Count(edit.after, br) != breaks {
+			return taskTracePlanSoftLines(shared, changes)
+		}
+	}
 	if breaks == 0 {
 		return taskTraceMergeNotePictures(shared, changes)
 	}

@@ -18,6 +18,7 @@ package models
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -204,10 +205,58 @@ func taskTraceExportReferences(taskID int64, comments []TaskTraceTeamComment, lo
 // The referenced row can disappear before another device downloads this
 // quote. Keep its stable identity for a later explicit undo. A removed quote
 // never leaves any targets behind.
-func (row *TaskTraceTeamComment) keepReferenceTargets(previous TaskTraceTeamComment) {
+func (row *TaskTraceTeamComment) keepReferenceTargets(previous TaskTraceTeamComment) bool {
+	changed := false
 	for key, current := range row.References {
-		if ids := previous.References[key]; len(ids) > len(current) {
-			row.References[key] = slices.Clone(ids)
+		ids := previous.References[key]
+		if len(ids) <= len(current) || slices.ContainsFunc(current, func(id string) bool {
+			return !slices.Contains(ids, id)
+		}) {
+			continue
+		}
+		if !changed {
+			// An event can still share its mapping with the original publication.
+			row.References = maps.Clone(row.References)
+			changed = true
+		}
+		row.References[key] = slices.Clone(ids)
+	}
+	return changed
+}
+
+// Saving a new daily revision while a quoted source is deleted copies a
+// snapshot with no local link. Carry forward the stable targets only along
+// explicit parent edges for the same author and day. A child can arrive
+// before its parents, and only a strictly fuller mapping propagates again.
+func taskTraceInheritReferenceTargets(events []TaskTraceTeamComment) {
+	children := map[string][]int{}
+	days := map[int]string{}
+	var pending []int
+	for i, event := range events {
+		if event.Deleted || len(event.References) == 0 || taskTraceTeamMembershipName(event.Author) == "" {
+			continue
+		}
+		heading, day := taskTraceProgressVersionHeading(event.Body)
+		if day == "" {
+			continue
+		}
+		days[i] = day
+		for _, id := range taskTraceParentVersions(heading) {
+			children[id] = append(children[id], i)
+		}
+		if event.References.mapped() {
+			pending = append(pending, i)
+		}
+	}
+	for len(pending) > 0 {
+		i := pending[0]
+		pending = pending[1:]
+		parent := events[i]
+		for _, j := range children[parent.ID] {
+			child := &events[j]
+			if days[i] == days[j] && taskTraceTeamMembersEqual(parent.Author, child.Author) && child.keepReferenceTargets(parent) {
+				pending = append(pending, j)
+			}
 		}
 	}
 }
@@ -267,6 +316,7 @@ func (targets taskTraceReferenceTargets) localBody(body string, taskID int64, lo
 // after every insert/deletion, inside the same transaction. Updating a local
 // link is not a new edit and must not generate an event or change the clock.
 func taskTraceFinishReferenceLinks(s *xorm.Session, taskID int64, local map[string]*TaskComment, events []TaskTraceTeamComment) error {
+	taskTraceInheritReferenceTargets(events)
 	for _, event := range events {
 		row := local[event.ID]
 		if row == nil || event.Deleted || len(event.References) == 0 {

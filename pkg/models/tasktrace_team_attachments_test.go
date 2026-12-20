@@ -203,3 +203,47 @@ func TestTaskTraceTeamAttachmentRenameCommentTie(t *testing.T) {
 	require.Contains(t, stored.Comment, "/attachments/10")
 	require.True(t, stored.Updated.Equal(stamp))
 }
+
+func TestTaskTraceTeamAttachmentLastSource(t *testing.T) {
+	binding := &TaskTraceTeamBinding{
+		NodeTasks:        map[string]int64{"node": 4},
+		LocalAttachments: map[string]int64{"node:live": 1, "node:unused": 2, "node:moved": 4, "node:other": 5},
+	}
+	old := &TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{{NodeID: "node", Attachments: []TaskTraceTeamAttachment{
+		{ID: "live", SourceTaskID: 4, SourceAttachmentID: 1, localSource: &files.File{}},
+		{ID: "unused", SourceTaskID: 4, SourceAttachmentID: 2},
+		{ID: "moved", SourceTaskID: 4, SourceAttachmentID: 3},
+		{ID: "other", SourceTaskID: 8, SourceAttachmentID: 5},
+	}}}}
+	current := &TaskTraceTeamSnapshot{Tasks: []TaskTraceTeamTask{{
+		NodeID:      "node",
+		Description: "<img src=\"/api/v2/tasks/4/attachments/1\"><img src=\"/api/v1/tasks/4/attachments/3\">",
+		Outstanding: "<img src=\"tasktrace-team-attachment:other\">",
+	}}}
+	taskTraceTeamRetainReferencedAttachments(binding, current, old)
+	taskTraceTeamRetainReferencedAttachments(binding, current, old)
+	require.Len(t, current.Tasks[0].Attachments, 1)
+	require.Equal(t, "live", current.Tasks[0].Attachments[0].ID)
+	require.Nil(t, current.Tasks[0].Attachments[0].localSource)
+	require.NotNil(t, old.Tasks[0].Attachments[0].localSource)
+}
+
+func TestTaskTraceTeamAttachmentDailyHistory(t *testing.T) {
+	const photo = "/api/v1/tasks/4/attachments/1"
+	daily := func(id, parent, body string) TaskTraceTeamComment {
+		html := fmt.Sprintf("<h3 data-tasktrace-team-merged=\"%s\">每日进展 · 2026-12-16</h3><p>%s</p>", parent, body) //nolint:gosmopolitan // Persisted daily progress format.
+		return TaskTraceTeamComment{ID: id, Body: taskTraceTeamAddMarker(html, id, "bob")}
+	}
+	first := daily("a", "", "<img src=\""+photo+"\">")
+	next := daily("b", "a", "No picture")
+	task := TaskTraceTeamTask{Comments: []TaskTraceTeamComment{next, first}}
+	require.NotContains(t, taskTraceTeamLiveAttachmentRefs(task), photo)
+	task.Comments = []TaskTraceTeamComment{first}
+	require.Contains(t, taskTraceTeamLiveAttachmentRefs(task), photo)
+	task.ProgressArchive = taskTraceProgressArchive{
+		taskTraceArchiveCause("b"): {taskTraceArchiveParent("2026-12-16", "bob", "a")},
+	}
+	require.NotContains(t, taskTraceTeamLiveAttachmentRefs(task), photo)
+	task.Comments = append(task.Comments, TaskTraceTeamComment{Body: "<p>" + photo + "</p>"})
+	require.Contains(t, taskTraceTeamLiveAttachmentRefs(task), photo, "an active discussion still uses the picture")
+}

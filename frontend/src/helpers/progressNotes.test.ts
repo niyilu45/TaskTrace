@@ -815,6 +815,25 @@ describe('offline revisions of the same shared progress', () => {
 		expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs(...expected))
 	})
 
+	it.each([
+		['AB', 'ABC', 'AXC', 'AXC'],
+		['AB', 'CAB', 'CYB', 'CYB'],
+		['AB', 'AXB', 'YXB', 'YXB'],
+		['AB', 'ABC', 'AXCC', 'AXCC'],
+		['AB', 'CAB', 'AXC', 'CAXC'],
+		['A', 'CAD', 'CXD', 'CXD'],
+	])('keeps a shared insertion once in %s from %s and %s', (base, left, right, expected) => {
+		for (const [a, b] of [[left, right], [right, left]]) {
+			const notes = [
+				revision(1, 'base', paragraphs(...base), ''),
+				revision(2, 'a', paragraphs(...a)),
+				revision(3, 'b', paragraphs(...b)),
+			]
+			expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs(...expected))
+			expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs(...expected))
+		}
+	})
+
 	const photoA = '<img src="/api/v2/tasks/4/attachments/18">'
 	const photoB = '<img src="/api/v2/tasks/4/attachments/19">'
 	it.each([
@@ -825,7 +844,16 @@ describe('offline revisions of the same shared progress', () => {
 		['A' + photoA, 'X' + photoA, 'A' + photoA + photoB, 'X' + photoA + photoB],
 		['A<br>B', 'X<br>B', 'Y<br>B', ''],
 		['A<br>B', 'B<br>A', 'X<br>B', ''],
-		['A<br>B', 'X<br>B', 'A<br>B<br>C', ''],
+		['A<br>B', 'X<br>B', 'A<br>B<br>C', 'X<br>B<br>C'],
+		['A<br>B', 'A<br>X<br>B', 'A<br>Y', 'A<br>X<br>Y'],
+		['A', 'A<br>B', 'X', 'X<br>B'],
+		['A<br>B<br>C', 'A<br>C', 'X<br>B<br>C', 'X<br>C'],
+		['A<br>B', 'A<br>' + photoA + '<br>B', 'X<br>B', 'X<br>' + photoA + '<br>B'],
+		['A<br>B', 'A<br><br>B', 'A<br>Y', 'A<br><br>Y'],
+		['A<br>B', 'X<br>B', 'A<br>Z<br>Y', ''],
+		['A<br>B', 'A', 'A<br>Y', ''],
+		['A<br>B', 'A<br>X<br>B', 'A<br>Y<br>B', ''],
+		['A<br>A', 'A<br>A<br>B', 'Y<br>A', ''],
 		['A<br>B', '<em>X</em><br>B', 'A<br>Y', ''],
 		['A<br>B', '<br>B', 'A<br>', ''],
 		['A' + photoA, 'A' + photoB, 'A', ''],
@@ -838,6 +866,27 @@ describe('offline revisions of the same shared progress', () => {
 		const expected = merged ? paragraphs(merged) : paragraphs(left, right)
 		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
 		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+	})
+
+	it('keeps both alternatives but shows the same moved image just once', () => {
+		const notes = [
+			revision(1, 'base', paragraphs('A' + photoA + '<br>B'), ''),
+			revision(2, 'a', paragraphs('X' + photoA + '<br>B')),
+			revision(3, 'b', paragraphs('A<br>B<br>' + photoA)),
+		]
+		const expected = paragraphs('X' + photoA + '<br>B', 'A<br>B<br>')
+		expect(mergedDay(notes, day, 'alice').html).toBe(expected)
+		expect(finalProgressNotes(notes)[0].progress).toBe(expected)
+	})
+
+	it.each(['012', '021', '102', '120', '201', '210'])('keeps three independent line edits in order %s', order => {
+		const changes = ['X<br>B<br>C', 'A<br>C', 'A<br>B<br>C<br>D']
+		const notes = [
+			revision(1, 'base', paragraphs('A<br>B<br>C'), ''),
+			...[...order].map((digit, i) => revision(i + 2, 'edit-' + i, paragraphs(changes[Number(digit)]))),
+		]
+		expect(mergedDay(notes, day, 'alice').html).toBe(paragraphs('X<br>C<br>D'))
+		expect(finalProgressNotes(notes)[0].progress).toBe(paragraphs('X<br>C<br>D'))
 	})
 
 	it('uses branch order inside an overlapping range and applies edits outside the range once', () => {

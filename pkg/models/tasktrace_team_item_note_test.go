@@ -294,7 +294,8 @@ func TestTaskTraceTeamNoteParagraphEdits(t *testing.T) {
 	}
 	for _, tc := range []struct{ original, left, right string }{
 		{"Memo", "Left", "Right"},
-		{"First<br/>Second", "First<br/>New<br/>Second", "First<br/>Updated"},
+		{"First<br/>Second", "First<br/>New<br/>Second", "First<br/>Other<br/>Second"},
+		{"First<br/>Second", "First", "First<br/>Updated"},
 		{"First<br/>Second", "Second<br/>First", "First<br/>Updated"},
 		{"Same<br/>Same", "New<br/>Same", "Same<br/>Updated"},
 		{"<b>First<br/>Second</b>", "<b>New<br/>Second</b>", "<b>First<br/>Updated</b>"},
@@ -302,6 +303,28 @@ func TestTaskTraceTeamNoteParagraphEdits(t *testing.T) {
 		wrap := func(line string) string { return "<p>Heading</p><p>" + line + "</p>" }
 		plan, ok := taskTracePlanItemNote(wrap(tc.left), []taskTraceParagraphEdit{{wrap(tc.original), wrap(tc.right)}})
 		require.False(t, ok && !plan.disputed, "ambiguous note merged: %s", tc.original)
+	}
+}
+
+func TestTaskTraceSharedSoftLines(t *testing.T) {
+	for _, tc := range []struct{ base, first, second, want string }{
+		{"First<br/>Second", "First<br/>New<br/>Second", "First<br/>Updated", "First<br/>New<br/>Updated"},
+		{"First", "Updated", "First<br/>Next", "Updated<br/>Next"},
+		{"First<br/>Second", "First", "Updated<br/>Second", "Updated"},
+		{"First<br/>Second", "First<br/>New<br/>Second", "First<br/>Second<br/>End", "First<br/>New<br/>Second<br/>End"},
+	} {
+		wrap := func(body string) string { return "<p>Heading</p><p>" + body + "</p>" }
+		for _, plan := range []taskTraceBlockPlanner{taskTracePlanItemNote, taskTracePlanParagraphs} {
+			for _, pair := range [][2]string{{tc.first, tc.second}, {tc.second, tc.first}} {
+				edits := []taskTraceParagraphEdit{{wrap(tc.base), wrap(pair[0])}, {wrap(tc.base), wrap(pair[1])}}
+				result, ok := plan(wrap(tc.base), edits)
+				require.True(t, ok && !result.disputed)
+				require.Equal(t, wrap(tc.want), result.base)
+				result, ok = plan(wrap(pair[0]), edits[1:])
+				require.True(t, ok && !result.disputed)
+				require.Equal(t, wrap(tc.want), result.base)
+			}
+		}
 	}
 }
 

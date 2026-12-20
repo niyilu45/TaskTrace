@@ -61,3 +61,43 @@ func TestTaskTraceMergeDifferentLocalQuoteNumbers(t *testing.T) {
 	require.True(t, taskTraceTeamCommentEventSupersedes(right, stale))
 	require.False(t, taskTraceTeamCommentEventSupersedes(stale, right))
 }
+
+func TestTaskTraceInheritReferenceTargets(t *testing.T) {
+	q := taskTraceProgressQuote{
+		key: "r" + strings.Repeat("a", 32),
+		day: "2026-12-15",
+	}
+	revision := func(id, author, parent string, targets ...string) TaskTraceTeamComment {
+		row := TaskTraceTeamComment{
+			ID:         id,
+			Author:     author,
+			References: taskTraceReferenceTargets{q.identity(): targets},
+		}
+		body := q.header("8", "", "") + "<p>snapshot</p></div></blockquote>"
+		row.Body = taskTraceBranchExportNote(1, id, author, parent, body, row.Created).Comment
+		return row
+	}
+	events := []TaskTraceTeamComment{
+		revision("latest", "alice", "edit"),
+		revision("edit", "ALICE", "base", "a"),
+		revision("base", "alice", "", "a", "b"),
+		revision("other-author", "bob", "base"),
+		revision("other-day", "alice", "base"),
+		revision("other-source", "alice", "base", "unrelated"),
+		revision("independent", "alice", ""),
+		revision("unquoted", "alice", "base"),
+		revision("after-removal", "alice", "unquoted"),
+	}
+	events[4].Body = strings.Replace(events[4].Body, "2026-12-16", "2026-12-17", 1)
+	events[7].References = nil
+	original := events[1].References
+	taskTraceInheritReferenceTargets(events)
+	require.Equal(t, []string{"a"}, original[q.identity()])
+	for _, i := range []int{0, 1} {
+		require.Equal(t, events[2].References, events[i].References)
+	}
+	for _, i := range []int{3, 4, 6, 7, 8} {
+		require.Empty(t, events[i].References[q.identity()], events[i].ID)
+	}
+	require.Equal(t, []string{"unrelated"}, events[5].References[q.identity()])
+}

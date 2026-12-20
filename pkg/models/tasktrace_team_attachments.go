@@ -211,6 +211,75 @@ func taskTraceTeamLocalReplacements(taskID int64, rows []TaskTraceTeamAttachment
 	return replacements
 }
 
+// The sender may delete its local copy before anyone else has downloaded
+// the publication. Its last snapshot is then the only source URL map left.
+// Keep just that metadata until the regular permission checks and merged
+// reference check decide whether to import a replacement. Never republish
+// an absent standalone file or confuse another device's local numbers.
+func taskTraceTeamRetainReferencedAttachments(binding *TaskTraceTeamBinding, current, previous *TaskTraceTeamSnapshot) {
+	if previous == nil || len(binding.LocalAttachments) == 0 {
+		return
+	}
+	prior := taskTraceTeamTaskMap(*previous)
+	for i := range current.Tasks {
+		task := &current.Tasks[i]
+		node := task.NodeID
+		old := prior[node].Attachments
+		if len(old) == 0 {
+			continue
+		}
+		present := make(map[int64]bool, len(task.Attachments))
+		for _, file := range task.Attachments {
+			present[file.SourceAttachmentID] = true
+		}
+		var refs map[string]bool
+		for _, file := range old {
+			id := file.SourceAttachmentID
+			if id <= 0 || present[id] || file.SourceTaskID != binding.NodeTasks[node] ||
+				binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(node, file.ID)] != id {
+				continue
+			}
+			if refs == nil {
+				refs = taskTraceTeamLiveAttachmentRefs(*task)
+			}
+			if taskTraceTeamAttachmentReferenced(refs, file.ID, file.SourceTaskID, id) {
+				file.localSource = nil
+				task.Attachments = append(task.Attachments, file)
+				present[id] = true
+			}
+		}
+	}
+}
+
+func taskTraceTeamAttachmentReferenced(refs map[string]bool, digest string, taskID, id int64) bool {
+	return refs["tasktrace-team-attachment:"+digest] ||
+		refs[fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", taskID, id)] ||
+		refs[fmt.Sprintf("/api/v2/tasks/%d/attachments/%d", taskID, id)]
+}
+
+// Undo can bring a revision back while an offline device still has its
+// archive record. Match the archive merge and ignore those stale records.
+func taskTraceTeamArchivedAttachmentParents(task TaskTraceTeamTask) map[string]bool {
+	if len(task.ProgressArchive) == 0 {
+		return nil
+	}
+	live := map[string]bool{}
+	for _, comment := range task.Comments {
+		if !comment.Deleted {
+			live[taskTraceArchiveCause(comment.ID)] = true
+		}
+	}
+	retired := map[string]bool{}
+	for cause, parents := range task.ProgressArchive {
+		if !live[cause] && taskTraceValidArchiveHash(cause, 20) {
+			for _, parent := range parents {
+				retired[parent] = true
+			}
+		}
+	}
+	return retired
+}
+
 // Inspect the merged, permission-filtered content, never an arbitrary old
 // snapshot. A deletion of a file and its note must not be undone just because
 // an offline peer or a historical activity still has a reference.
@@ -223,23 +292,53 @@ func taskTraceTeamLiveAttachmentRefs(task TaskTraceTeamTask) map[string]bool {
 	}
 	record(task.Description)
 	record(task.Outstanding)
+	retired := taskTraceTeamArchivedAttachmentParents(task)
+	var daily []*TaskComment
 	for _, comment := range task.Comments {
-		if !comment.Deleted && taskTraceActivityItem(comment.Body) == "" {
-			record(comment.Body)
+		if comment.Deleted || taskTraceActivityItem(comment.Body) != "" {
+			continue
 		}
+		marker, marked := taskTraceTeamReadMarker(comment.Body)
+		if marked {
+			if _, day := taskTraceProgressVersionHeading(comment.Body); day != "" {
+				daily = append(daily, &TaskComment{
+					Comment:          comment.Body,
+					Created:          comment.Created,
+					ProgressArchived: retired[taskTraceArchiveParent(day, marker.Author, marker.ID)],
+				})
+				continue
+			}
+		}
+		record(comment.Body)
+	}
+	// The merged daily view includes concurrent edits, but excludes older
+	// revisions whose images the user removed. It expects newest first.
+	slices.SortFunc(daily, func(a, b *TaskComment) int {
+		if newerProgressVersion(a, b) {
+			return -1
+		}
+		if newerProgressVersion(b, a) {
+			return 1
+		}
+		return 0
+	})
+	for _, day := range taskTraceMarkdownDaily(daily) {
+		record(day.body)
 	}
 	return refs
 }
 
 func taskTraceTeamRepairAttachments(s *xorm.Session, a web.Auth, binding *TaskTraceTeamBinding, task TaskTraceTeamTask, missing map[string]int64, replacements map[string]string) error {
 	taskID := binding.NodeTasks[task.NodeID]
-	if len(missing) > 0 {
+	// Deleted files can stay in the local ID index indefinitely. Only parse
+	// revision history when a visible snapshot can supply a missing file.
+	if len(missing) > 0 && slices.ContainsFunc(task.Attachments, func(file TaskTraceTeamAttachment) bool {
+		return missing[file.ID] > 0
+	}) {
 		refs := taskTraceTeamLiveAttachmentRefs(task)
 		for _, file := range task.Attachments {
 			previous := missing[file.ID]
-			if previous == 0 || (!refs["tasktrace-team-attachment:"+file.ID] &&
-				!refs[fmt.Sprintf("/api/v1/tasks/%d/attachments/%d", taskID, previous)] &&
-				!refs[fmt.Sprintf("/api/v2/tasks/%d/attachments/%d", taskID, previous)]) {
+			if previous == 0 || !taskTraceTeamAttachmentReferenced(refs, file.ID, taskID, previous) {
 				continue
 			}
 			id, err := taskTraceTeamImportAttachment(s, a, binding, taskID, file)
