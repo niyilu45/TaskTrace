@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"code.vikunja.io/api/pkg/files"
@@ -29,8 +30,114 @@ func taskTraceTeamCopyAttachment(destination io.Writer, source io.Reader) (diges
 	return hex.EncodeToString(hash.Sum(nil)), uint64(count), nil
 }
 
-func taskTraceTeamPublishAttachment(path string, source *files.File, expected string, size uint64) error {
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+// Avoid downloading every unchanged image twice per sync across a LAN.
+// Only successful checks are cached. Import and recovery always hash their
+// own bytes. Even a file replaced with its old timestamp is rechecked later.
+type taskTraceVerifiedBlob struct {
+	digest            string
+	modified, checked time.Time
+}
+
+var taskTraceSharedBlobs = struct {
+	sync.Mutex
+	files map[string]taskTraceVerifiedBlob
+}{files: make(map[string]taskTraceVerifiedBlob)}
+
+func taskTraceRememberBlob(path, digest string, info os.FileInfo) {
+	taskTraceSharedBlobs.Lock()
+	defer taskTraceSharedBlobs.Unlock()
+	if len(taskTraceSharedBlobs.files) >= 4096 {
+		for key := range taskTraceSharedBlobs.files {
+			delete(taskTraceSharedBlobs.files, key)
+			break
+		}
+	}
+	taskTraceSharedBlobs.files[path] = taskTraceVerifiedBlob{digest: digest, modified: info.ModTime(), checked: time.Now()}
+}
+
+// Limit routine readback under the shared write lock, particularly on a
+// cold start. Missing, resized and known changed files take precedence.
+// Allow one large file to make progress even when it exceeds the budget.
+type taskTraceBlobAudit struct {
+	count int
+	bytes uint64
+}
+
+func (audit *taskTraceBlobAudit) inspect(path, expected string, info os.FileInfo) bool {
+	if audit == nil {
+		return true // A failed replace must be checked without using the cache.
+	}
+	taskTraceSharedBlobs.Lock()
+	known, ok := taskTraceSharedBlobs.files[path]
+	taskTraceSharedBlobs.Unlock()
+	if ok {
+		if known.digest != expected || !known.modified.Equal(info.ModTime()) {
+			return true
+		}
+		if time.Since(known.checked) < 10*time.Minute {
+			return false
+		}
+	}
+	size := uint64(info.Size())
+	if audit.count >= 8 || (audit.count > 0 && audit.bytes+size > 4<<20) {
+		return false
+	}
+	audit.count++
+	audit.bytes += size
+	return true
+}
+
+func taskTraceSameBlob(path string, opened os.FileInfo) bool {
+	now, err := os.Lstat(path)
+	return err == nil && now.Mode().IsRegular() && now.Size() == opened.Size() &&
+		now.ModTime().Equal(opened.ModTime()) && os.SameFile(opened, now)
+}
+
+func taskTraceSharedBlobMatches(path, expected string, size uint64, audit *taskTraceBlobAudit) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 {
+		return false, errors.New("invalid shared attachment file")
+	}
+	if uint64(info.Size()) != size {
+		return false, nil
+	}
+	if !audit.inspect(path, expected, info) {
+		return true, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !opened.Mode().IsRegular() || opened.Size() != info.Size() || !os.SameFile(info, opened) {
+		return false, errors.New("shared attachment changed before verification")
+	}
+	digest, count, err := taskTraceTeamCopyAttachment(io.Discard, io.LimitReader(file, opened.Size()+1))
+	if err != nil {
+		return false, err
+	}
+	if !taskTraceSameBlob(path, opened) {
+		return false, errors.New("shared attachment changed during verification")
+	}
+	if digest != expected || count != size {
+		return false, nil
+	}
+	taskTraceRememberBlob(path, expected, opened)
+	return true, nil
+}
+
+func taskTraceTeamPublishAttachment(path string, source *files.File, expected string, size uint64, audit *taskTraceBlobAudit) error {
+	if ok, err := taskTraceSharedBlobMatches(path, expected, size, audit); err != nil || ok {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -46,20 +153,21 @@ func taskTraceTeamPublishAttachment(path string, source *files.File, expected st
 	}
 	defer os.Remove(temp.Name())
 	digest, count, copyErr := taskTraceTeamCopyAttachment(temp, source.File)
-	closeErr := temp.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
+	staged, statErr := temp.Stat()
+	if err := errors.Join(copyErr, statErr, temp.Close()); err != nil {
+		return err
 	}
 	if digest != expected || count != size {
 		return fmt.Errorf("local attachment %q changed during synchronization", source.Name)
 	}
 	if err := taskTraceTeamReplaceFile(temp.Name(), path); err != nil {
-		if _, statErr := os.Stat(path); statErr != nil {
-			return err
+		// Another writer may already have repaired the blob. Mere existence
+		// is not enough to treat a failed replacement as a successful sync.
+		if ok, checkErr := taskTraceSharedBlobMatches(path, expected, size, nil); !ok {
+			return errors.Join(err, checkErr)
 		}
+	} else if taskTraceSameBlob(path, staged) {
+		taskTraceRememberBlob(path, expected, staged)
 	}
 	return nil
 }
@@ -69,7 +177,8 @@ func taskTraceTeamImportAttachment(s *xorm.Session, a web.Auth, binding *TaskTra
 	if _, err := hex.DecodeString(shared.ID); len(shared.ID) != sha256.Size*2 || err != nil {
 		return 0, integrityError()
 	}
-	source, err := os.Open(taskTraceTeamAttachmentBlobPath(binding, shared.ID))
+	path := taskTraceTeamAttachmentBlobPath(binding, shared.ID)
+	source, err := os.Open(path)
 	if err != nil {
 		return 0, fmt.Errorf("read shared attachment %s: %w", shared.Name, err)
 	}
@@ -92,12 +201,15 @@ func taskTraceTeamImportAttachment(s *xorm.Session, a web.Auth, binding *TaskTra
 	}
 	defer os.Remove(temp.Name())
 	defer temp.Close()
-	digest, count, err := taskTraceTeamCopyAttachment(temp, io.LimitReader(source, info.Size()))
+	digest, count, err := taskTraceTeamCopyAttachment(temp, io.LimitReader(source, info.Size()+1))
 	if err != nil {
 		return 0, err
 	}
 	if digest != shared.ID || count != uint64(info.Size()) {
 		return 0, integrityError()
+	}
+	if taskTraceSameBlob(path, info) {
+		taskTraceRememberBlob(path, digest, info)
 	}
 	if _, err := temp.Seek(0, io.SeekStart); err != nil {
 		return 0, err

@@ -8420,6 +8420,316 @@ def test_destination_restricted_after_edit(server):
             check(not task_entries(peer, peer.task_id), "duplicate after grant")
 
 
+def test_cold_attachment_audit(server):
+    """Spread a cold scan across syncs without holding back unrelated work."""
+    with clients(server, "bob", "carol") as peers:
+        owner, member, reader = peers
+        originals = [pixel((152, 30 + i, 94)) for i in range(23)]
+        for picture in originals:
+            owner.upload(picture)
+        owner.post(checklist(item("cold", "Original")))
+        exchange(*peers)
+        for peer in peers:
+            peer.stop()
+        shared = owner.folder / "attachments"
+        files = [shared / hashlib.sha256(data).hexdigest() for data in originals]
+        for path, data in zip(files, originals):
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        for peer in peers:
+            peer.start()
+        owner.replace_list("Original", "Independent title")
+        member.post(progress(member.name, "Bob adds a report"))
+        reader.post(progress(reader.name, "Carol adds a report"))
+        owner.sync()
+        repaired = sum(path.read_bytes() == data for path, data in zip(files, originals))
+        check(0 < repaired < len(originals), "expected a limited first pass")
+        exchange(*peers)
+        for peer in peers:
+            check("Independent title" in peer.current_list()["comment"], "missing edited item")
+            check(len(peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]) == len(originals),
+                  "wrong image count after repair")
+            for author in ("Bob", "Carol"):
+                check(sum(author + " adds a report" in row for row in peer.history()) == 1,
+                      f"{peer.name}: lost or duplicated {author}'s report")
+        check(all(path.read_bytes() == data for path, data in zip(files, originals)), "incomplete repair")
+
+
+def test_corrupt_shared_attachment(server):
+    """A healthy publisher must repair a damaged file before another import can succeed."""
+    png = pixel((44, 33, 97))
+    with clients(server, "bob", "carol", "david") as peers:
+        owner, member, first, second = peers
+        owner.post(checklist(item("one", "Task image", "Caption " + owner.upload(png))))
+        owner.sync()
+        member.sync()
+        shared = owner.folder / "attachments" / hashlib.sha256(png).hexdigest()
+        for damaged, publisher, late in ((png[:8], owner, first), (bytes([png[0] ^ 1]) + png[1:], member, second)):
+            shared.write_bytes(damaged)
+            late.post(progress(late.name, "Work before import " + late.name))
+            result = late.request("POST", SYNC)
+            check("integrity check" in result["bindings"][0].get("last_error", ""), "imported a corrupt image")
+            publisher.sync()
+            check(shared.read_bytes() == png, "verified publisher did not repair the shared original")
+            late.sync()
+            late.check_image(late.current_list()["comment"], png)
+        exchange(*peers)
+        for peer in peers:
+            peer.check_image(peer.current_list()["comment"], png)
+            for author in (first, second):
+                check(sum("Work before import " + author.name in c for c in peer.history()) == 1,
+                      f"{peer.name}: lost or duplicated a concurrent report")
+            check(len(peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]) == 1,
+                  f"{peer.name}: imported the picture more than once")
+
+
+def test_corrupt_local_attachment(server):
+    """Never turn a damaged local blob under an existing ID into an uploaded replacement."""
+    png = pixel((77, 88, 99))
+    with clients(server, "bob", "carol") as peers:
+        owner, member, later = peers
+        owner.post(checklist(item("one", "Task image", "Caption " + owner.upload(png))))
+        owner.sync()
+        member.sync()
+        original = member.check_image(member.current_list()["comment"], png)
+        local, = [p for p in (member.data / "files").iterdir()
+                  if p.name.isdigit() and p.is_file() and p.read_bytes() == png]
+        folder = owner.folder / "attachments"
+        shared = folder / hashlib.sha256(png).hexdigest()
+        member.post(progress(member.name, "Independent pending report"))
+        owner.replace_list("Task image", "Updated title")
+        for bad in (png[:8], bytes([png[0] ^ 1]) + png[1:]):
+            local.write_bytes(bad)
+            if len(bad) == len(png):
+                shared.write_bytes(png[:-1] + bytes([png[-1] ^ 1]))
+                result = member.request("POST", SYNC)
+                check(result["bindings"][0].get("last_error") and local.read_bytes() == bad,
+                      "overwrote a local file using an unverified shared copy")
+                member.stop()
+                owner.sync()
+                member.start()
+            member.sync()
+            check(local.read_bytes() == png and shared.read_bytes() == png, "missing repaired image")
+            check(not (folder / hashlib.sha256(bad).hexdigest()).exists(), "published a damaged local attachment")
+            check(member.check_image(member.current_list()["comment"], png) == original, "local ID changed")
+        exchange(*peers)
+        for peer in peers:
+            html = peer.current_list()["comment"]
+            check("Updated title" in html, f"{peer.name}: missed owner's concurrent change")
+            peer.check_image(html, png)
+            check(sum("Independent pending report" in c for c in peer.history()) == 1, "lost or duplicated report")
+            check(len(peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]) == 1,
+                  f"{peer.name}: duplicated repaired image")
+
+
+def test_missing_actor_and_local_image(server):
+    """Use the last committed local snapshot if both the actor file and a downloaded image disappear."""
+    png = pixel((31, 94, 172))
+    with clients(server, "bob") as (owner, member):
+        owner.post(checklist(item("entry", "Initial", "Photo " + owner.upload(png))))
+        owner.sync()
+        member.sync()
+        member.sync()  # Persist a matching previous publication in the recovery journal.
+        original = member.check_image(member.current_list()["comment"], png)
+        actor = owner.folder / "actors" / member.name / (member.state["device_id"] + ".json")
+        journal = read_json(next((member.data / "team-sync-recovery").glob("*.json")))
+        check(journal["published_hash"] == member.state["bindings"][0]["last_snapshot_hash"] and
+              journal["previous"]["tasks"] == read_json(actor)["tasks"], "missing recovery baseline")
+        local, = [p for p in (member.data / "files").iterdir()
+                  if p.name.isdigit() and p.is_file() and p.read_bytes() == png]
+        member.stop()
+        actor.rename(actor.with_suffix(".offline"))
+        local.rename(local.with_suffix(".offline"))
+        owner.replace_list("Initial", "Updated while offline")
+        owner.sync()
+        check((owner.folder / "attachments" / hashlib.sha256(png).hexdigest()).read_bytes() == png,
+              "shared recovery source missing")
+        member.start()
+        member.post(progress(member.name, "Report after restart"))
+        member.sync()
+        check(actor.is_file() and local.read_bytes() == png, "missing recovered publication or image")
+        check(member.check_image(member.current_list()["comment"], png) == original, "attachment ID changed")
+        member.stop()
+        member.start()
+        exchange(owner, member)
+        for peer in (owner, member):
+            html = peer.current_list()["comment"]
+            check("Updated while offline" in html, f"{peer.name}: missed the owner's edit")
+            peer.check_image(html, png)
+            check(sum("Report after restart" in row for row in peer.history()) == 1,
+                  f"{peer.name}: missing or duplicate report")
+            check(len(peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]) == 1,
+                  f"{peer.name}: duplicate attachment")
+
+
+def test_missing_task_and_moved_blob(server):
+    """No access while revoked, including after a move. Repair when the owner grants access again."""
+    png = pixel((5, 25, 66))
+    for moved in (False, True):
+        with clients(server, "bob") as (owner, member):
+            owner.post(checklist(item("entry", "Entry", "Note " + owner.upload(png))))
+            exchange(owner, member)
+            original = member.check_image(member.current_list()["comment"], png)
+            local, = [p for p in (member.data / "files").iterdir()
+                      if p.name.isdigit() and p.is_file() and p.read_bytes() == png]
+            scope = "root/outstanding/entry" if moved else "root"
+            if not moved:
+                local.rename(local.with_suffix(".offline"))
+            change_access(owner, member, scope, False, readable=False)
+
+            def sync_hidden():
+                result = member.request("POST", SYNC)
+                check(not result["conflicts"] and not any(b.get("last_error") for b in result["bindings"]),
+                      "revocation blocked by missing image")
+                check(not local.exists(), "downloaded a revoked file")
+
+            if moved:
+                member.sync()
+                local.rename(local.with_suffix(".offline"))
+            else:
+                sync_hidden()
+            member.stop()
+            if moved:
+                transfer(owner, owner.task_id, node_id(owner, "child"))
+                owner.sync()
+            member.start()
+            sync_hidden()
+            if moved:
+                change_access(owner, member, "child/outstanding/entry", True)
+            change_access(owner, member, scope, True)
+            member.sync()
+            member.sync()
+            if moved:
+                member.task_id = node_id(member, "child")
+            restored = member.check_image(member.current_list()["comment"], png)
+            check(moved or restored == original, "unnecessarily replaced local image ID")
+            check(len(member.request("GET", f"/tasks/{member.task_id}")["attachments"]) == 1,
+                  "duplicate image on re-grant")
+
+
+def test_conflict_with_damaged_duplicate(server):
+    png = pixel((19, 132, 178))
+    for missing_actor in (False, True):
+        with clients(server, "bob") as (owner, member):
+            member.upload(png)
+            member.post(checklist(item("entry", "Entry", "Note " + member.upload(png))))
+            exchange(owner, member)
+            original = member.check_image(member.current_list()["comment"], png)
+            attachments = member.request("GET", f"/tasks/{member.task_id}")["attachments"]
+            other, = [a for a in attachments if str(a["id"]) != original.split("/")[-1]]
+            local = member.data / "files" / str(other["file"]["id"])
+            conflict = competing_titles(owner, member)
+            if missing_actor:
+                actor = owner.folder / "actors" / member.name / (member.state["device_id"] + ".json")
+                actor.rename(actor.with_suffix(".offline"))
+            bad = bytes([png[0] ^ 1]) + png[1:]
+            local.write_bytes(bad)
+            if missing_actor:
+                choice = dict(conflict_id=conflict["id"], value="First title")
+                body = dict(share_id=conflict["share_id"], resolutions=[choice])
+                member.request("POST", RESOLVE, body, status=409)
+                check(not (owner.folder / "attachments" / hashlib.sha256(bad).hexdigest()).exists(),
+                      "stale review published a corrupt image")
+                conflict = expect_title_conflict(member, "First title", "Second title")
+            resolve_choice(member, conflict, "First title")
+            check(not (owner.folder / "attachments" / hashlib.sha256(bad).hexdigest()).exists(),
+                  f"published corrupted duplicate when resolving, missing actor {missing_actor}")
+            check(local.read_bytes() == png, "missing duplicate recovery")
+            exchange(owner, member)
+            for peer in (owner, member):
+                check_task(peer, title="First title")
+                peer.check_image(peer.current_list()["comment"], png)
+
+
+def test_duplicate_local_blob_recovery(server):
+    png = pixel((5, 117, 66))
+    with clients(server, "bob") as (owner, member):
+        member.upload(png)
+        member.post(checklist(item("entry", "Entry", "Note " + member.upload(png))))
+        exchange(owner, member)
+        original = member.check_image(member.current_list()["comment"], png)
+        attachments = member.request("GET", f"/tasks/{member.task_id}")["attachments"]
+        check(len(attachments) == 2, "test needs two source IDs for the same image")
+        other, = [a for a in attachments if str(a["id"]) != original.split("/")[-1]]
+        local = member.data / "files" / str(other["file"]["id"])
+        check(local.read_bytes() == png, "wrong duplicate file")
+        member.stop()
+        local.rename(local.with_suffix(".offline"))
+        member.start()
+        member.post(progress(member.name, "Pending report with duplicate images"))
+        exchange(member, owner)
+        check(local.read_bytes() == png, "could not recover the secondary source")
+        local.write_bytes(bytes([png[0] ^ 1]) + png[1:])
+        exchange(owner, member)
+        check(local.read_bytes() == png, "could not repair the secondary source")
+        check(member.check_image(member.current_list()["comment"], png) == original, "primary ID changed")
+        owner.check_image(owner.current_list()["comment"], png)
+        check(len(owner.request("GET", f"/tasks/{owner.task_id}")["attachments"]) == 1, "duplicate imported image")
+        check(sum("Pending report with duplicate images" in c for c in owner.history()) == 1,
+              "lost or duplicated progress when repairing a secondary image")
+
+
+def test_revoked_shared_repair(server):
+    """An item hidden by the owner must not use a revoked member as the repair source."""
+    png = pixel((5, 12, 66))
+    with clients(server, "bob") as (owner, member):
+        owner.post(checklist(item("entry", "Entry", "Note " + owner.upload(png))))
+        exchange(owner, member)
+        shared = owner.folder / "attachments" / hashlib.sha256(png).hexdigest()
+        change_access(owner, member, "root/outstanding/entry", False, readable=False)
+        shared.write_bytes(png[:4])
+        member.sync()
+        member.sync()
+        check(shared.read_bytes() == png[:4], "revoked user republished the hidden image")
+        check(not any("Entry" in row for row in member.history()), "revoked note still visible")
+        owner.sync()
+        check(shared.read_bytes() == png, "owner did not restore the original")
+        change_access(owner, member, "root/outstanding/entry", True)
+        exchange(owner, member)
+        member.check_image(member.current_list()["comment"], png)
+
+
+def test_moved_image_partial_grant(server):
+    """Access to the old location alone must not reveal a moved image or stall other updates."""
+    png = pixel((5, 35, 166))
+    for missing in (False, True):
+        with clients(server, "bob") as (owner, member):
+            owner.post(checklist(item("entry", "Entry", "Note " + owner.upload(png))))
+            exchange(owner, member)
+            member.check_image(member.current_list()["comment"], png)
+            change_access(owner, member, "root/outstanding/entry", False, readable=False)
+            member.sync()
+            local, = [p for p in (member.data / "files").iterdir()
+                      if p.name.isdigit() and p.is_file() and p.read_bytes() == png]
+            if missing:
+                local.rename(local.with_suffix(".offline"))
+            transfer(owner, owner.task_id, node_id(owner, "child"))
+            owner.sync()
+            member.sync()
+            change_access(owner, member, "root/outstanding/entry", True)
+            owner.post(progress(owner.name, "Visible independent update"))
+            owner.sync()
+            for _ in range(2):
+                member.stop()
+                member.start()
+                member.sync()
+                check(sum("Visible independent update" in c for c in member.history()) == 1,
+                      "old private file blocked unrelated progress")
+                for node in ("root", "child"):
+                    task = node_id(member, node)
+                    check(not member.request("GET", f"/tasks/{task}").get("attachments"),
+                          f"private image reappeared under {node}")
+                check(not missing or not local.exists(), "recovered an image still private at destination")
+            change_access(owner, member, "root/outstanding/entry", False, readable=False)
+            change_access(owner, member, "child/outstanding/entry", True)
+            member.post(progress(member.name, "Independent reply"))
+            exchange(owner, member)
+            check(sum("Independent reply" in c for c in owner.history()) == 1, "lost member progress")
+            check(not member.request("GET", f"/tasks/{member.task_id}").get("attachments"),
+                  "restored old attachment without read access")
+            member.task_id = node_id(member, "child")
+            member.check_image(member.current_list()["comment"], png)
+
+
 def test_missing_local_attachment_blob(server):
     """A lost local blob with a live DB row must not block unrelated progress."""
     png = pixel((42, 64, 135))
@@ -10097,6 +10407,15 @@ def main():
         test_attachment_permission_changes,
         test_move_to_new_child,
         test_destination_restricted_after_edit,
+        test_cold_attachment_audit,
+        test_corrupt_shared_attachment,
+        test_corrupt_local_attachment,
+        test_missing_actor_and_local_image,
+        test_missing_task_and_moved_blob,
+        test_conflict_with_damaged_duplicate,
+        test_duplicate_local_blob_recovery,
+        test_revoked_shared_repair,
+        test_moved_image_partial_grant,
         test_missing_local_attachment_blob,
         test_missing_revoked_blob,
         test_item_access,

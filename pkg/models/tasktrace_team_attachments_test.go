@@ -51,6 +51,74 @@ func TestTaskTraceTeamAttachmentImportIntegrity(t *testing.T) {
 	require.Equal(t, uint64(len(content)), attachments[0].File.Size)
 }
 
+func TestTaskTraceTeamPublishVerifiedAttachment(t *testing.T) {
+	db.LoadAndAssertFixtures(t)
+	s := db.NewSession()
+	defer s.Close()
+	content := []byte("correct")
+	sum := sha256.Sum256(content)
+	digest := hex.EncodeToString(sum[:])
+	size := uint64(len(content))
+	path := filepath.Join(t.TempDir(), digest)
+	upload := func(data []byte) *files.File {
+		file := &TaskAttachment{TaskID: 2}
+		require.NoError(t, file.NewAttachment(s, bytes.NewReader(data), "file.txt", uint64(len(data)), &user.User{ID: 1}))
+		return file.File
+	}
+	good, wrong := upload(content), upload([]byte("invalid"))
+	read := func() []byte {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		return data
+	}
+	publish := func(source *files.File) error {
+		return taskTraceTeamPublishAttachment(path, source, digest, size, &taskTraceBlobAudit{})
+	}
+	require.NoError(t, publish(good))
+	require.Equal(t, content, read())
+	for i, damage := range [][]byte{[]byte("invalid"), content[:1]} {
+		require.NoError(t, os.WriteFile(path, damage, 0o600))
+		stamp := time.Unix(1700000000+int64(i), 0)
+		require.NoError(t, os.Chtimes(path, stamp, stamp))
+		require.ErrorContains(t, publish(wrong), "changed during synchronization")
+		require.Equal(t, damage, read(), "a damaged source must not replace an existing file")
+		require.NoError(t, publish(good))
+		require.Equal(t, content, read())
+	}
+	matches, err := filepath.Glob(path + ".tmp-*")
+	require.NoError(t, err)
+	require.Empty(t, matches)
+	require.Error(t, taskTraceTeamPublishAttachment(filepath.Dir(path), good, digest, size, nil))
+}
+
+func TestTaskTraceTeamAttachmentAuditBudget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shared")
+	require.NoError(t, os.WriteFile(path, []byte("image"), 0o600))
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	var audit taskTraceBlobAudit
+	for range 8 {
+		require.True(t, audit.inspect(path, "digest", info))
+	}
+	require.False(t, audit.inspect(path, "digest", info))
+	fresh := &taskTraceBlobAudit{}
+	require.True(t, fresh.inspect(path, "digest", info), "retry a deferred file on the next pass")
+	taskTraceRememberBlob(path, "digest", info)
+	require.False(t, fresh.inspect(path, "digest", info), "avoid reading unchanged images")
+	taskTraceSharedBlobs.Lock()
+	entry := taskTraceSharedBlobs.files[path]
+	entry.checked = time.Now().Add(-time.Hour)
+	taskTraceSharedBlobs.files[path] = entry
+	taskTraceSharedBlobs.Unlock()
+	require.True(t, fresh.inspect(path, "digest", info), "cached checks must expire")
+	stamp := info.ModTime().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(path, stamp, stamp))
+	changed, err := os.Lstat(path)
+	require.NoError(t, err)
+	require.True(t, audit.inspect(path, "digest", changed), "changed files must not be deferred")
+	require.False(t, taskTraceSameBlob(path, info))
+}
+
 func TestTaskTraceTeamAttachmentExportAllocation(t *testing.T) {
 	db.LoadAndAssertFixtures(t)
 	s := db.NewSession()

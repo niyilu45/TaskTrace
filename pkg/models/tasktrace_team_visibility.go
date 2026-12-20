@@ -197,10 +197,30 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 			restricted[node] = true
 		}
 	}
+	// An old attachment row follows the moved item's current visibility.
+	// Regranting just its previous location must not make the original file
+	// public, or trigger recovery of a missing file the user still cannot see.
+	moved := map[string]string{}
+	for _, route := range manifest.ItemRoutes {
+		if route.From == route.To || route.Item == "" ||
+			(taskTraceTeamCan(manifest, route.To, "", actor, false) && taskTraceTeamCan(manifest, route.To, route.Item, actor, false)) {
+			continue
+		}
+		body := taskTraceTeamBaseValue(manifest.Base[route.To], route.field())
+		if body == "" || taskTraceTeamBaseValue(manifest.Base[route.From], route.field()) != "" {
+			continue
+		}
+		moved[taskTraceTeamPermissionKey(route.From, route.Item)] = body
+		restricted[route.From] = true
+	}
 	if len(restricted) == 0 {
 		return hidden
 	}
-	reused, independent := taskTraceReusedMoveFiles(snapshots, manifest, actor)
+	reused, independent := taskTraceReusedMoveFiles(snapshots, manifest, actor, moved)
+	for scope, body := range moved {
+		node, _, _ := strings.Cut(scope, taskTraceTeamOutstandingPermissionSeparator)
+		hidden.recordExcept(node, body, reused[scope])
+	}
 	for index := range snapshots {
 		snapshot := &snapshots[index]
 		snapshot.Tasks = slices.Clone(snapshot.Tasks)
@@ -212,7 +232,7 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 			}
 			record := func(body, id string) bool {
 				body = taskTraceTeamCanonicalAttachmentPaths(body, task.Attachments)
-				if id != "" && !taskTraceTeamCan(manifest, node, id, actor, false) {
+				if id != "" && (moved[taskTraceTeamPermissionKey(node, id)] != "" || !taskTraceTeamCan(manifest, node, id, actor, false)) {
 					hidden.recordExcept(node, body, reused[taskTraceTeamPermissionKey(node, id)])
 					return true
 				}

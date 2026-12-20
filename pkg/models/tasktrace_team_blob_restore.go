@@ -28,13 +28,66 @@ import (
 	"code.vikunja.io/api/pkg/files"
 )
 
-// Only consult the previous publication when a local row has lost its blob.
-// No additional reads or hashing are needed on a healthy installation.
+// The attachment API creates a new ID for a replacement. Bytes changing
+// under the same committed ID must never be published as a user edit.
 type taskTraceBlobRecovery struct {
 	actor, device string
 	manifest      *TaskTraceTeamManifest
+	previous      *TaskTraceTeamSnapshot
+	sources       map[int64]string
 	tasks         map[string]TaskTraceTeamTask
 	hidden        taskTraceRestrictedFiles
+}
+
+// The primary index keeps only one ID for a given image. Keep the other
+// local IDs too, so loss of an actor file immediately after editing cannot
+// turn a damaged duplicate into a new upload. Never index imported aliases.
+func (binding *TaskTraceTeamBinding) rememberDuplicateAttachments(snapshot TaskTraceTeamSnapshot) {
+	binding.DuplicateAttachments = nil
+	for _, task := range snapshot.Tasks {
+		for _, file := range task.Attachments {
+			key := taskTraceTeamLocalAttachmentKey(task.NodeID, file.ID)
+			primary := binding.LocalAttachments[key]
+			if file.localSource == nil || file.SourceTaskID != binding.NodeTasks[task.NodeID] ||
+				file.SourceAttachmentID <= 0 || primary <= 0 || primary == file.SourceAttachmentID {
+				continue
+			}
+			if binding.DuplicateAttachments == nil {
+				binding.DuplicateAttachments = map[int64]string{}
+			}
+			binding.DuplicateAttachments[file.SourceAttachmentID] = key
+		}
+	}
+}
+
+func (r *taskTraceBlobRecovery) changed(binding *TaskTraceTeamBinding, node string, id int64, digest string) bool {
+	key := taskTraceTeamLocalAttachmentKey(node, digest)
+	if binding.LocalAttachments[key] == id {
+		return false
+	}
+	// New uploads and duplicate sources miss the primary mapping. Index once
+	// per snapshot, using prior metadata only to flag a possible mismatch.
+	// Recovery must independently verify that publication and the binding.
+	if r.sources == nil {
+		r.sources = make(map[int64]string, len(binding.LocalAttachments))
+		if r.previous != nil {
+			for _, task := range r.previous.Tasks {
+				for _, file := range task.Attachments {
+					if file.SourceTaskID == binding.NodeTasks[task.NodeID] {
+						r.sources[file.SourceAttachmentID] = taskTraceTeamLocalAttachmentKey(task.NodeID, file.ID)
+					}
+				}
+			}
+		}
+		for localID, name := range binding.DuplicateAttachments {
+			r.sources[localID] = name
+		}
+		for name, localID := range binding.LocalAttachments {
+			r.sources[localID] = name
+		}
+	}
+	old := r.sources[id]
+	return old != key && strings.HasPrefix(old, node+":")
 }
 
 func (r *taskTraceBlobRecovery) load(binding *TaskTraceTeamBinding) error {
@@ -52,12 +105,22 @@ func (r *taskTraceBlobRecovery) load(binding *TaskTraceTeamBinding) error {
 		binding.LastSnapshotHash == "" || binding.RootTaskID <= 0 || binding.NodeTasks[m.RootNode] != binding.RootTaskID {
 		return errors.New("cannot verify team membership for file recovery")
 	}
-	previous, err := taskTraceTeamReadPublishedView(binding, r.actor, r.device)
-	if err != nil {
-		return err
-	}
-	if taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash {
-		return errors.New("cannot verify the last committed attachment list")
+	// The actor file may be missing or have already been replaced by this
+	// sync's provisional publication. Keep the verified pre-sync baseline.
+	previous := r.previous
+	if !taskTraceReconnectIdentity(previous, binding, r.actor, r.device) || taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash {
+		var err error
+		previous, err = taskTraceTeamReadPublishedView(binding, r.actor, r.device)
+		switch {
+		case errors.Is(err, os.ErrNotExist) && r.previous == nil:
+			// No historical snapshot. Require an exact, still readable
+			// item reference from the committed manifest in restoredGrant.
+			previous = &TaskTraceTeamSnapshot{}
+		case err != nil:
+			return err
+		case taskTraceTeamSnapshotHash(*previous) != binding.LastSnapshotHash:
+			return errors.New("cannot verify the last committed attachment list")
+		}
 	}
 	r.tasks = taskTraceTeamTaskMap(*previous)
 	r.hidden = taskTraceTeamFilterPrivateItems([]TaskTraceTeamSnapshot{*previous}, m, r.actor)
@@ -66,16 +129,30 @@ func (r *taskTraceBlobRecovery) load(binding *TaskTraceTeamBinding) error {
 
 // A revoked item's previous publication contains no files. A later grant can
 // restore only the digest referenced by a readable, committed item on this
-// same node, and only if its local attachment ID survived the revocation.
+// node or a readable item moved from that node. The original local ID
+// must have survived the revocation.
 func (r *taskTraceBlobRecovery) restoredGrant(binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment) TaskTraceTeamAttachment {
 	items, _ := taskTraceTeamOutstandingItems(r.manifest.Base[node].Outstanding)
+	for _, route := range r.manifest.ItemRoutes {
+		if route.From != node || route.To == node || route.Item == "" || items[route.Item] != "" ||
+			!taskTraceTeamCan(r.manifest, route.To, "", r.actor, false) || !taskTraceTeamCan(r.manifest, route.To, route.Item, r.actor, false) {
+			continue
+		}
+		if value := taskTraceTeamBaseValue(r.manifest.Base[route.To], route.field()); value != "" {
+			if items == nil {
+				items = map[string]string{}
+			}
+			items[route.Item] = value
+		}
+	}
 	for id, body := range items {
 		if !taskTraceTeamCan(r.manifest, node, id, r.actor, false) {
 			continue
 		}
 		for _, ref := range taskTraceTeamAttachmentReference.FindAllString(body, -1) {
 			digest, ok := strings.CutPrefix(ref, "tasktrace-team-attachment:")
-			if !ok || binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(node, digest)] != attachment.ID {
+			key := taskTraceTeamLocalAttachmentKey(node, digest)
+			if !ok || (binding.LocalAttachments[key] != attachment.ID && binding.DuplicateAttachments[attachment.ID] != key) {
 				continue
 			}
 			return TaskTraceTeamAttachment{
@@ -91,7 +168,25 @@ func (r *taskTraceBlobRecovery) restoredGrant(binding *TaskTraceTeamBinding, nod
 	return TaskTraceTeamAttachment{}
 }
 
-func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment) (TaskTraceTeamAttachment, error) {
+func (r *taskTraceBlobRecovery) matchesLocal(binding *TaskTraceTeamBinding, node string, prior TaskTraceTeamAttachment) bool {
+	primary := binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(node, prior.ID)]
+	if primary <= 0 {
+		return false
+	}
+	if primary == prior.SourceAttachmentID || binding.DuplicateAttachments[prior.SourceAttachmentID] == taskTraceTeamLocalAttachmentKey(node, prior.ID) {
+		return true
+	}
+	// The binding indexes only one ID per digest. Accept another ID only if
+	// the committed snapshot independently confirms both on the same task.
+	for _, other := range r.tasks[node].Attachments {
+		if other.SourceTaskID == prior.SourceTaskID && other.SourceAttachmentID == primary && other.ID == prior.ID {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment, observed string) (TaskTraceTeamAttachment, error) {
 	if err := r.load(binding); err != nil {
 		return TaskTraceTeamAttachment{}, err
 	}
@@ -110,7 +205,7 @@ func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node stri
 		prior = r.restoredGrant(binding, node, attachment)
 	}
 	if prior.ID == "" || attachment.File.Size != prior.Size || attachment.File.Name != prior.Name ||
-		binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(node, prior.ID)] != attachment.ID {
+		!r.matchesLocal(binding, node, prior) {
 		return TaskTraceTeamAttachment{}, errors.New("missing file has no verified team attachment")
 	}
 	if _, err := hex.DecodeString(prior.ID); len(prior.ID) != 2*sha256.Size || err != nil {
@@ -121,14 +216,14 @@ func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node stri
 		// so normal permission reconciliation can hide the item immediately.
 		return prior, nil
 	}
-	if err := taskTraceRestoreSharedBlob(binding, prior.ID, attachment.File); err != nil {
+	if err := taskTraceRestoreSharedBlob(binding, prior.ID, attachment.File, observed); err != nil {
 		return TaskTraceTeamAttachment{}, fmt.Errorf("restore shared image: %w", err)
 	}
 	prior.localSource = attachment.File
 	return prior, nil
 }
 
-func taskTraceRestoreSharedBlob(binding *TaskTraceTeamBinding, digest string, target *files.File) error {
+func taskTraceRestoreSharedBlob(binding *TaskTraceTeamBinding, digest string, target *files.File, observed string) error {
 	root, err := os.OpenRoot(binding.Repository)
 	if err != nil {
 		return err
@@ -145,6 +240,9 @@ func taskTraceRestoreSharedBlob(binding *TaskTraceTeamBinding, digest string, ta
 	}
 	if !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != target.Size {
 		return errors.New("shared file has unexpected size or type")
+	}
+	if observed != "" {
+		return target.RestoreDamaged(source, digest, observed)
 	}
 	return target.RestoreMissing(source, digest)
 }

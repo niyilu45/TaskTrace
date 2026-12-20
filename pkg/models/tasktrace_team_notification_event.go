@@ -51,7 +51,10 @@ func taskTraceTeamNoticeEventID(device, actor string, task *Task, change *taskTr
 	source := strings.Join([]string{
 		device, strconv.FormatInt(task.ID, 10), task.UID,
 		strings.ToLower(actor), change.Comment.ID,
-		when.UTC().Format(time.RFC3339Nano), taskTraceTeamCommentContent(change.Comment.Body),
+		// A correction can be timestamped in memory on the first link
+		// and read back from SQLite at whole-second precision on the next.
+		// Only normalize the event key, never the merge or display time.
+		when.UTC().Format(time.RFC3339), taskTraceTeamCommentContent(change.Comment.Body),
 	}, "\x00")
 	// UUIDv8 with a TaskTrace prefix identifies this event format. Older
 	// share-scoped IDs remain distinct, even for identical text and dates.

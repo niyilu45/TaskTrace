@@ -24,6 +24,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTaskTraceTeamNoticeCorrectionAcrossLinks(t *testing.T) {
+	task := Task{ID: 1, UID: uuid.NewString()}
+	old := TaskTraceTeamComment{ID: uuid.NewString(), Body: "Original", Updated: time.Unix(100, 0)}
+	edit := TaskTraceTeamComment{ID: old.ID, Body: "Correction", Updated: old.Updated}
+	now := time.Unix(101, 213774500)
+	edit.trackDiscussionChange(old, nil, nil, "device", now)
+	child := taskTraceTeamProgressChange{NodeID: "child", Comment: edit}
+	edit.Updated = edit.Updated.Truncate(time.Second)
+	edit.trackDiscussionChange(old, nil, nil, "device", now.Add(time.Second))
+	parent := taskTraceTeamProgressChange{NodeID: "parent", Comment: edit}
+	event := taskTraceTeamNoticeEventID("device", "Alice", &task, &child)
+	require.NotEmpty(t, event)
+	require.Equal(t, event, taskTraceTeamNoticeEventID("device", "Alice", &task, &parent))
+	parent.Comment.Body = "Another correction"
+	require.NotEqual(t, event, taskTraceTeamNoticeEventID("device", "Alice", &task, &parent))
+	parent.Comment.Body = child.Comment.Body
+	parent.Comment.Updated = parent.Comment.Updated.Add(time.Second)
+	require.NotEqual(t, event, taskTraceTeamNoticeEventID("device", "Alice", &task, &parent))
+}
+
 func TestTaskTraceTeamNoticeEventIdentity(t *testing.T) {
 	task := Task{ID: 1, UID: uuid.NewString()}
 	original := taskTraceTeamProgressChange{

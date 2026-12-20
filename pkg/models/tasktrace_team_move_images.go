@@ -197,7 +197,7 @@ func taskTraceWasMoveCopy(manifest *TaskTraceTeamManifest, move *taskTraceItemTr
 // Resolve receipts only against metadata that is still being published.
 // Stale route projections may include the source's private filename for the
 // same bytes. Do not offer that variant to the attachment importer.
-func taskTraceReusedMoveFiles(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, actor string) (taskTraceRestrictedFiles, map[string]map[string]TaskTraceTeamAttachment) {
+func taskTraceReusedMoveFiles(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, actor string, moved map[string]string) (taskTraceRestrictedFiles, map[string]map[string]TaskTraceTeamAttachment) {
 	type link struct{ node, digest string }
 	candidates := map[link][]string{}
 	for key, scope := range manifest.AcceptedFields {
@@ -206,7 +206,7 @@ func taskTraceReusedMoveFiles(snapshots []TaskTraceTeamSnapshot, manifest *TaskT
 			continue
 		}
 		node, id, item := strings.Cut(scope, taskTraceTeamOutstandingPermissionSeparator)
-		if !item || !taskTraceTeamCan(manifest, node, "", actor, false) || taskTraceTeamCan(manifest, node, id, actor, false) {
+		if !item || !taskTraceTeamCan(manifest, node, "", actor, false) || (moved[scope] == "" && taskTraceTeamCan(manifest, node, id, actor, false)) {
 			continue
 		}
 		digest, _, _ := strings.Cut(suffix, ":")

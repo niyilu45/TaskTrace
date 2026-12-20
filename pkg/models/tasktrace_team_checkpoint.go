@@ -234,6 +234,7 @@ func (j *taskTraceTeamSyncJournal) verifyLegacyPublication(binding *TaskTraceTea
 }
 
 func taskTraceTeamFinishSync(s *xorm.Session, checkpoint *TaskTraceTeamSyncCheckpoint, binding *TaskTraceTeamBinding, final TaskTraceTeamSnapshot, excluded map[string]bool, journal *taskTraceTeamSyncJournal) error {
+	binding.rememberDuplicateAttachments(final)
 	generation, err := taskTraceTeamCheckpointGeneration(binding)
 	if err != nil {
 		return err
