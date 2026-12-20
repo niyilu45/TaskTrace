@@ -198,62 +198,96 @@ type taskTraceParagraphPlan struct {
 	disputed, sharedChoice bool
 }
 
-// Match one replaced plain line at the edge of an otherwise identical
-// sequence. An extra line may be on either side of the agreed text.
-func taskTraceLineEdge(short, long, boundary string) (func(string) bool, bool) {
-	plain := func(block string) bool {
-		return strings.HasPrefix(block, "<p>") && strings.HasSuffix(block, "</p>") &&
-			strings.Count(block, "<") == 2 && taskTraceNonblankParagraph(block)
-	}
-	if tail, ok := strings.CutPrefix(long, strings.TrimSuffix(short, "</p>")+boundary); ok {
-		prefix := "<p>"
-		if i := strings.LastIndex(short, boundary); i >= 0 {
-			prefix = short[:i+len(boundary)]
-		}
-		return func(body string) bool {
-			line, found := strings.CutPrefix(body, prefix)
-			return found && plain("<p>"+line)
-		}, plain("<p>" + tail)
-	}
-	if head, ok := strings.CutSuffix(long, boundary+strings.TrimPrefix(short, "<p>")); ok {
-		suffix := "</p>"
-		if i := strings.Index(short, boundary); i >= 0 {
-			suffix = short[i:]
-		}
-		return func(body string) bool {
-			line, found := strings.CutSuffix(body, suffix)
-			return found && plain(line+"</p>")
-		}, plain(head + "</p>")
-	}
-	return nil, false
-}
-
-// When a single replacement also has an extra line, an exact shorter
-// draft can anchor the split. The same anchor recognizes the shorter edit
-// after publication. Each writer still has to agree from their own baseline.
+// When a replacement and new lines are adjacent the ordinary split cannot
+// tell which line replaced the old one. Use an explicit one-for-one edit as
+// evidence. Validate the result against every version in the ordinary layout.
 func taskTraceLineAnchor(original, shared, boundary string, changes []taskTraceParagraphEdit) string {
-	short, long := changes[0].after, changes[0].after
-	for _, edit := range changes[1:] {
-		if len(edit.after) < len(short) {
-			short = edit.after
-		}
-		if len(edit.after) > len(long) {
-			long = edit.after
-		}
-	}
-	if short == long {
-		long = shared
-	}
-	matches, ok := taskTraceLineEdge(short, long, boundary)
-	if !ok || !matches(short) || (shared != long && !matches(shared)) {
+	lines := strings.Count(changes[0].before, boundary) + 1
+	if strings.Count(shared, boundary) < lines && !slices.ContainsFunc(changes, func(edit taskTraceParagraphEdit) bool {
+		return strings.Count(edit.after, boundary) >= lines
+	}) {
 		return original
 	}
+	var versions []taskTraceDiscussionChange
+	var basis []string
+	var originals [][]string
 	for _, edit := range changes {
-		if !matches(edit.before) || edit.before == short || (edit.after != short && edit.after != long) {
+		before := taskTracePlainLines(edit.before, boundary)
+		after := taskTracePlainLines(edit.after, boundary)
+		if len(before) != lines || len(after) < lines {
+			return original
+		}
+		originals = append(originals, before)
+		if basis == nil {
+			basis = before
+		}
+		// A stable neighbor can separate an unambiguous change here
+		// from another insertion at the opposite end of this draft.
+		versions = taskTraceSplitBlockChanges(versions, before, after, 0)
+	}
+	current := taskTracePlainLines(shared, boundary)
+	if len(current) < lines {
+		return original
+	}
+	if len(current) > lines {
+		versions = taskTraceSplitBlockChanges(versions, basis, current, 0)
+	}
+	index, agreed := taskTraceAgreedLine(versions)
+	if agreed == "" {
+		return original
+	}
+	for _, base := range originals {
+		if !slices.Equal(basis[:index], base[:index]) || !slices.Equal(basis[index+1:], base[index+1:]) {
 			return original
 		}
 	}
-	return short
+	basis[index] = agreed
+	return "<p>" + strings.Join(basis, boundary) + "</p>"
+}
+
+func taskTracePlainLines(body, boundary string) []string {
+	if !strings.HasPrefix(body, "<p>") || !strings.HasSuffix(body, "</p>") {
+		return nil
+	}
+	lines := strings.Split(body[len("<p>"):len(body)-len("</p>")], boundary)
+	for _, line := range lines {
+		if strings.Contains(line, "<") || !taskTraceNonblankParagraph("<p>"+line+"</p>") {
+			return nil
+		}
+	}
+	return lines
+}
+
+// Insertions and changes to other rows are independent. A word common to
+// several longer drafts might be a new heading, so never infer agreement
+// solely from text they happen to share.
+func taskTraceAgreedLine(versions []taskTraceDiscussionChange) (int, string) {
+	index := -1
+	for _, edit := range versions {
+		if edit.start == edit.end || len(edit.replacement) == edit.end-edit.start {
+			continue
+		}
+		if edit.end != edit.start+1 || (index >= 0 && index != edit.start) {
+			return 0, ""
+		}
+		index = edit.start
+	}
+	var agreed string
+	for _, edit := range versions {
+		if index < edit.start || index >= edit.end || len(edit.replacement) != 1 {
+			continue
+		}
+		if agreed != "" && agreed != edit.replacement[0] {
+			return 0, ""
+		}
+		agreed = edit.replacement[0]
+	}
+	for _, edit := range versions {
+		if edit.start == index && edit.end == index+1 && !slices.Contains(edit.replacement, agreed) {
+			return 0, ""
+		}
+	}
+	return index, agreed
 }
 
 func taskTraceAlignParagraphs(shared string, changes []taskTraceParagraphEdit) *taskTraceParagraphLayout {
@@ -417,10 +451,27 @@ func taskTraceParagraphDeltaAccepted(before, after, accepted string) bool {
 	return ok && value == accepted
 }
 
+// Keep the exact group of edits that the text planner actually merged.
+// Replaying one draft in isolation can lose its line anchors when the
+// other contributors replaced every neighboring line and added new ones.
+// This evidence is scoped to one field in one sync and is never serialized.
+type taskTraceMergedText struct {
+	value string
+	edits []taskTraceParagraphEdit
+}
+
+func (result *taskTraceMergedText) includes(before, after, accepted string) bool {
+	return result != nil && result.value == accepted && slices.Contains(result.edits, taskTraceParagraphEdit{before, after})
+}
+
 // Record paragraph subsets only for the permission-filtered participants
 // in the current decision. An old snapshot must not re-apply a paragraph
 // after a later edit, or acknowledge a different pending field.
 func taskTraceRememberParagraphDeltas(manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot, node, field, required, accepted string) bool {
+	return new(taskTraceMergedText).rememberParagraphDeltas(manifest, snapshots, node, field, required, accepted)
+}
+
+func (result *taskTraceMergedText) rememberParagraphDeltas(manifest *TaskTraceTeamManifest, snapshots []TaskTraceTeamSnapshot, node, field, required, accepted string) bool {
 	if field != "description" && !strings.HasPrefix(field, "outstanding:") {
 		return false
 	}
@@ -448,10 +499,10 @@ func taskTraceRememberParagraphDeltas(manifest *TaskTraceTeamManifest, snapshots
 		}
 		if field == "description" {
 			before := taskTraceTeamCanonicalFieldValue(task, field, previous)
-			if !taskTraceParagraphDeltaAccepted(before, current, accepted) {
+			if !result.includes(before, current, accepted) && !taskTraceParagraphDeltaAccepted(before, current, accepted) {
 				continue
 			}
-		} else if !taskTraceItemDeltaMatches(snapshot, task, field, current, accepted, true) {
+		} else if !taskTraceItemDeltaMatches(snapshot, task, field, current, accepted, result) {
 			continue
 		}
 		key, fingerprint := taskTraceTeamFieldReceipt(snapshot, task, field)

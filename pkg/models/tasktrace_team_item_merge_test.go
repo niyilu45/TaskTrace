@@ -547,3 +547,56 @@ func TestTaskTraceTeamPendingReviewReceipts(t *testing.T) {
 	next.rememberReviewedDevices(decision, []TaskTraceTeamSnapshot{changed})
 	require.Empty(t, next.ReviewedDevices)
 }
+
+func TestTaskTraceGroupTextReceipts(t *testing.T) {
+	const node, field = "root", "description"
+	const original = "<p>Old</p><p>Tail</p>"
+	const shared = "<p>Interim</p><p>Tail</p>"
+	const accepted = "<p>Added</p><p>Final</p><p>End</p>"
+	proposal := func(name, before, after string) TaskTraceTeamSnapshot {
+		return TaskTraceTeamSnapshot{
+			Actor: name, DeviceID: name,
+			Base:  map[string]TaskTraceTeamBase{node: {Description: before}},
+			Tasks: []TaskTraceTeamTask{{NodeID: node, Description: after}},
+		}
+	}
+	writers := []TaskTraceTeamSnapshot{
+		proposal("alice", shared, "<p>Added</p><p>Final</p><p>Tail</p>"),
+		proposal("bob", original, "<p>Final</p><p>Tail</p>"),
+		proposal("carol", original, "<p>Old</p><p>End</p>"),
+	}
+	for range 2 {
+		manifest := &TaskTraceTeamManifest{}
+		var merged taskTraceMergedText
+		got, _, conflict := merged.findMergeField(writers, manifest, node, field, shared, "", TaskTraceTeamTask{})
+		require.False(t, conflict)
+		require.Equal(t, accepted, got)
+		require.False(t, merged.includes(original, "<p>Other</p><p>Tail</p>", accepted))
+		require.False(t, merged.includes(shared, writers[0].Tasks[0].Description, "<p>Other</p>"))
+		require.True(t, merged.rememberParagraphDeltas(manifest, writers, node, field, "", got))
+		require.Len(t, manifest.AcceptedFields, 3)
+		filtered := taskTraceTeamAcknowledgeSnapshots(writers, manifest)
+		next, _, conflict := taskTraceTeamFindField(filtered, node, field, "<p>Later revision</p>", "")
+		require.False(t, conflict)
+		require.Equal(t, "<p>Later revision</p>", next)
+		slices.Reverse(writers)
+	}
+}
+
+func TestTaskTraceGroupLineAmbiguity(t *testing.T) {
+	const original = "<p>Old</p><p>Tail</p>"
+	const shared = "<p>Published</p><p>Tail</p>"
+	for _, text := range []string{
+		"<p>Heading</p><p>Different</p><p>Tail</p>",
+		"<p>Final</p><p>Final</p><p>Tail</p>",
+		"<p>Old</p><p>Final</p><p>Tail</p>",
+		"<p> </p><p>Final</p><p>Tail</p>",
+	} {
+		edits := []taskTraceParagraphEdit{
+			{original, "<p>Final</p><p>Tail</p>"},
+			{shared, text},
+		}
+		_, ok := taskTraceMergeParagraphs(shared, edits)
+		require.False(t, ok, "ambiguous replacement: %s", text)
+	}
+}

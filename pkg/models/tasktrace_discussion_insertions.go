@@ -75,13 +75,8 @@ func taskTraceAlignDiscussionInsertions(base []string, changes []taskTraceDiscus
 			aligned = append(aligned, edit)
 			continue
 		}
-		before, after := additions[edit.start], additions[edit.end]
-		if len(before) > extra || !slices.Equal(edit.replacement[:len(before)], before) {
-			before = nil
-		}
-		if len(after) > extra || !slices.Equal(edit.replacement[len(edit.replacement)-len(after):], after) {
-			after = nil
-		}
+		before := taskTraceInsertionEdge(additions[edit.start], edit.replacement[:extra], original, true)
+		after := taskTraceInsertionEdge(additions[edit.end], edit.replacement[len(edit.replacement)-extra:], original, false)
 		// Never consume a replacement or choose between competing edges.
 		if len(before)+len(after) > extra {
 			aligned = append(aligned, edit)
@@ -97,6 +92,36 @@ func taskTraceAlignDiscussionInsertions(base []string, changes []taskTraceDiscus
 		}
 	}
 	return aligned
+}
+
+// A peer may have continued typing after both added C: AB -> ABCD and
+// AB -> AXC. Separate the shared edge so the existing gap merge retains
+// CD once. Only infer unequal runs for unique new plain paragraphs.
+func taskTraceInsertionEdge(anchor, candidate []string, original map[string]int, left bool) []string {
+	if len(anchor) == 0 {
+		return nil
+	}
+	short, long := anchor, candidate
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	prefix := slices.Equal(long[:len(short)], short)
+	suffix := slices.Equal(long[len(long)-len(short):], short)
+	if len(anchor) <= len(candidate) && ((left && prefix) || (!left && suffix)) {
+		return anchor
+	}
+	if !prefix && !suffix {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, block := range long {
+		if _, exists := original[block]; exists || seen[block] || !strings.HasPrefix(block, "<p>") ||
+			strings.Count(block, "<") != 2 || !taskTraceNonblankParagraph(block) {
+			return nil
+		}
+		seen[block] = true
+	}
+	return candidate
 }
 
 // The input is a complete, rendered top-level element. Blank lines and

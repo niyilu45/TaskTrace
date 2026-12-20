@@ -663,6 +663,23 @@ internal sealed partial class FloatingWindow {
     static bool AnchorProgressParagraph(string block) {
         return CompleteProgressParagraph(block) && !String.IsNullOrWhiteSpace(WebUtility.HtmlDecode(ProgressTags.Replace(block,"")));
     }
+    // An editor may have continued typing after a shared insertion.
+    // Accept a longer edge only for unique new plain paragraphs.
+    static int ProgressInsertionEdge(List<string> anchor,List<string> candidate,HashSet<string> known,bool left) {
+        if(anchor.Count==0)return 0;
+        var shorter=anchor.Count<=candidate.Count?anchor:candidate;
+        var longer=anchor.Count<=candidate.Count?candidate:anchor;
+        bool prefix=longer.Take(shorter.Count).SequenceEqual(shorter);
+        bool suffix=longer.Skip(longer.Count-shorter.Count).SequenceEqual(shorter);
+        if(anchor.Count<=candidate.Count && (left?prefix:suffix))return anchor.Count;
+        if(!prefix && !suffix)return 0;
+        var seen=new HashSet<string>(StringComparer.Ordinal);
+        foreach(string block in longer) {
+            if(known.Contains(block) || !seen.Add(block) || !block.StartsWith("<p>",StringComparison.Ordinal) ||
+                block.Count(ch=>ch=='<')!=2 || !AnchorProgressParagraph(block))return 0;
+        }
+        return candidate.Count;
+    }
     // If the end of a replacement also occurs as an independent insertion
     // at that exact gap, keep it once. Empty and pre-existing rows are not anchors.
     static List<ProgressEdit> AlignProgressInsertions(List<string> original,List<List<string>> groups,List<ProgressEdit> edits) {
@@ -697,10 +714,8 @@ internal sealed partial class FloatingWindow {
             List<string> prefix,suffix;
             var blocks=groups[edit.Order];
             int head=edit.Offset,tail=edit.Offset+edit.Length;
-            int left=gaps.TryGetValue(edit.Start,out prefix) && prefix.Count<=room &&
-                blocks.GetRange(head,prefix.Count).SequenceEqual(prefix)?prefix.Count:0;
-            int right=gaps.TryGetValue(edit.End,out suffix) && suffix.Count<=room &&
-                blocks.GetRange(tail-suffix.Count,suffix.Count).SequenceEqual(suffix)?suffix.Count:0;
+            int left=gaps.TryGetValue(edit.Start,out prefix)?ProgressInsertionEdge(prefix,blocks.GetRange(head,room),known,true):0;
+            int right=gaps.TryGetValue(edit.End,out suffix)?ProgressInsertionEdge(suffix,blocks.GetRange(tail-room,room),known,false):0;
             if(left+right>room){aligned.Add(edit);continue;}
             if(left>0)aligned.Add(new ProgressEdit{Start=edit.Start,End=edit.Start,Order=edit.Order,Offset=head,Length=left});
             edit.Offset+=left;

@@ -38,6 +38,13 @@ func TestTaskTraceDiscussionSharedInsertions(t *testing.T) {
 		{"middle", "AB", []string{"AXB", "YXB"}, "YXB"},
 		{"both ends", "A", []string{"CAD", "CXD"}, "CXD"},
 		{"several paragraphs", "AB", []string{"ABCD", "AXCD"}, "AXCD"},
+		{"longer append", "AB", []string{"ABCD", "AXC"}, "AXCD"},
+		{"longer replacement", "AB", []string{"ABC", "AXCD"}, "AXCD"},
+		{"longer prepend", "AB", []string{"DCAB", "CYB"}, "DCYB"},
+		{"longer first edit", "AB", []string{"CAB", "DCYB"}, "DCYB"},
+		{"short suffix", "AB", []string{"ABDC", "AXC"}, "AXDC"},
+		{"short prefix", "AB", []string{"CDAB", "CYB"}, "CDYB"},
+		{"independent third edit", "AB", []string{"ABCD", "AXC", "YB"}, "YXCD"},
 		{"third author", "AB", []string{"ABC", "AXC", "YB"}, "YXC"},
 		{"keep deliberate repeat", "AB", []string{"ABC", "AXCC"}, "AXCC"},
 		{"different gaps", "AB", []string{"CAB", "AXC"}, "CAXC"},
@@ -63,6 +70,10 @@ func TestTaskTraceDiscussionInsertionAnchors(t *testing.T) {
 	const next = "<p>New</p>"
 	for _, gap := range []string{"<p></p>", "<p><br/></p>", "<p>\u00a0</p>", "<h2>Heading</h2>"} {
 		require.Equal(t, next+gap+gap, taskTraceCombineDiscussion(base, []string{base + gap, next + gap}))
+	}
+	const added = "<p>Added</p>"
+	for _, other := range []string{base, added, "<p></p>", "<p><strong>Title</strong></p>"} {
+		require.Nil(t, taskTraceInsertionEdge([]string{added, other}, []string{added}, map[string]int{base: 0}, false))
 	}
 	const formatted = "<p><strong>Shared</strong></p>"
 	require.Equal(t, next+formatted, taskTraceCombineDiscussion(base, []string{base + formatted, next + formatted}))

@@ -6233,6 +6233,182 @@ def test_same_destination_priorities(server):
                   "personal priority tracking reached the shared manifest")
 
 
+def test_unequal_shared_insertions(server):
+    """One author extended a new paragraph while another revised its neighbor."""
+    with clients(server, "bob", "carol") as peers:
+        owner, writer, offline = peers
+        cases = {
+            11: ("A0 B0 C0 D0", "A0 B1 C0", "A1 B0", "A1 B1 C0 D0"),
+            12: ("A0 B0 C0", "A0 B1 C0 D0", "A1 B0", "A1 B1 C0 D0"),
+            13: ("D0 C0 A0 B0", "C0 A1 B0", "A0 B1", "D0 C0 A1 B1"),
+            14: ("C0 A0 B0", "D0 C0 A1 B0", "A0 B1", "D0 C0 A1 B1"),
+        }
+        for day in cases:
+            save_reviewed_revision(writer, writer, day, "base", "A0 B0")
+        exchange(*peers)
+        for i, peer in enumerate(peers):
+            for day, values in cases.items():
+                save_reviewed_revision(peer, writer, day, peer.name, values[i], ("base",))
+        exchange(owner, writer)
+        offline.stop()
+        offline.start()
+        expected = {day: values[-1] for day, values in cases.items()}
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            check_daily_projection(peers, writer, expected, 4 * len(cases))
+
+    # The owner and one author on two devices can also edit one discussion directly.
+    with clients(server, "bob") as (owner, writer), ExitStack() as stack:
+        late = Peer(server, owner.root / "late-author", writer.name)
+        stack.callback(late.stop)
+        late.start()
+        late.project = late.request("POST", "/projects", {"title": "Second computer"})["id"]
+        late.import_from(owner)
+        peers = (owner, writer, late)
+        writer.post("<p>A0</p><p>B0</p>")
+        exchange(*peers)
+        for peer, words in zip(peers, cases[11][:3]):
+            row, = peer.rows()
+            body = "".join(f"<p>{word}</p>" for word in words.split())
+            peer.request("PUT", f'{peer.comments}/{row["id"]}', {"comment": body}, previous=row["comment"])
+        exchange(owner, writer)
+        late.stop()
+        late.start()
+        for group in (peers, reversed(peers)):
+            exchange(*group)
+            for peer in peers:
+                row, = peer.history()
+                actual = row.split("<!--tasktrace-team:", 1)[0]
+                check(actual == "<p>A1</p><p>B1</p><p>C0</p><p>D0</p>", f"{peer.name}: duplicated discussion {actual}")
+
+
+def test_offline_revert_across_decisions(server):
+    """A member can miss two decisions, including one which accepted their own edit."""
+    for revert in (True, False):
+        with clients(server, "bob", "carol", "dan") as peers:
+            owner, writer, first, second = peers
+            competing_titles(owner, writer)
+            row = expect_title_conflict(first, "First title", "Second title")
+            resolve_choice(first, row, "Second title")
+            owner.sync()
+            second.sync()
+            if revert:
+                change_task(writer, title="Shared")
+            writer.stop()
+            change_task(owner, title="Third title")
+            change_task(second, title="Fourth title")
+            owner.sync()
+            row = expect_title_conflict(second, "Third title", "Fourth title")
+            resolve_choice(second, row, "Fourth title")
+            owner.sync()
+            first.sync()
+            writer.start()
+            if revert:
+                row = expect_title_conflict(writer, "Shared", "Fourth title")
+                check_task(writer, title="Shared")
+                resolve_choice(writer, row, "Shared")
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    check_task(peer, title="Shared" if revert else "Fourth title")
+
+
+def test_concurrent_agreement_after_neighbors_change(server):
+    """Agreement and independent edits survive an offline replay after all original lines changed."""
+    cases = (
+        ("Final|Tail|Added", "Final|Tail", "Old|End", "Final|End|Added"),
+        ("Final|Added|Tail", "Final|Tail", "Old|End", "Final|Added|End"),
+        ("Added|Final|Tail", "Final|Tail", "Old|End", "Added|Final|End"),
+        ("Final|Tail|New", "Final|Tail|Added", "Old|End", "Final|End|New|Added"),
+        ("Final|Tail", "Final|Tail", "Old|End", "Final|End"),
+        ("Added|Final|Tail", "Final|Tail", "Old|Tail|After", "Added|Final|Tail|After"),
+        ("Added|More|Final|Tail", "Final|Tail", "Old|Tail", "Added|More|Final|Tail"),
+        ("Added|Final|Tail", "Final|Tail|More", "Old|Tail", "Added|Final|Tail|More"),
+    )
+    for index, (first, second, third, expected) in enumerate(cases):
+        with clients(server, "bob", "carol", "eve") as peers:
+            owner, offline, other, reviewer = peers
+            boundary = "<br/>" if index % 2 else "</p><p>"
+
+            def value(text):
+                return "<p>" + text.replace("|", boundary) + "</p>"
+
+            def submit(peer, before, after):
+                change_task(peer, description=value(after))
+                peer.replace_list(value(before), value(after))
+
+            base = "Old|Tail"
+            change_task(owner, description=value(base))
+            owner.post(checklist(item("entry", "Review", base.replace("|", boundary))))
+            exchange(*peers)
+            submit(owner, base, "Interim|Tail")
+            owner.sync()
+            submit(offline, base, second)
+            offline.sync(conflicts=2)
+            offline.stop()
+            if third != base:
+                submit(other, base, third)
+                other.sync(conflicts=2)
+            submit(owner, "Interim|Tail", first)
+            owner.sync()
+            reviewer.sync()
+            check_task(reviewer, description=value(expected))
+            check(value(expected) in reviewer.current_list()["comment"], "note lost an independent change")
+
+            # None of the writers should reopen the completed merge or undo
+            # the next revision, even if their old draft lost every anchor.
+            next_text = expected.replace("Final", "Reviewed")
+            submit(reviewer, expected, next_text)
+            reviewer.sync()
+            offline.start()
+            for group in (reversed(peers), peers):
+                exchange(*group)
+                for peer in peers:
+                    check_task(peer, description=value(next_text))
+                    note, = re.findall(r"<aside[^>]*>(.*?)</aside>", peer.current_list()["comment"], re.S)
+                    check(note == value(next_text), f"{peer.name}: stale note or duplicate {note}")
+
+
+def test_late_contributors(server):
+    """Only decide the disputed line when two members save after review opens."""
+    for boundary in ("<br/>", "</p><p>"):
+        with clients(server, "bob", "carol", "eve", "dan") as peers:
+            owner, first, second, third, reviewer = peers
+
+            def body(title="Original", a="Left", b="Right"):
+                return "<p>" + boundary.join([title, a, "Marker", b]) + "</p>"
+
+            base = body()
+            change_task(owner, description=base)
+            owner.post(checklist(item("entry", "Title", base[3:-4])))
+            exchange(*peers)
+            for peer, text in ((owner, body("Alpha")), (first, body("Beta")),
+                               (second, body(a="Left-new")), (third, body(b="Right-new"))):
+                change_task(peer, description=text)
+                peer.replace_list(base, text)
+            owner.sync()
+            first.sync(conflicts=2)
+            rows = reviewer.sync(conflicts=2)["conflicts"]
+            choices = []
+            for row in rows:
+                pick = "Alpha" if row["field"] == "description" else "Beta"
+                selected, = [v["value"] for v in row["options"] if pick in v["value"]]
+                choices.append(dict(conflict_id=row["id"], value=selected))
+
+            third.stop()
+            second.sync(conflicts=2)
+            third.start()
+            third.sync(conflicts=2)
+            result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+            check(not result["conflicts"], "new edit reopened resolved conflict")
+            for group in (peers, reversed(peers)):
+                exchange(*group)
+                for peer in peers:
+                    check_task(peer, description=body("Alpha", "Left-new", "Right-new"))
+                    check(body("Beta", "Left-new", "Right-new") in peer.current_list()["comment"],
+                          f"{peer.name}: lost edits during review")
+
+
 def test_staggered_line_agreement(server):
     """Agreement on a disputed line survives an independent addition by either writer."""
     for boundary, offline_adds, has_tail, prepend in (
@@ -9664,6 +9840,10 @@ def main():
         test_recompleted_item,
         test_direct_move_after_intermediate_decision,
         test_same_destination_priorities,
+        test_unequal_shared_insertions,
+        test_offline_revert_across_decisions,
+        test_concurrent_agreement_after_neighbors_change,
+        test_late_contributors,
         test_staggered_line_agreement,
         test_notifications_via_parent,
         test_notice_forwarded_edit,

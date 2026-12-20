@@ -75,7 +75,7 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 		if record.unseenEdit(local) {
 			return errTaskTraceStaleResolution{}
 		}
-		record.rememberReviewedDevices(previous[key], current)
+		record.rememberReviewedDevices(previous[key], previous[key].reviewSources(current, snapshots))
 		if base == "" && record.Value != "" && strings.HasPrefix(field, "outstanding:") {
 			record.rememberRemovedOrigin(current, binding.ResolutionAcks[key])
 		}
@@ -190,6 +190,25 @@ func (record taskTraceTeamResolutionRecord) reviewed(snapshot TaskTraceTeamSnaps
 	}
 	key, fingerprint := record.deviceReceipt(snapshot, task)
 	return record.ReviewedDevices[key] == fingerprint
+}
+
+// A writer still awaiting a previous decision cannot contribute a new
+// choice. Compare its exact publication to the earlier receipt. Acknowledging
+// a selected edit can replace its original baseline with the winning value,
+// masking a later offline undo. Keep the filtered view for new decisions.
+func (record taskTraceTeamResolutionRecord) reviewSources(current, published []TaskTraceTeamSnapshot) []TaskTraceTeamSnapshot {
+	if record.ID == "" {
+		return current
+	}
+	key := record.NodeID + ":" + record.Field
+	sources := slices.Clone(current)
+	for i, snapshot := range current {
+		if snapshot.ResolutionAcks[key] != record.ID && i < len(published) &&
+			snapshot.DeviceID == published[i].DeviceID && snapshot.Actor == published[i].Actor {
+			sources[i] = published[i]
+		}
+	}
+	return sources
 }
 
 // Only the newest decision per field is stored. Keep at most one receipt per

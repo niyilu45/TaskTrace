@@ -79,8 +79,8 @@ func TestTaskTraceSharedWeeklySchedules(t *testing.T) {
 			Outstanding: taskTraceTeamOutstandingHTML(map[string]string{"one": row(base)}, nil),
 		}}}
 		task := TaskTraceTeamTask{NodeID: "root"}
-		require.True(t, taskTraceItemDeltaMatches(snapshot, task, "outstanding:one", row(wed), row(both), true))
-		require.False(t, taskTraceItemDeltaMatches(snapshot, task, "outstanding:one", row(wed), row(fri), true))
+		require.True(t, taskTraceItemDeltaMatches(snapshot, task, "outstanding:one", row(wed), row(both), new(taskTraceMergedText)))
+		require.False(t, taskTraceItemDeltaMatches(snapshot, task, "outstanding:one", row(wed), row(fri), new(taskTraceMergedText)))
 	})
 	t.Run("ConcurrentWeekdayAndOtherDay", func(t *testing.T) {
 		later := weekly(`"3":"11:00","5":"11:00"`)

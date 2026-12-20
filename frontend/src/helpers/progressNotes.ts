@@ -408,6 +408,19 @@ function branchChanges(base: string[], branch: string[], order: number) {
 	return changes
 }
 
+// A shared addition may have been extended on one device. Align unequal
+// runs only when the shorter one is an entire edge of unique new paragraphs.
+function insertionEdge(anchor: string[] | undefined, candidate: string[], original: Set<string>, left: boolean) {
+	if (!anchor?.length) return []
+	const [short, long] = anchor.length <= candidate.length ? [anchor, candidate] : [candidate, anchor]
+	const prefix = short.every((block, i) => block === long[i])
+	const suffix = short.every((block, i) => block === long[long.length - short.length + i])
+	if (anchor.length <= candidate.length && (left ? prefix : suffix)) return anchor
+	if ((!prefix && !suffix) || new Set(long).size !== long.length) return []
+	return long.every(block => !original.has(block) && /^<p>[^<]+<\/p>$/.test(block) &&
+		new DOMParser().parseFromString(block, 'text/html').body.textContent?.trim()) ? candidate : []
+}
+
 // An appended paragraph may also be the tail of a neighboring replacement.
 // Split only a proven addition, without treating it as part of the original.
 function alignInsertions(base: string[], edits: BlockChange[]) {
@@ -425,9 +438,8 @@ function alignInsertions(base: string[], edits: BlockChange[]) {
 		const {order, start, end, replacement} = edit
 		const extra = replacement.length - (end - start)
 		if (start === end || extra <= 0) return [edit]
-		let left = gaps.get(start) || [], right = gaps.get(end) || []
-		if (left.length > extra || !left.every((block, i) => block === replacement[i])) left = []
-		if (right.length > extra || !right.every((block, i) => block === replacement[replacement.length - right.length + i])) right = []
+		const left = insertionEdge(gaps.get(start), replacement.slice(0, extra), original, true)
+		const right = insertionEdge(gaps.get(end), replacement.slice(-extra), original, false)
 		if (left.length + right.length > extra || (!left.length && !right.length)) return [edit]
 		const parts = [{...edit, replacement: replacement.slice(left.length, replacement.length - right.length)}]
 		if (left.length) parts.unshift({order, start, end: start, replacement: left})

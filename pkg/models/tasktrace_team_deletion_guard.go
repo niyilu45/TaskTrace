@@ -147,8 +147,12 @@ func taskTraceReviewItemRemoval(candidates []TaskTraceTeamSnapshot, node, field,
 // deletion. Old peers may omit an item, including from the shared baseline.
 // Only an authorized delete/move operation can contribute an empty version.
 func taskTraceTeamFindMergeField(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, node, field, base, requiredResolution string, local TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
+	return new(taskTraceMergedText).findMergeField(snapshots, manifest, node, field, base, requiredResolution, local)
+}
+
+func (result *taskTraceMergedText) findMergeField(snapshots []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, node, field, base, requiredResolution string, local TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
 	if !strings.HasPrefix(field, "outstanding:") {
-		return taskTraceTeamFindField(snapshots, node, field, base, requiredResolution, local)
+		return result.findField(snapshots, node, field, base, requiredResolution, local)
 	}
 	id := strings.TrimPrefix(field, "outstanding:")
 	candidates := make([]TaskTraceTeamSnapshot, 0, len(snapshots))
@@ -167,7 +171,7 @@ func taskTraceTeamFindMergeField(snapshots []TaskTraceTeamSnapshot, manifest *Ta
 	}
 	value, options, conflict := taskTraceTeamFindField(candidates, node, field, base, requiredResolution, local)
 	if conflict {
-		if merged, choices, ok := taskTraceMergeItemParts(candidates, node, field, base, local); ok {
+		if merged, choices, ok := result.mergeItemParts(candidates, node, field, base, local); ok {
 			return merged, choices, len(choices) > 0
 		}
 	}

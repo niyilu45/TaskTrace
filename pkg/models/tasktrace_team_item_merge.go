@@ -110,19 +110,74 @@ func taskTraceItemPlanner(part int) func(string, []taskTraceParagraphEdit) (task
 // missed intermediate syncs. New entries and deletions still use the existing
 // item identity and removal checks.
 func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, base string, local TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
-	if base == "" {
-		return "", nil, false
+	return new(taskTraceMergedText).mergeItemParts(snapshots, node, field, base, local)
+}
+
+type taskTraceItemEdit struct {
+	author        string
+	before, after teamItemParts
+}
+
+type taskTraceItemVariants struct {
+	shared, merged                   teamItemParts
+	edits                            []taskTraceItemEdit
+	knownBases, disputed, direct     [itemFields]bool
+	concurrent, unverified, verified [itemFields]bool
+}
+
+// Keep the distinction between a fresh check and a replayed completion,
+// even when both currently render as checked.
+func (v *taskTraceItemVariants) observe(author string, inferred bool, before, after teamItemParts) {
+	if inferred {
+		for _, part := range []int{itemBody, itemNote, itemReminder} {
+			if before.fields[part] != after.fields[part] {
+				v.knownBases[part] = false
+			}
+		}
 	}
-	shared := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(local, field, base))
-	merged := shared
-	type edit struct {
-		author        string
-		before, after teamItemParts
+	for i, value := range after.fields {
+		if !after.changed(i, before) || !after.changed(i, v.shared) {
+			continue
+		}
+		if inferred {
+			v.unverified[i] = true
+		} else {
+			v.verified[i] = true
+		}
+		stale := v.shared.changed(i, before)
+		if stale {
+			// Keep the published completion even when another writer
+			// reopens the item and we need to project review choices.
+			if i == itemCompletion && v.shared.fields[i] == value {
+				after.copyField(i, v.shared)
+				continue
+			}
+			v.concurrent[i] = true
+		}
+		pending := v.merged.changed(i, v.shared)
+		if pending && v.merged.fields[i] != value {
+			v.disputed[i] = true
+		}
+		fromShared := !stale && !inferred
+		if pending && i == itemCompletion && v.merged.fields[i] == value {
+			// A check made after seeing the reopen takes precedence over
+			// an offline recheck, regardless of the two devices' clocks.
+			if v.direct[i] && !fromShared {
+				continue
+			}
+			if v.direct[i] == fromShared && v.merged.completedAt != "" && (after.completedAt == "" || after.completedAt >= v.merged.completedAt) {
+				continue
+			}
+		}
+		v.direct[i] = v.direct[i] || fromShared
+		v.merged.copyField(i, after)
 	}
-	var edits []edit
-	knownBases := [itemFields]bool{itemBody: true, itemNote: true, itemReminder: true}
-	var disputed, direct [itemFields]bool
-	var concurrent, unverified, verified [itemFields]bool
+	v.edits = append(v.edits, taskTraceItemEdit{author, before, after})
+}
+
+// Group edits by component before asking a specialized text or reminder
+// planner to merge them. A missing item still needs the removal checks.
+func (v *taskTraceItemVariants) collect(snapshots []TaskTraceTeamSnapshot, node, field, base string, local TaskTraceTeamTask) bool {
 	for _, snapshot := range snapshots {
 		task := taskTraceTeamTaskMap(snapshot)[node]
 		current := taskTraceTeamFieldValue(task, field)
@@ -131,76 +186,49 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 			continue
 		}
 		if current == "" || previous == "" {
-			return "", nil, false
+			return false
 		}
 		if current == previous {
 			continue
 		}
 		before := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(previous, base)))
 		after := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(task, field, taskTraceRetainOutstandingCompletion(current, base)))
-		if snapshot.Base[node].inferred {
-			for _, part := range []int{itemBody, itemNote, itemReminder} {
-				if before.fields[part] != after.fields[part] {
-					knownBases[part] = false
-				}
-			}
-		}
-		for i, value := range after.fields {
-			if !after.changed(i, before) || !after.changed(i, shared) {
-				continue
-			}
-			if snapshot.Base[node].inferred {
-				unverified[i] = true
-			} else {
-				verified[i] = true
-			}
-			stale := shared.changed(i, before)
-			if stale {
-				// Keep the published completion even when another writer
-				// reopens the item and we need to project review choices.
-				if i == itemCompletion && shared.fields[i] == value {
-					after.copyField(i, shared)
-					continue
-				}
-				concurrent[i] = true
-			}
-			pending := merged.changed(i, shared)
-			if pending && merged.fields[i] != value {
-				disputed[i] = true
-			}
-			fromShared := !stale && !snapshot.Base[node].inferred
-			if pending && i == itemCompletion && merged.fields[i] == value {
-				// A check made after seeing the reopen takes precedence over
-				// an offline recheck, regardless of the two devices' clocks.
-				if direct[i] && !fromShared {
-					continue
-				}
-				if direct[i] == fromShared && merged.completedAt != "" && (after.completedAt == "" || after.completedAt >= merged.completedAt) {
-					continue
-				}
-			}
-			direct[i] = direct[i] || fromShared
-			merged.copyField(i, after)
-		}
-		edits = append(edits, edit{snapshot.Actor, before, after})
+		v.observe(snapshot.Actor, snapshot.Base[node].inferred, before, after)
 	}
 	// A writer who saw the shared state can supersede it. If all writers
 	// now agree, an older baseline alone is no longer a conflict.
-	for part := range direct {
-		if direct[part] && !disputed[part] {
-			concurrent[part] = false
+	for part := range v.direct {
+		if v.direct[part] && !v.disputed[part] {
+			v.concurrent[part] = false
 		}
 	}
 	// The replacement baseline does not prove that an old client changed
 	// a particular field. Still merge independent edits with a known origin.
-	for i := range unverified {
-		disputed[i] = disputed[i] || concurrent[i]
-		if unverified[i] && !verified[i] && !disputed[i] {
-			disputed[i], concurrent[i] = true, true
+	for i := range v.unverified {
+		v.disputed[i] = v.disputed[i] || v.concurrent[i]
+		if v.unverified[i] && !v.verified[i] && !v.disputed[i] {
+			v.disputed[i], v.concurrent[i] = true, true
 		}
 	}
+	return true
+}
+
+func (result *taskTraceMergedText) mergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, base string, local TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
+	if base == "" {
+		return "", nil, false
+	}
+	shared := parseTeamItemParts(taskTraceTeamCanonicalFieldValue(local, field, base))
+	v := taskTraceItemVariants{
+		shared: shared, merged: shared,
+		knownBases: [itemFields]bool{itemBody: true, itemNote: true, itemReminder: true},
+	}
+	if !v.collect(snapshots, node, field, base, local) {
+		return "", nil, false
+	}
+	edits, merged := v.edits, v.merged
+	disputed, concurrent := v.disputed, v.concurrent
 	for _, part := range []int{itemBody, itemNote, itemReminder} {
-		if !disputed[part] || !knownBases[part] {
+		if !disputed[part] || !v.knownBases[part] {
 			continue
 		}
 		planner := taskTraceItemPlanner(part)
@@ -216,6 +244,9 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		if plan, ok := planner(shared.fields[part], changes); ok {
 			if part == itemNote {
 				taskTraceKeepPublishedPictures(&plan, snapshots, node, field, changes)
+				if !plan.disputed {
+					result.edits, result.value = changes, plan.base
+				}
 			}
 			shared.fields[part], merged.fields[part] = plan.base, plan.base
 			disputed[part], concurrent[part] = plan.disputed, plan.sharedChoice
@@ -277,10 +308,10 @@ func (p *teamItemParts) copyField(i int, source teamItemParts) {
 // A combined value may differ from every contributor's entire row. Acknowledge
 // the original fingerprint only if all of its changed components were accepted.
 func taskTraceItemDeltaAccepted(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field, current, accepted string) bool {
-	return taskTraceItemDeltaMatches(snapshot, task, field, current, accepted, false)
+	return taskTraceItemDeltaMatches(snapshot, task, field, current, accepted, nil)
 }
 
-func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field, current, accepted string, paragraphs bool) bool {
+func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, field, current, accepted string, merged *taskTraceMergedText) bool {
 	if !strings.HasPrefix(field, "outstanding:") || current == "" || accepted == "" {
 		return false
 	}
@@ -296,7 +327,11 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
 	for i, value := range after.fields {
 		if after.changed(i, before) && (value != result.fields[i] || (i == itemCompletion && !result.changed(i, before))) {
-			if planner := taskTraceItemPlanner(i); paragraphs && planner != nil {
+			if i == itemNote && merged.includes(before.fields[i], value, result.fields[i]) {
+				partial = true
+				continue
+			}
+			if planner := taskTraceItemPlanner(i); merged != nil && planner != nil {
 				plan, ok := planner(result.fields[i], []taskTraceParagraphEdit{{before.fields[i], value}})
 				if ok && !plan.disputed && plan.base == result.fields[i] {
 					partial = true
@@ -306,7 +341,7 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 			return false
 		}
 	}
-	return !paragraphs || partial
+	return merged == nil || partial
 }
 
 // A removal can reach the shared list before a teammate publishes an edit.

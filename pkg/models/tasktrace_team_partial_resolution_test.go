@@ -121,3 +121,43 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 		require.Len(t, binding.Conflicts, 2)
 	})
 }
+
+func TestTaskTraceOfflineUndoAfterSuccessiveDecisions(t *testing.T) {
+	const node, field = "root", "title"
+	published := TaskTraceTeamSnapshot{
+		Actor: "writer", DeviceID: "offline",
+		Base:  map[string]TaskTraceTeamBase{node: {Title: "Initial"}},
+		Tasks: []TaskTraceTeamTask{{NodeID: node, Title: "Selected"}},
+	}
+	first := taskTraceTeamResolutionRecord{
+		ID: "first", NodeID: node, Field: field, Value: "Selected",
+		Compared: []string{taskTraceTeamVersion("Selected"), taskTraceTeamVersion("First alternative")},
+	}
+	raw := []TaskTraceTeamSnapshot{published}
+	first.rememberReviewedDevices(taskTraceTeamResolutionRecord{}, raw)
+	manifest := &TaskTraceTeamManifest{AcceptedFields: map[string]string{}}
+	require.True(t, taskTraceTeamRememberAcceptedField(manifest, raw, node, field, "Selected"))
+	current := taskTraceTeamAcknowledgeSnapshots(raw, manifest)
+	require.Equal(t, "Selected", current[0].Base[node].Title)
+	second := taskTraceTeamResolutionRecord{
+		ID: "second", NodeID: node, Field: field, Value: "Later",
+		Compared: []string{taskTraceTeamVersion("Later"), taskTraceTeamVersion("Second alternative")},
+	}
+	second.rememberReviewedDevices(first, first.reviewSources(current, raw))
+	require.Equal(t, first.ReviewedDevices, second.ReviewedDevices)
+	require.Equal(t, "Selected", current[0].Base[node].Title, "comparison must not mutate the live view")
+	binding := &TaskTraceTeamBinding{Base: taskTraceTeamCopyBase(published.Base)}
+	require.False(t, second.pendingContentEdit(binding, &published, published, manifest.AcceptedFields))
+	undo := published
+	undo.Tasks = []TaskTraceTeamTask{{NodeID: node, Title: "Initial"}}
+	require.True(t, second.pendingContentEdit(binding, &published, undo, manifest.AcceptedFields))
+	require.Equal(t, "Selected", binding.Base[node].Title)
+
+	// A changed publication no longer matches that receipt. A writer that
+	// already imported the first choice uses the filtered view as usual.
+	changed := []TaskTraceTeamSnapshot{undo}
+	second.rememberReviewedDevices(first, first.reviewSources(current, changed))
+	require.Empty(t, second.ReviewedDevices)
+	current[0].ResolutionAcks = map[string]string{"root:title": first.ID}
+	require.Equal(t, current, first.reviewSources(current, raw))
+}

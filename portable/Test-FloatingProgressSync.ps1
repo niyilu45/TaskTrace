@@ -176,6 +176,8 @@ internal sealed partial class FloatingWindow {
         Func<string,string> para=letters=>String.Concat(letters.Select(ch=>"<p>"+ch+"</p>"));
         foreach(var tc in new[]{
             new[]{"AB","ABC","AXC","AXC"},new[]{"AB","CAB","CYB","CYB"},new[]{"AB","AXB","YXB","YXB"},
+            new[]{"AB","ABCD","AXC","AXCD"},new[]{"AB","ABC","AXCD","AXCD"},new[]{"AB","DCAB","CYB","DCYB"},
+            new[]{"AB","CAB","DCYB","DCYB"},new[]{"AB","ABDC","AXC","AXDC"},new[]{"AB","CDAB","CYB","CDYB"},
             new[]{"AB","ABC","AXCC","AXCC"},new[]{"AB","CAB","AXC","CAXC"},new[]{"A","CAD","CXD","CXD"}
         }) {
             var drafts=new[]{para(tc[1]),para(tc[2])};

@@ -817,6 +817,12 @@ describe('offline revisions of the same shared progress', () => {
 
 	it.each([
 		['AB', 'ABC', 'AXC', 'AXC'],
+		['AB', 'ABCD', 'AXC', 'AXCD'],
+		['AB', 'ABC', 'AXCD', 'AXCD'],
+		['AB', 'DCAB', 'CYB', 'DCYB'],
+		['AB', 'CAB', 'DCYB', 'DCYB'],
+		['AB', 'ABDC', 'AXC', 'AXDC'],
+		['AB', 'CDAB', 'CYB', 'CDYB'],
 		['AB', 'CAB', 'CYB', 'CYB'],
 		['AB', 'AXB', 'YXB', 'YXB'],
 		['AB', 'ABC', 'AXCC', 'AXCC'],

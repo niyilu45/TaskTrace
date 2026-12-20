@@ -2120,11 +2120,92 @@ func taskTraceTeamConflictID(shareID, node, field string, options []TaskTraceTea
 const taskTraceTeamSharedVersion = "已同步版本" //nolint:gosmopolitan // Shown as the source of an already synchronized edit.
 
 func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field string, base string, requiredResolution string, localTasks ...TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
-	type fieldValue struct {
-		value  string
-		actors []string
+	return new(taskTraceMergedText).findField(snapshots, node, field, base, requiredResolution, localTasks...)
+}
+
+type taskTraceFieldValueGroup struct {
+	value  string
+	actors []string
+}
+
+type taskTraceFieldVersions struct {
+	values                                   map[string]*taskTraceFieldValueGroup
+	paragraphs                               []taskTraceParagraphEdit
+	paragraphAuthors                         []string
+	concurrent, direct, unverified, verified bool
+}
+
+// Only a writer that saw an explicit baseline can confirm an older edit.
+// Legacy peers may omit status or manual completion entirely.
+func taskTraceExplicitField(field, base, next string, prior TaskTraceTeamBase, task TaskTraceTeamTask) bool {
+	switch field {
+	case "title", "description":
+		return base != "" && next != ""
+	case "status":
+		return prior.Status != "" && task.Status != ""
+	case "percent_done":
+		return prior.CompletionKnown
+	default:
+		return false
 	}
-	values := map[string]*fieldValue{}
+}
+
+func (v *taskTraceFieldVersions) observe(snapshot TaskTraceTeamSnapshot, node, field, base, baseValue string) {
+	task, ok := taskTraceTeamTaskMap(snapshot)[node]
+	if !ok || (field == "percent_done" && task.PercentDone == nil) {
+		return
+	}
+	item := strings.HasPrefix(field, "outstanding:")
+	value := taskTraceTeamFieldValue(task, field)
+	if item {
+		value = taskTraceRetainOutstandingCompletion(value, base)
+	}
+	canonical := taskTraceTeamCanonicalFieldValue(task, field, value)
+	if canonical == baseValue {
+		return
+	}
+	before := baseValue
+	prior, exists := snapshot.Base[node]
+	if exists {
+		raw := taskTraceTeamBaseValue(prior, field)
+		if item {
+			raw = taskTraceRetainOutstandingCompletion(raw, base)
+		}
+		before = taskTraceTeamCanonicalFieldValue(task, field, raw)
+		if !prior.inferred && before == baseValue && taskTraceExplicitField(field, baseValue, canonical, prior, task) {
+			v.direct = true
+		}
+	}
+	if canonical == before {
+		return
+	}
+	v.concurrent = v.concurrent || before != baseValue
+	// Permission filtering can fill missing legacy fields with the shared
+	// value. Keep new items and explicit removals on their usual paths.
+	if prior.inferred && baseValue != "" && (!item || canonical != "") {
+		v.unverified = true
+	} else {
+		v.verified = true
+	}
+	if field == "description" {
+		if !exists || prior.inferred {
+			before = ""
+		}
+		v.paragraphs = append(v.paragraphs, taskTraceParagraphEdit{before, canonical})
+		v.paragraphAuthors = append(v.paragraphAuthors, snapshot.Actor)
+	}
+	if v.values[canonical] == nil {
+		// Resolve the original author's image paths before combining the
+		// attachment tables. Numeric URLs are local to each computer.
+		if field == "description" || item {
+			value = taskTraceTeamCanonicalAttachmentPaths(value, task.Attachments)
+		}
+		v.values[canonical] = &taskTraceFieldValueGroup{value: value}
+	}
+	v.values[canonical].actors = append(v.values[canonical].actors, snapshot.Actor)
+}
+
+func (result *taskTraceMergedText) findField(snapshots []TaskTraceTeamSnapshot, node, field string, base string, requiredResolution string, localTasks ...TaskTraceTeamTask) (string, []TaskTraceTeamConflictOption, bool) {
 	baseTask := TaskTraceTeamTask{}
 	if len(localTasks) > 0 {
 		baseTask = localTasks[0]
@@ -2139,105 +2220,39 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 	}
 	baseValue := taskTraceTeamCanonicalFieldValue(baseTask, field, base)
 	key := node + ":" + field
-	var paragraphs []taskTraceParagraphEdit
-	var paragraphAuthors []string
-	var concurrentWithCanonical, directTaskEdit bool
-	var unverified, verified bool
+	v := taskTraceFieldVersions{values: map[string]*taskTraceFieldValueGroup{}}
 	for _, snapshot := range snapshots {
-		if requiredResolution != "" && snapshot.ResolutionAcks[key] != requiredResolution {
-			continue
-		}
-		task, ok := taskTraceTeamTaskMap(snapshot)[node]
-		if !ok {
-			continue
-		}
-		if field == "percent_done" && task.PercentDone == nil {
-			continue
-		} // Legacy peers cannot clear manual completion.
-		value := taskTraceTeamFieldValue(task, field)
-		if strings.HasPrefix(field, "outstanding:") {
-			value = taskTraceRetainOutstandingCompletion(value, base)
-		}
-		canonical := taskTraceTeamCanonicalFieldValue(task, field, value)
-		// An edit already equal to the shared value is not a competing change.
-		if canonical == baseValue {
-			continue
-		}
-		snapshotBaseCanonical := baseValue
-		if snapshotBase, exists := snapshot.Base[node]; exists {
-			snapshotBaseValue := taskTraceTeamBaseValue(snapshotBase, field)
-			if strings.HasPrefix(field, "outstanding:") {
-				snapshotBaseValue = taskTraceRetainOutstandingCompletion(snapshotBaseValue, base)
-			}
-			snapshotBaseCanonical = taskTraceTeamCanonicalFieldValue(task, field, snapshotBaseValue)
-			// An edit from the current shared state can confirm an offline
-			// writer's choice. Never count inferred or legacy defaults as proof.
-			if !snapshotBase.inferred && snapshotBaseCanonical == baseValue &&
-				(((field == "title" || field == "description") && baseValue != "" && canonical != "") ||
-					(field == "status" && snapshotBase.Status != "" && task.Status != "") ||
-					(field == "percent_done" && snapshotBase.CompletionKnown)) {
-				directTaskEdit = true
-			}
-		}
-		if canonical != snapshotBaseCanonical {
-			// A missing legacy baseline was filled with the current shared
-			// value for permission filtering. It is not evidence the writer
-			// actually edited that version. Keep new rows and explicit removals
-			// on their usual paths.
-			if snapshot.Base[node].inferred && baseValue != "" && (!strings.HasPrefix(field, "outstanding:") || canonical != "") {
-				unverified = true
-			} else {
-				verified = true
-			}
-			if field == "description" {
-				// An older peer with no explicit baseline cannot prove that
-				// only a particular paragraph changed.
-				before := snapshotBaseCanonical
-				if parent, known := snapshot.Base[node]; !known || parent.inferred {
-					before = ""
-				}
-				paragraphs = append(paragraphs, taskTraceParagraphEdit{before, canonical})
-				paragraphAuthors = append(paragraphAuthors, snapshot.Actor)
-			}
-			if values[canonical] == nil {
-				// Distinct computers can assign the very same numeric URL to
-				// different images. Resolve the winning author's links before
-				// combining the attachment tables of all collaborators.
-				if field == "description" || strings.HasPrefix(field, "outstanding:") {
-					value = taskTraceTeamCanonicalAttachmentPaths(value, task.Attachments)
-				}
-				values[canonical] = &fieldValue{value: value}
-			}
-			values[canonical].actors = append(values[canonical].actors, snapshot.Actor)
-			if snapshotBaseCanonical != baseValue && canonical != baseValue {
-				concurrentWithCanonical = true
-			}
+		if requiredResolution == "" || snapshot.ResolutionAcks[key] == requiredResolution {
+			v.observe(snapshot, node, field, base, baseValue)
 		}
 	}
+	values, paragraphs, paragraphAuthors := v.values, v.paragraphs, v.paragraphAuthors
+	concurrentWithCanonical := v.concurrent
 	if len(values) == 0 {
 		return base, nil, false
 	}
-	if len(values) == 1 && unverified && !verified {
+	if len(values) == 1 && v.unverified && !v.verified {
 		concurrentWithCanonical = true
 	}
-	if len(values) == 1 && (!concurrentWithCanonical || directTaskEdit) {
+	if len(values) == 1 && (!concurrentWithCanonical || v.direct) {
 		for _, grouped := range values {
 			return grouped.value, nil, false
 		}
 	}
 	if plan, ok := taskTracePlanParagraphs(baseValue, paragraphs); ok {
 		if !plan.disputed {
+			result.edits, result.value = paragraphs, plan.base
 			return plan.base, nil, false
 		}
 		// Present alternatives for the disputed paragraphs only. Selecting
 		// the shared version must also preserve independent contributions.
-		projected := map[string]*fieldValue{}
+		projected := map[string]*taskTraceFieldValueGroup{}
 		for i, choice := range plan.choices {
 			if choice == plan.base {
 				continue
 			}
 			if projected[choice] == nil {
-				projected[choice] = &fieldValue{value: choice}
+				projected[choice] = &taskTraceFieldValueGroup{value: choice}
 			}
 			projected[choice].actors = append(projected[choice].actors, paragraphAuthors[i])
 		}
@@ -2247,7 +2262,7 @@ func taskTraceTeamFindField(snapshots []TaskTraceTeamSnapshot, node, field strin
 		}
 	}
 	if concurrentWithCanonical {
-		values[baseValue] = &fieldValue{value: base, actors: []string{taskTraceTeamSharedVersion}}
+		values[baseValue] = &taskTraceFieldValueGroup{value: base, actors: []string{taskTraceTeamSharedVersion}}
 	}
 	options := make([]TaskTraceTeamConflictOption, 0, len(values))
 	for _, grouped := range values {
@@ -3354,7 +3369,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			if resolution, ok := resolutions[key]; ok {
 				required = resolution.ID
 			}
-			value, options, conflict := taskTraceTeamFindMergeField(snapshots, &manifest, node, field, taskTraceTeamBaseValue(base, field), required, localTask)
+			var mergedText taskTraceMergedText
+			value, options, conflict := mergedText.findMergeField(snapshots, &manifest, node, field, taskTraceTeamBaseValue(base, field), required, localTask)
 			if conflict {
 				if hasLocalTask {
 					if unresolvedBases[node] == nil {
@@ -3377,7 +3393,7 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			if taskTraceTeamRememberAcceptedField(&manifest, observedSnapshots, node, field, accepted) {
 				manifestBaseChanged = true
 			}
-			if taskTraceRememberParagraphDeltas(&manifest, snapshots, node, field, required, accepted) {
+			if mergedText.rememberParagraphDeltas(&manifest, snapshots, node, field, required, accepted) {
 				manifestBaseChanged = true
 			}
 			switch field {
