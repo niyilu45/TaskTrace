@@ -191,6 +191,30 @@ func TestTaskTraceTeamItemFieldMerge(t *testing.T) {
 		return TaskTraceTeamSnapshot{Actor: actor, DeviceID: actor, Base: map[string]TaskTraceTeamBase{"root": {Outstanding: list(before)}}, Tasks: []TaskTraceTeamTask{{NodeID: "root", Outstanding: list(after)}}}
 	}
 	canonical := func(s string) string { return taskTraceTeamCanonicalFieldValue(TaskTraceTeamTask{}, field, s) }
+	t.Run("RecheckedWhileOffline", func(t *testing.T) {
+		completed := func(stamp string) string {
+			return state(` data-done="true" data-completed-at="`+stamp+`"`) + body
+		}
+		first := completed("2026-12-18T07:00:00.000Z")
+		same := completed("2026-12-18T15:00:00+08:00")
+		again := completed("2026-12-18T07:00:00.0000001Z")
+		checked := peer("a", first, again)
+		open := peer("b", first, state("")+body+note)
+		for _, pair := range [][]TaskTraceTeamSnapshot{{checked, open}, {open, checked}} {
+			_, options, ok := taskTraceMergeItemParts(pair, "root", field, first, TaskTraceTeamTask{})
+			require.True(t, ok)
+			require.Len(t, options, 2)
+			require.ElementsMatch(t, []string{canonical(again + note), canonical(state("") + body + note)},
+				[]string{canonical(options[0].Value), canonical(options[1].Value)})
+		}
+		merged, options, ok := taskTraceMergeItemParts([]TaskTraceTeamSnapshot{open}, "root", field, same, TaskTraceTeamTask{})
+		require.True(t, ok)
+		require.Empty(t, options, "a timezone conversion is not a recheck")
+		require.Equal(t, canonical(state("")+body+note), canonical(merged))
+		require.False(t, taskTraceItemDeltaAccepted(checked, checked.Tasks[0], field, canonical(again), canonical(body+note)))
+		require.False(t, taskTraceItemDeltaAccepted(checked, checked.Tasks[0], field, canonical(again), canonical(same+note)))
+		require.True(t, taskTraceItemDeltaAccepted(checked, checked.Tasks[0], field, canonical(again), canonical(again+note)))
+	})
 	t.Run("IndependentChangesAndReplay", func(t *testing.T) {
 		base := state(` data-progress="80"`) + body + note
 		reset := peer("a", base, state(` data-progress="0"`)+body+note)

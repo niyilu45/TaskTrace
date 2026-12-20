@@ -157,6 +157,13 @@ export function sameOutstandingItem(previous: OutstandingItem, current: Outstand
 	return outstandingComment([previous]) === outstandingComment([current])
 }
 
+// A new draft does not set progress. A peer may already have checked it
+// off or changed its percentage before the creator receives a reply.
+export function matchesOutstandingAppend(current: OutstandingItem, submitted: OutstandingItem) {
+	if (submitted.done || submitted.completedAt || manualCompletion(submitted.completion)) return sameOutstandingItem(current, submitted)
+	return sameOutstandingItem(current, {...submitted, done: current.done, completedAt: current.completedAt, completion: current.completion})
+}
+
 function outstandingChangeApplied(current: ReturnType<typeof sharedOutstanding>, items: OutstandingItem[]) {
 	if (!items.length) return !current.items.length
 	return !!current.id && outstandingComment(current.items) === outstandingComment(items)
@@ -168,7 +175,7 @@ function receiptFor(before: OutstandingItem[], submitted: OutstandingItem[]) {
 	if (submitted.length > before.length && before.every((item, i) => sameOutstandingItem(item, submitted[i]))) {
 		const added = submitted.slice(before.length)
 		return (current: ReturnType<typeof sharedOutstanding>) => !!current.id && added.every(row =>
-			current.items.some(item => item.id === row.id && sameOutstandingItem(item, row)))
+			current.items.some(item => item.id === row.id && matchesOutstandingAppend(item, row)))
 	}
 	return (current: ReturnType<typeof sharedOutstanding>) => outstandingChangeApplied(current, submitted)
 }

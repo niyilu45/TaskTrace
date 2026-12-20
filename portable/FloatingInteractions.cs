@@ -379,7 +379,7 @@ internal sealed partial class FloatingWindow {
         if(!String.IsNullOrWhiteSpace(outstandingId))payload["outstanding_id"]=outstandingId;
         await Api("PUT","/tasktrace/tasks/"+taskId+"/priority",payload);
     }
-    async Task<SharedList> UpdateOutstandingState(long taskId,string itemId,bool? done,int? priority) {
+    async Task<SharedList> UpdateOutstandingState(long taskId,string itemId,bool? done,int? priority,OutstandingLeaf displayed=null) {
         if(!done.HasValue && priority.HasValue) {
             await SavePersonalPriority(taskId,priority.Value,itemId);
             return null;
@@ -391,6 +391,7 @@ internal sealed partial class FloatingWindow {
         int selectedPriority=priority.HasValue?Math.Max(0,Math.Min(9,priority.Value)):item.Priority;
         if(!changeDone && selectedPriority==item.Priority)return shared;
         if(changeDone) {
+            if(displayed!=null && !SameOutstandingState(item,displayed.Done,displayed.CompletedAt))throw new Exception(OutstandingStateConflict);
             item.Done=done.Value;
             item.CompletedAt=item.Done?DateTimeOffset.UtcNow.ToString("o"):null;
         }

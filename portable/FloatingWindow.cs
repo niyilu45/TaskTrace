@@ -1576,7 +1576,7 @@ internal sealed partial class FloatingWindow : Form {
         bool saved=false;
         try {
             SharedList current;
-            using(BeginFloatingSave())current=await UpdateOutstandingState(leaf.TaskId,leaf.Id,done,null);
+            using(BeginFloatingSave())current=await UpdateOutstandingState(leaf.TaskId,leaf.Id,done,null,leaf);
             saved=true;
             if(filterDataReady && taskCache.ContainsKey(leaf.TaskId))filterSharedLists[leaf.TaskId]=current;
             if(!await LoadTasks(false,true))SignalAutoRefreshChange();
@@ -1929,6 +1929,7 @@ internal sealed partial class FloatingWindow : Form {
             var completedAgain=ReadShared(await ReadHistory(childId)).Items.Single();
             if(!completedAgain.Done || String.IsNullOrWhiteSpace(completedAgain.CompletedAt) || completionPending || busy)
                 throw new Exception("Checking an outstanding item did not save and refresh its completion");
+            sharedLeaf=tasks.Nodes.Cast<TreeNode>().Single(node=>node.Tag is OutstandingLeaf);
             await CompleteOutstanding((OutstandingLeaf)sharedLeaf.Tag,false);
             grayCompleted=styleGrayBeforeTest;strikeCompleted=styleStrikeBeforeTest;completedHideDelayMinutes=hideDelayBeforeTest;tasks.StrikeCompleted=strikeCompleted;
             await UpdateOutstandingState(childId,"test-two",null,4);var updatedShared=ReadShared(await ReadHistory(childId));

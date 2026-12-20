@@ -400,8 +400,9 @@ import {computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch} fr
 import {useTasktraceTaskChanges} from '@/composables/useTasktraceTaskChanges'
 import {useTasktraceUndoGuard, undoInProgress, undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {tasksRead, patchTasksRead, tasksPersonalPriorityUpdate} from '@/client/generated'
-import {sharedOutstanding, readTaskHistory, changeOutstanding, sameOutstandingItem, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
+import {sharedOutstanding, readTaskHistory, changeOutstanding, matchesOutstandingAppend, sameOutstandingItem, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
+import {sameInstant} from '@/helpers/time/outstandingTime'
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
 import {dataUrlAsFile, deleteTaskTraceDraft, fileAsDataUrl, readTaskTraceDraft, writeTaskTraceDraft} from '@/helpers/tasktraceDraftCache'
 import {attachmentImageKey, deduplicateHtmlImages} from '@/helpers/tasktraceImages'
@@ -845,9 +846,6 @@ function delayCompletedItem(id: string) {
 function itemReminder(item: OutstandingItem) {
 	return new TaskReminderModel({reminder: item.reminderAt ? new Date(item.reminderAt) : null, repeatRule: item.repeatRule || ''})
 }
-function sameInstant(a?: string, b?: string) {
-	return a === b || (!!a && !!b && Date.parse(a) === Date.parse(b))
-}
 
 function sameSchedule(a: OutstandingItem, b: OutstandingItem) {
 	return sameInstant(a.reminderAt, b.reminderAt) && (a.repeatRule || '') === (b.repeatRule || '')
@@ -1099,13 +1097,12 @@ async function save() {
 			if (current) return existing.map(item => item.id === targetId ? {...item, html, note, priority} : item)
 			const added = {id: savedDraft.itemId, html, note, done: false, priority: savedDraft.priority}
 			const previous = existing.find(item => item.id === added.id)
-			if (previous && sameOutstandingItem(previous, added)) return existing
-			// The initial insert may have committed after the timeout check.
-			// A newer draft can replace only that exact submitted item.
+			if (previous && matchesOutstandingAppend(previous, added)) return existing
+			// Replace only fields owned by the exact draft that timed out.
 			const pending = pendingAdds.get(savedDraft)
-			if (previous && (!pending || !sameOutstandingItem(previous, pending))) throw new Error('Outstanding edit conflict')
+			if (previous && (!pending || !matchesOutstandingAppend(previous, pending))) throw new Error('Outstanding edit conflict')
 			submittedAdd = added
-			return previous ? existing.map(item => item === previous ? added : item) : [...existing, added]
+			return previous ? existing.map(item => item === previous ? {...item, html, note, priority} : item) : [...existing, added]
 		})
 		// The content write already includes the local priority. A second
 		// preference request could race team sync and report a saved item as failed.

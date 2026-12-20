@@ -86,6 +86,40 @@ func TestTaskTraceTeamWholeItemChoices(t *testing.T) {
 	}
 }
 
+func TestTaskTraceReapplyTitleDecision(t *testing.T) {
+	img := func(digit string) string {
+		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`
+	}
+	a, b, c := img("a"), img("b"), img("c")
+	conflict := func(left, right string) TaskTraceTeamConflict {
+		return TaskTraceTeamConflict{Field: "outstanding:entry", Base: left, Options: []TaskTraceTeamConflictOption{
+			{Author: "first", Value: left},
+			{Author: "second", Value: right},
+		}}
+	}
+	for _, tc := range []struct {
+		name, left, right, newLeft, newRight string
+		want                                 bool
+	}{
+		{"removed shared picture", "Left" + c, "Right" + c, "Left", "Right", true},
+		{"changed shared title", "Old" + a, "Old" + b, "New" + a, "New" + b, true},
+		{"changed disputed title", "Left" + c, "Right" + c, "Edited", "Right", false},
+		{"changed disputed photo", "Old" + a, "Old" + b, "New" + a, "New" + c, false},
+		{"edited one alternative only", "Left" + c, "Right" + c, "Left", "Right" + c, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original, fresh := conflict(tc.left, tc.right), conflict(tc.newLeft, tc.newRight)
+			for i, choice := range original.Options {
+				got, ok := original.reapplyItemChoice(fresh, choice.Value)
+				require.Equal(t, tc.want, ok)
+				if ok {
+					require.Equal(t, parseTeamItemParts(fresh.Options[i].Value), parseTeamItemParts(got))
+				}
+			}
+		})
+	}
+}
+
 func TestTaskTraceReapplyNoteDecision(t *testing.T) {
 	img := func(digit string) string {
 		return `<img src="tasktrace-team-attachment:` + strings.Repeat(digit, 64) + `"/>`

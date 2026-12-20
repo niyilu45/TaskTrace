@@ -2,6 +2,7 @@ import type {TaskTraceTeamConflict} from '@/client/generated'
 import {manualCompletion} from './tasktraceCompletion'
 import {repeatRuleText} from './reminderRepeat'
 import {attachmentImageKey} from './tasktraceImages'
+import {outstandingCompletionLabel} from './time/outstandingTime'
 
 export type ConflictDetail = {key: string, label: string, text: string, images?: string, comparison: string}
 export function conflictFieldLabel(field = '') {
@@ -59,14 +60,14 @@ export function conflictDetails(field = '', value = ''): ConflictDetail[] {
 		if (!value) return [plain('presence', '条目', '此版本不保留该遗留事项')]
 		const doc = new DOMParser().parseFromString(value, 'text/html')
 		const state = doc.querySelector('[data-tasktrace-outstanding-state], li[data-id]')
-		const done = state?.getAttribute('data-done') === 'true'
+		const done = outstandingCompletionLabel(state?.getAttribute('data-done') === 'true', state?.getAttribute('data-completed-at'))
 		const reminder = state?.getAttribute('data-reminder') || ''
 		const repeat = state?.getAttribute('data-reminder-repeat') || ''
 		const note = doc.querySelector('aside[data-tasktrace-outstanding-note]')
 		const noteHtml = note?.innerHTML || ''
 		note?.remove()
 		doc.querySelectorAll('[data-tasktrace-outstanding-state]').forEach(node => node.remove())
-		const details = [plain('presence', '条目', '保留遗留事项'), richDetail('content', '内容', doc.body.innerHTML), plain('done', '完成状态', done ? '已完成' : '未完成'), richDetail('note', '备注', noteHtml)]
+		const details = [plain('presence', '条目', '保留遗留事项'), richDetail('content', '内容', doc.body.innerHTML), plain('done', '完成状态', done), richDetail('note', '备注', noteHtml)]
 		details.push(plain('completion', '填写完成度', `${manualCompletion(state?.getAttribute('data-progress'))}%`))
 		details.push(plain('reminder', '提醒时间', reminder ? (Number.isNaN(Date.parse(reminder)) ? reminder : new Date(reminder).toLocaleString()) : '未设置'))
 		details.push(plain('repeat', '周期提醒', repeatRuleText(repeat) || repeat || '不重复'))

@@ -74,6 +74,19 @@ describe('shared outstanding save recovery', () => {
 		expect(update).not.toHaveBeenCalled()
 	})
 
+	it('recognizes an appended row after a peer changed its progress before the receipt', async () => {
+		create.mockImplementationOnce(async ({body}) => {
+			history.push({id: 120, comment: body.comment!.replace('data-progress="0"', 'data-progress="40"')})
+			throw new TaskSaveTimeoutError()
+		})
+		const append = vi.fn((items: OutstandingItem[]) => [...items, added])
+		const saved = await changeOutstanding(42, append)
+		expect(saved).toMatchObject([{id: added.id, completion: 40}])
+		expect(append).toHaveBeenCalledOnce()
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+	})
+
 	it('creates the first shared item without any daily progress', async () => {
 		const saved = await changeOutstanding(42, add)
 		expect(saved.map(item => item.id)).toEqual([added.id])

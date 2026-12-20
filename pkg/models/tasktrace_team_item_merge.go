@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/net/html"
 )
@@ -82,6 +83,21 @@ func (p *teamItemParts) render() string {
 	return value
 }
 
+// Two checked rows can represent different completions. A stale uncheck must
+// not quietly erase a later recheck. Legacy rows with no usable timestamp
+// only describe a boolean, and equivalent time zones are the same event.
+func (p teamItemParts) changed(part int, before teamItemParts) bool {
+	if p.fields[part] != before.fields[part] {
+		return true
+	}
+	if part != itemCompletion || p.completedAt == before.completedAt || p.completedAt == "" || before.completedAt == "" {
+		return false
+	}
+	a, errA := time.Parse(time.RFC3339Nano, p.completedAt)
+	b, errB := time.Parse(time.RFC3339Nano, before.completedAt)
+	return errA == nil && errB == nil && !a.Equal(b)
+}
+
 // Compare each writer with their own baseline, including a writer who has
 // missed intermediate syncs. New entries and deletions still use the existing
 // item identity and removal checks.
@@ -123,19 +139,26 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 		}
 		edits = append(edits, edit{snapshot.Actor, before, after})
 		for i, value := range after.fields {
-			if value == before.fields[i] || value == shared.fields[i] {
+			if !after.changed(i, before) || !after.changed(i, shared) {
 				continue
 			}
-			if shared.fields[i] != before.fields[i] {
+			if shared.changed(i, before) {
+				// Both writers checked the item. Keep the published time.
+				if i == itemCompletion && shared.fields[i] == value {
+					continue
+				}
 				concurrent[i] = true
 				disputed[i] = true
-			} else if merged.fields[i] != shared.fields[i] && merged.fields[i] != value {
+			}
+			pending := merged.changed(i, shared)
+			if pending && merged.fields[i] != value {
 				disputed[i] = true
 			}
-			merged.fields[i] = value
-			if i == itemCompletion && (merged.completedAt == "" || (after.completedAt != "" && after.completedAt < merged.completedAt)) {
-				merged.completedAt = after.completedAt
+			if pending && i == itemCompletion && merged.fields[i] == value && merged.completedAt != "" &&
+				(after.completedAt == "" || after.completedAt >= merged.completedAt) {
+				continue
 			}
+			merged.copyField(i, after)
 		}
 	}
 	for _, part := range []int{itemBody, itemNote} {
@@ -191,11 +214,11 @@ func taskTraceMergeItemParts(snapshots []TaskTraceTeamSnapshot, node, field, bas
 	for _, change := range edits {
 		variant := merged
 		for i, conflict := range disputed {
-			if conflict && change.after.fields[i] != change.before.fields[i] && change.after.fields[i] != shared.fields[i] {
+			if conflict && change.after.changed(i, change.before) && change.after.changed(i, shared) {
 				variant.copyField(i, change.after)
 			}
 		}
-		if variant.fields != merged.fields {
+		if variant.fields != merged.fields || variant.changed(itemCompletion, merged) {
 			value := variant.render()
 			choices[value] = append(choices[value], change.author)
 		}
@@ -237,7 +260,7 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	partial := false
 	before, after, result := parseTeamItemParts(previous), parseTeamItemParts(current), parseTeamItemParts(accepted)
 	for i, value := range after.fields {
-		if value != before.fields[i] && value != result.fields[i] {
+		if after.changed(i, before) && (value != result.fields[i] || (i == itemCompletion && !result.changed(i, before))) {
 			if (i == itemBody || i == itemNote) && paragraphs {
 				planner := taskTracePlanItemNote
 				if i == itemBody {

@@ -10,6 +10,19 @@ describe('team conflict differences', () => {
 		expect(details.find(item => item.key === 'done')?.text).toBe('已完成')
 		expect(details.find(item => item.key === 'reminder')?.text).not.toBe('未设置')
 	})
+	it('shows when each completion happened, down to the original fraction of a second', () => {
+		function status(time: string, done = true) {
+			const value = `<span data-tasktrace-outstanding-state="true" data-done="${done}" data-completed-at="${time}" hidden></span>核对`
+			return conflictDetails('outstanding:item', value).find(item => item.key === 'done')?.text
+		}
+		const first = status('2026-12-18T07:00:00.1234567Z')
+		expect(first).toContain('已完成（')
+		expect(first).toContain('.1234567')
+		expect(status('2026-12-18T15:00:00.123456700+08:00')).toBe(first)
+		expect(status('2026-12-18T07:00:00.1234568Z')).not.toBe(first)
+		expect(status('invalid')).toBe('已完成')
+		expect(status('2026-12-18T07:00:00Z', false)).toBe('未完成')
+	})
 	it('distinguishes deletion from an empty description', () => {
 		expect(conflictDetails('outstanding:one', '')[0].text).toContain('不保留')
 		expect(conflictDetails('description', '')[0].text).toBe('无')

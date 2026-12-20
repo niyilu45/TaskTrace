@@ -262,6 +262,66 @@ internal sealed partial class FloatingWindow {
         Check(ApplyOutstandingCompletion(item,shown,80)&&item.Completion==80&&item.NoteHtml=="Keep","current selection did not update the percentage alone");
         Console.WriteLine("PASS stale and concurrent completion values on tasks and outstanding items.");
     }
+    internal async Task TestOutstandingStateConflicts(SelectionApi api) {
+        const long id=92;
+        const string first="2026-12-09T01:02:03.000Z",again="2026-12-09T01:02:03.200Z";
+        var completed=new PendingItem{Id="shared",Html="<p>Original</p>",NoteHtml="<p>Note</p>",Done=true,CompletedAt=first,Completion=40};
+        var peer=completed.Copy();peer.CompletedAt=again;peer.Completion=75;
+        peer.Html="<p>Renamed</p><p><img src='/image/new'></p>";peer.NoteHtml="<p>Edited</p>";
+        var shown=SelectionLeaf(id,completed.Id,"Shared");
+        var leaf=(OutstandingLeaf)shown.Tag;leaf.Done=true;leaf.CompletedAt=first;leaf.Completion=40;
+        int writes=api.Writes.Count;
+        api.Lists[id]=OutstandingListHtml(new[]{peer});
+        api.FailProjects=true;
+        await CompleteOutstanding(leaf,false);
+        timer.Stop();api.FailProjects=false;
+        Check(api.Writes.Count==writes && lastError.Contains("完成状态"),"Stale checkbox erased a newer completion from the same second");
+
+        api.Lists[id]=OutstandingListHtml(new[]{completed});
+        int reads=api.Reads;
+        api.BeforeListRead=taskId=>{
+            if(taskId==id && api.Reads==reads+2)api.Lists[id]=OutstandingListHtml(new[]{peer});
+        };
+        bool blocked=false;
+        try{await UpdateOutstandingState(id,completed.Id,false,null);}catch(Exception error){blocked=error.Message.Contains("完成状态");}
+        finally{api.BeforeListRead=null;}
+        Check(blocked && api.Writes.Count==writes,"Reopen erased a newer completion between the initial check and the write");
+
+        var pending=completed.Copy();pending.Done=false;pending.CompletedAt=null;
+        var other=completed.Copy();other.Id="other";
+        var current=SelectionLeaf(id,other.Id,"Current");
+        var currentLeaf=(OutstandingLeaf)current.Tag;currentLeaf.Done=true;currentLeaf.CompletedAt="2026-12-09T09:02:03+08:00";
+        api.Lists[id]=OutstandingListHtml(new[]{peer,other});
+        var result=await SaveSelectedStates(new List<TreeNode>{shown,current},false,null);
+        var saved=ReadShared(await ReadHistory(id));
+        Check(result.Failures.Count==1 && result.Saved==1 && SameOutstandingItem(saved.Items[0],peer) &&
+            !saved.Items[1].Done && String.IsNullOrEmpty(saved.Items[1].CompletedAt),"Mixed batch either erased a newer completion or blocked an equivalent timestamp");
+        api.Lists[id]=OutstandingListHtml(new[]{pending});
+        result=await SaveSelectedStates(new List<TreeNode>{shown},true,null);
+        Check(result.Failures.Count==1 && api.Writes.Count==writes+1,"Batch silently reverted another member's reopen");
+        result=await SaveSelectedStates(new List<TreeNode>{shown},false,null);
+        Check(result.Unchanged==1 && api.Writes.Count==writes+1,"Convergent reopen sent another write");
+
+        api.Lists[id]=OutstandingListHtml(new[]{completed});
+        var progress=ReadShared(await ReadHistory(id));progress.Items[0].Completion=90;
+        var updated=peer.Copy();updated.Completion=completed.Completion;
+        api.Lists[id]=OutstandingListHtml(new[]{updated});
+        await WriteShared(id,progress);
+        updated.Completion=90;
+        Check(SameOutstandingItem(ReadShared(await ReadHistory(id)).Items.Single(),updated),"Manual percentage lost a simultaneous title, note, picture or newer completion");
+        var editor=ReadShared(await ReadHistory(id));editor.Items[0].NoteHtml="<p>Another note</p>";
+        await UpdateOutstandingState(id,completed.Id,false,null);
+        await WriteShared(id,editor);
+        updated.NoteHtml=editor.Items[0].NoteHtml;updated.Done=false;updated.CompletedAt=null;
+        Check(SameOutstandingItem(ReadShared(await ReadHistory(id)).Items.Single(),updated),"Stale note editor reverted a reopen");
+        writes=api.Writes.Count;
+        editor.Items[0].Completion=50;
+        api.Lists[id]=OutstandingListHtml(new[]{other});
+        blocked=false;
+        try{await WriteShared(id,editor);}catch(Exception error){blocked=error.Message.Contains("删除或移动");}
+        Check(blocked && api.Writes.Count==writes,"Stale percentage restored a moved or removed row");
+        Console.WriteLine("PASS stale checkbox and batch guards on both reads, equivalent instants, convergent reopen, concurrent percentage, title, note, picture and removal.");
+    }
     internal async Task TestOutstandingCheckboxSave(SelectionApi api) {
         const long id=91;
         const string otherTimestamp="2026-12-09T01:02:03.000Z";
@@ -292,6 +352,7 @@ internal sealed partial class FloatingWindow {
         Check(list.Items[0].Done && api.Writes.Count==writes+1,"Lost successful response caused a duplicate or incorrect state");
         Check(status.Text.Contains("已保存") && status.Text.Contains("刷新失败") && !busy,"Post-commit list read failure was reported as an unsuccessful checkbox save");
         api.Denied.Add(id);
+        leaf.Done=true;leaf.CompletedAt=list.Items[0].CompletedAt;
         await CompleteOutstanding(leaf,false);
         timer.Stop();
         list=ReadShared(await ReadHistory(id));
@@ -312,6 +373,10 @@ internal sealed partial class FloatingWindow {
         int writes=api.Writes.Count;result=await SaveSelectedStates(selected,null,0);Check(result.Unchanged==3&&result.Saved==0&&api.Writes.Count==writes,"Unchanged priority generated duplicate writes");
         result=await SaveSelectedStates(selected,true,null);Check(result.Saved==3&&Convert.ToBoolean(api.Tasks[1]["done"]),"Batch completion missed task or outstanding entries");
         shared=ReadShared(await ReadHistory(1));Check(shared.Items[0].Done&&shared.Items[1].Done&&!shared.Items[2].Done&&!String.IsNullOrEmpty(shared.Items[0].CompletedAt),"Completion changed unselected entry or missed completion timestamps");
+        foreach(var row in new[]{a,b}) {
+            var displayed=(OutstandingLeaf)row.Tag;displayed.Done=true;
+            displayed.CompletedAt=shared.Items.Single(item=>item.Id==displayed.Id).CompletedAt;
+        }
         result=await SaveSelectedStates(selected,false,null);shared=ReadShared(await ReadHistory(1));Check(result.Saved==3&&!shared.Items[0].Done&&String.IsNullOrEmpty(shared.Items[0].CompletedAt),"Batch reopen did not clear completion time");
         api.Denied.Add(2);api.Denied.Add(3);selected.Add(SelectionTask(2,"Read-only task"));selected.Add(SelectionLeaf(3,"a","Read-only outstanding"));selected.Add(SelectionLeaf(1,"missing","Moved outstanding"));
         api.PriorityDenied.Add(3);
@@ -331,7 +396,7 @@ internal static class FloatingMultiSelectionTests {
             using(var api=new SelectionApi())using(var window=new FloatingWindow(AppDomain.CurrentDomain.BaseDirectory,api)){
                 int result=0;window.ShowInTaskbar=false;window.Opacity=0;
                 window.Shown+=async delegate {
-                    try{window.TestSelectionAndColors();window.TestBranchMenu(api);window.TestTaskDragRedirect(api);await window.TestBatchWrites(api);await window.TestStateMenu(api);await window.TestOutstandingCheckboxSave(api);await window.TestConcurrentCompletion(api);}
+                    try{window.TestSelectionAndColors();window.TestBranchMenu(api);window.TestTaskDragRedirect(api);await window.TestBatchWrites(api);await window.TestStateMenu(api);await window.TestOutstandingCheckboxSave(api);await window.TestConcurrentCompletion(api);await window.TestOutstandingStateConflicts(api);}
                     catch(Exception error){Console.Error.WriteLine(error);result=1;}finally{window.Close();}
                 };
                 Application.Run(window);if(result!=0)return result;

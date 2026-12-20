@@ -157,12 +157,12 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 		if !slices.Contains(fields, name) {
 			continue
 		}
-		if part == itemNote {
-			note, ok := taskTraceReapplyNoteChoice(before, after, selected.fields[part])
+		if part == itemBody || part == itemNote {
+			value, ok := taskTraceReapplyRichChoice(before, after, part, selected.fields[part])
 			if !ok {
 				return "", false
 			}
-			merged.fields[part] = note
+			merged.fields[part] = value
 			continue
 		}
 		for i, version := range before {
@@ -179,19 +179,23 @@ func (conflict TaskTraceTeamConflict) reapplyItemChoice(fresh TaskTraceTeamConfl
 // the reviewer is deciding. Require exactly the same edit to apply in both
 // directions to every version. A withdrawn, replaced or ambiguous choice
 // must still be reviewed. Always return the current, authorized version.
-func taskTraceReapplyNoteChoice(before, after []teamItemParts, selected string) (string, bool) {
-	oldBase, newBase := before[0].fields[itemNote], after[0].fields[itemNote]
+func taskTraceReapplyRichChoice(before, after []teamItemParts, part int, selected string) (string, bool) {
+	planner := taskTracePlanItemNote
+	if part == itemBody {
+		planner = taskTracePlanTitle
+	}
+	oldBase, newBase := before[0].fields[part], after[0].fields[part]
 	replays := func(from, to, current, want string) bool {
 		if from == to {
 			return current == want
 		}
-		plan, ok := taskTracePlanItemNote(current, []taskTraceParagraphEdit{{from, to}})
+		plan, ok := planner(current, []taskTraceParagraphEdit{{from, to}})
 		return ok && !plan.disputed && plan.base == want
 	}
 	var revised string
 	found := false
 	for i, version := range before {
-		old, fresh := version.fields[itemNote], after[i].fields[itemNote]
+		old, fresh := version.fields[part], after[i].fields[part]
 		if i != 0 && (!replays(oldBase, newBase, old, fresh) || !replays(newBase, oldBase, fresh, old)) {
 			return "", false
 		}

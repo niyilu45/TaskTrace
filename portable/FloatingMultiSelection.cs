@@ -149,6 +149,10 @@ internal sealed partial class FloatingWindow {
                         if(item==null){result.Failures.Add(node.Text+"：已被移动或移除，请刷新后重试。");continue;}
                         bool changeDone=done.HasValue&&item.Done!=done.Value,changePriority=priority.HasValue&&item.Priority!=priority.Value;
                         if(!changeDone&&!changePriority){result.Unchanged++;continue;}
+                        if(changeDone && !SameOutstandingState(item,leaf.Done,leaf.CompletedAt)) {
+                            result.Failures.Add(node.Text+"："+OutstandingStateConflict);
+                            continue;
+                        }
                         if(changeDone){item.Done=done.Value;item.CompletedAt=done.Value?DateTimeOffset.UtcNow.ToString("o"):null;}
                         if(!changeDone && changePriority){
                             try{await SavePersonalPriority(owner.Key,priority.Value,item.Id);result.Saved++;}

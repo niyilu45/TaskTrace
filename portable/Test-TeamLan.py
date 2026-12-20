@@ -4790,6 +4790,168 @@ def test_superseded_progress_replay(server):
                   f"{peer.name}: obsolete retry changed shared progress")
 
 
+def test_review_title_photo(server):
+    """A title decision survives an independent photo edit, and vice versa."""
+    for mode in ("drop", "rename", "keep"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            original = pixel((66, 80, 31))
+            owner.post(checklist(item("entry", "Title0" + owner.upload(original), "Note0"), item("keep", "Neighbor")))
+            exchange(*peers)
+            pictures = [pixel((12, 71, 222)), pixel((20, 121, 39))]
+            for i, peer in enumerate((owner, writer)):
+                if mode == "rename":
+                    image, = re.findall(r'<img [^>]+>', peer.current_list()["comment"])
+                    peer.replace_list(image, peer.upload(pictures[i]))
+                else:
+                    peer.replace_list("Title0", "Title" + peer.name)
+                peer.sync(conflicts=i)
+            conflict, = reviewer.sync(conflicts=1)["conflicts"]
+            choice = next(opt["value"] for opt in conflict["options"] if opt["author"] == "bob")
+            if mode == "rename":
+                owner.replace_list("Title0", "Updated")
+            elif mode == "drop":
+                image, = re.findall(r'<img [^>]+>', owner.current_list()["comment"])
+                owner.replace_list(image, "")
+            else:
+                owner.replace_list("Note0", "Note final")
+            owner.sync(conflicts=1)
+            resolve_choice(reviewer, conflict, choice)
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    row = peer.current_list()["comment"]
+                    title = "Updated" if mode == "rename" else "Titlebob"
+                    note = "Note final" if mode == "keep" else "Note0"
+                    check(row.count(title) == row.count(note) == row.count("Neighbor") == 1,
+                          f"{mode} {peer.name}: lost independent text or duplicated a row")
+                    if mode == "drop":
+                        check("<img" not in row, f"{peer.name}: restored a deleted photo")
+                    else:
+                        check(row.count("<img") == 1, f"{peer.name}: duplicate or lost photo")
+                        peer.check_image(row, pictures[1] if mode == "rename" else original)
+
+
+def test_recompleted_item(server):
+    """An offline uncheck and a fresh completion need a choice. Notes merge either way."""
+    start = "2026-12-18T07:00:00.000Z"
+    newer = "2026-12-18T08:00:00.000Z"
+    latest = "2026-12-18T09:00:00.000Z"
+
+    def update(peer, stamp=None):
+        row = peer.current_list()["comment"]
+        updated = re.sub(' data-done="[^"]*"| data-completed-at="[^"]*"', "", row)
+        if stamp:
+            updated = updated.replace('data-id="entry"', f'data-id="entry" data-done="true" data-completed-at="{stamp}"')
+        peer.replace_list(row, updated)
+
+    for mode in ("done_then_open", "open_then_done", "two_done", "done_plus_note", "note_then_done"):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, reviewer = peers
+            entry = item("entry", "Heading", "Initial memo").replace('data-progress="0"', 'data-progress="40"')
+            owner.post(checklist(entry.replace('data-done="false"', f'data-done="true" data-completed-at="{start}"')))
+            exchange(*peers)
+            update(owner)
+            update(owner, newer)
+            if mode not in ("done_plus_note", "note_then_done"):
+                update(writer)
+                if mode == "two_done":
+                    update(writer, latest)
+            writer.replace_list("Initial memo", "Writer update")
+            first, second = (writer, owner) if mode in ("open_then_done", "note_then_done") else (owner, writer)
+            first.sync()
+            if mode in ("done_then_open", "open_then_done"):
+                second.sync(conflicts=1)
+                conflict, = reviewer.sync(conflicts=1)["conflicts"]
+                options = [option["value"] for option in conflict["options"]]
+                checked, = [v for v in options if newer in v]
+                reopened, = [v for v in options if 'data-done="true"' not in v]
+                resolve_choice(reviewer, conflict, checked if mode == "done_then_open" else reopened)
+            else:
+                second.sync()
+            for _ in range(2):
+                exchange(*peers)
+                for peer in peers:
+                    row = peer.current_list()["comment"]
+                    check('data-progress="40"' in row and "Writer update" in row,
+                          f"{mode} {peer.name}: lost independent progress or note")
+                    if mode == "open_then_done":
+                        check('data-done="true"' not in row and "data-completed-at" not in row,
+                              f"{peer.name}: stale completion restored")
+                    else:
+                        check(newer in row and 'data-done="true"' in row,
+                              f"{mode} {peer.name}: lost fresh completion")
+
+
+def test_direct_move_after_intermediate_decision(server):
+    """The direct mover never edited against the choice at the intervening task."""
+    for edit_first, prior_review in ((False, False), (True, False), (False, True)):
+        for fresh in (False, True):
+            with clients(server, "bob", "carol") as peers:
+                mover, writer, offline = peers
+                mover.task("Destination", mover.task_id)
+                mover.post(checklist(item("entry", "Title", "Initial"), item("keep", "Neighbor")))
+                exchange(*peers)
+                end, = set(mover.state["bindings"][0]["node_tasks"]) - {"root", "child"}
+                first_note = offline_note = "Initial"
+                if prior_review:
+                    # A pending decision on the original task rebases the move,
+                    # invalidating the old removal receipt on the offline client.
+                    first_note, offline_note = "Retained", "Discarded"
+                    mover.replace_list("Initial", first_note)
+                    offline.replace_list("Initial", offline_note)
+                    mover.sync()
+                    offline.sync(conflicts=1)
+                    previous, = writer.sync(conflicts=1)["conflicts"]
+                    resolve_choice(writer, previous, next(o["value"] for o in previous["options"]
+                                                          if first_note in o["value"]))
+                    exchange(mover, writer)
+                transfer(offline, offline.task_id, node_id(offline, end))
+                offline.task_id = node_id(offline, end)
+                stamp = "2026-12-12T11:00:00Z"
+                offline.replace_list('data-id="entry"', f'data-id="entry" data-done="true" data-completed-at="{stamp}"')
+                offline.replace_list('data-progress="0"', 'data-progress="60"')
+                if fresh:
+                    offline.replace_list(offline_note, "Fresh note")
+                offline.stop()
+
+                transfer(mover, mover.task_id, node_id(mover, "child"))
+                mover.task_id = node_id(mover, "child")
+                mover.replace_list(first_note, "Chosen note")
+                writer.replace_list(first_note, "Rejected note")
+                first, second = (writer, mover) if edit_first else (mover, writer)
+                first.sync()
+                second.sync(conflicts=1)
+                conflict, = mover.sync(conflicts=1)["conflicts"]
+                chosen, = [o["value"] for o in conflict["options"] if "Chosen note" in o["value"]]
+                resolve_choice(mover, conflict, chosen)
+                mover.sync()
+                transfer(mover, mover.task_id, node_id(mover, end))
+                mover.sync()
+
+                offline.start()
+                result = offline.sync(conflicts=int(fresh))
+                if fresh:
+                    conflict, = result["conflicts"]
+                    values = [o["value"] for o in conflict["options"]]
+                    check(conflict["node_id"] == end and len(values) == 2 and
+                          any("Chosen note" in v for v in values) and any("Fresh note" in v for v in values),
+                          "the new note must compete with the accepted note at the final task")
+                    resolve_choice(offline, conflict, next(v for v in values if "Fresh note" in v))
+                for _ in range(2):
+                    exchange(*peers)
+                    for peer in peers:
+                        for old in ("root", "child"):
+                            check(not task_entries(peer, node_id(peer, old)), "a retired copy returned")
+                        row, = task_entries(peer, node_id(peer, end))
+                        expected = "Fresh note" if fresh else "Chosen note"
+                        check(all(v in row for v in (expected, 'data-done="true"', stamp, 'data-progress="60"')),
+                              f"{peer.name}: lost the selected note or independent status")
+                        check(offline_note not in row and "Rejected note" not in row, "stale note returned")
+                        peer.task_id = node_id(peer, "root")
+                        check("Neighbor" in peer.current_list()["comment"], "lost neighboring entry")
+
+
 def test_concurrent_daily_inline_changes(server):
     """Edit the same author's paragraph from two PCs before either sees the other."""
     with clients(server, "bob", "carol") as peers:
@@ -7139,6 +7301,9 @@ def main():
         test_note_lost_picture_gap,
         test_undo_reconnected_progress,
         test_superseded_progress_replay,
+        test_review_title_photo,
+        test_recompleted_item,
+        test_direct_move_after_intermediate_decision,
         test_concurrent_daily_inline_changes,
         test_note_changes_during_review,
         test_note_changed_dispute,

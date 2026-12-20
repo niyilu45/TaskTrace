@@ -136,7 +136,7 @@ func (r taskTraceItemRoute) reconcileCopies(snapshot *TaskTraceTeamSnapshot, sou
 // Only the destination receives attachments referenced by the moved item.
 // Canonicalize each local URL against its original task before combining
 // metadata. Numeric attachment IDs are not portable between replicas.
-func (r taskTraceItemRoute) project(snapshot *TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, tasks map[string]*TaskTraceTeamTask) {
+func (r taskTraceItemRoute) project(snapshot *TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, tasks map[string]*TaskTraceTeamTask) (retiredCopy bool) {
 	source, target := tasks[r.From], tasks[r.To]
 	if source == nil || r.From == r.To || r.Item == "" {
 		return
@@ -184,7 +184,7 @@ func (r taskTraceItemRoute) project(snapshot *TaskTraceTeamSnapshot, manifest *T
 				if remove {
 					delete(items, r.Item)
 					source.Outstanding = taskTraceTeamOutstandingHTML(items, order)
-					r.shiftBase(snapshot.Base)
+					return true
 				}
 				return
 			}
@@ -205,6 +205,7 @@ func (r taskTraceItemRoute) project(snapshot *TaskTraceTeamSnapshot, manifest *T
 		return
 	}
 	r.shiftBase(snapshot.Base)
+	return false
 }
 
 func taskTraceProjectItemRoutes(snapshot *TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest) {
@@ -217,8 +218,17 @@ func taskTraceProjectItemRoutes(snapshot *TaskTraceTeamSnapshot, manifest *TaskT
 	for i := range snapshot.Tasks {
 		tasks[snapshot.Tasks[i].NodeID] = &snapshot.Tasks[i]
 	}
+	var copies []taskTraceItemRoute
 	for _, r := range manifest.ItemRoutes {
-		r.project(snapshot, manifest, tasks)
+		if r.project(snapshot, manifest, tasks) {
+			copies = append(copies, r)
+		}
+	}
+	// A replayed decision can recreate an unchanged copy on an intermediate
+	// task. Its baseline is only a fallback after all actual moves have brought
+	// their own editing baselines, regardless of route iteration order.
+	for _, r := range copies {
+		r.shiftBase(snapshot.Base)
 	}
 	if len(tasks) > len(snapshot.Tasks) {
 		for _, task := range snapshot.Tasks {
@@ -460,7 +470,9 @@ func taskTraceResumeGrantedRoutes(local *TaskTraceTeamSnapshot, previous *TaskTr
 		if list.local[r.Item] == "" {
 			continue
 		}
-		r.project(local, manifest, tasks)
+		if r.project(local, manifest, tasks) {
+			r.shiftBase(local.Base)
+		}
 		if taskTraceTeamFieldValue(*source, r.field()) != "" {
 			// An independently edited copy exists at both ends.
 			continue

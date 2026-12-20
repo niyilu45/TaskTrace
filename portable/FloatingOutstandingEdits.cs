@@ -27,7 +27,16 @@ internal sealed partial class FloatingWindow {
         outstandingWriteGates.Remove(taskId);
         gate.Semaphore.Dispose();
     }
-    static bool SameOutstandingItem(PendingItem a,PendingItem b){return SameProgressEditorContent(a.Html,b.Html) && SameProgressEditorContent(a.NoteHtml,b.NoteHtml) && a.Priority==b.Priority && a.Completion==b.Completion && a.Done==b.Done && a.CompletedAt==b.CompletedAt && SameOutstandingReminder(a,b);}
+    const string OutstandingStateConflict="这条遗留事项的完成状态已在其他窗口修改，请刷新后核对。";
+    // A member can reopen and complete the same item again while it still
+    // appears checked here. Compare the instant, including sub-second changes.
+    static bool SameOutstandingState(PendingItem current,bool done,string completedAt) {
+        if(current.Done!=done)return false;
+        if((current.CompletedAt??"")==(completedAt??""))return true;
+        DateTimeOffset left,right;
+        return TryReminderTime(current.CompletedAt,out left) && TryReminderTime(completedAt,out right) && left==right;
+    }
+    static bool SameOutstandingItem(PendingItem a,PendingItem b){return SameProgressEditorContent(a.Html,b.Html) && SameProgressEditorContent(a.NoteHtml,b.NoteHtml) && a.Priority==b.Priority && a.Completion==b.Completion && SameOutstandingState(a,b.Done,b.CompletedAt) && SameOutstandingReminder(a,b);}
     static bool SameOutstandingReminder(PendingItem a,PendingItem b) {
         return (a.RepeatRule??"")==(b.RepeatRule??"") && (a.ReminderAt==b.ReminderAt || SameReminderValue(a.ReminderAt,b.ReminderAt));
     }
@@ -188,6 +197,7 @@ internal sealed partial class FloatingWindow {
             // clicks to the same state keep the first saved timestamp.
             if(before.Done!=desired.Done) {
                 if(current.Done!=desired.Done) {
+                    if(!SameOutstandingState(current,before.Done,before.CompletedAt))throw new Exception(OutstandingStateConflict);
                     current.Done=desired.Done;
                     current.CompletedAt=desired.CompletedAt;
                 }

@@ -202,12 +202,72 @@ describe('concurrent outstanding item actions', () => {
 		expect(history[0].comment).toContain('data-progress="70"')
 	})
 
+	it('prevents a stale removal after a member changed only the manual percentage', async () => {
+		history[0].comment = shared(initial.replace('"30"', '"60"'))
+		await click('移除')
+		expect(removeComment).not.toHaveBeenCalled()
+		expect(update).not.toHaveBeenCalled()
+		expect(wrapper.get('[role="alert"]').text()).toContain('已被修改')
+	})
+
+	it('keeps a peer’s note and picture while retrying a rejected completion change', async () => {
+		const content = '<img src="/api/v1/tasks/42/attachments/7"><aside data-tasktrace-outstanding-note="true" hidden><p>Peer note</p></aside>'
+		update.mockImplementationOnce(async () => {
+			history[0].comment = shared(initial.replace('</li>', content + '</li>'))
+			throw {status: 409, code: 4097}
+		})
+		await wrapper.get('input[aria-label="完成第 1 条遗留事项"]').setValue(true)
+		await flushPromises()
+		expect(update).toHaveBeenCalledTimes(2)
+		expect(history[0].comment).toContain('data-done="true"')
+		expect(history[0].comment).toContain('data-progress="30"')
+		expect(history[0].comment.match(/attachments\/7/g)).toHaveLength(1)
+		expect(history[0].comment.match(/Peer note/g)).toHaveLength(1)
+	})
+
 	it('does not stamp a second completion when a member already completed the item', async () => {
 		history[0].comment = shared(initial.replace('data-progress', `data-done="true" data-completed-at="${time}" data-progress`))
 		await wrapper.get('input[aria-label="完成第 1 条遗留事项"]').setValue(true)
 		await flushPromises()
 		expect(update).not.toHaveBeenCalled()
 		expect(history[0].comment).toContain(`data-completed-at="${time}"`)
+	})
+})
+
+describe('reopening a completed outstanding item', () => {
+	const row = (at?: string) => shared(`<li data-id="first" data-done="true"${at ? ` data-completed-at="${at}"` : ''}>First</li>`)
+
+	async function reopen(seen?: string, current?: string) {
+		history = [{id: 1, comment: row(seen)}]
+		await open()
+		await click('显示已完成的遗留事项（1）')
+		history[0].comment = row(current)
+		await wrapper.get('input[aria-label="恢复第 1 条遗留事项"]').setValue(false)
+		await flushPromises()
+	}
+
+	it.each([
+		['2026-12-18T08:00:00.1234560Z', '2026-12-18T16:00:00.123456+08:00'],
+		['2026-12-18T08:00:00Z', '2026-12-18T08:00:00.0000000Z'],
+		[undefined, undefined],
+	])('allows the same completion time (%s vs %s)', async (seen, current) => {
+		await reopen(seen, current)
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment).toContain('data-done="false"')
+		expect(history[0].comment).not.toContain('data-completed-at')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+	})
+
+	it.each([
+		['2026-12-18T08:00:00.1234567Z', '2026-12-18T08:00:00.1234568Z'],
+		['2026-12-18T08:00:00.123Z', '2026-12-18T16:00:00.1230001+08:00'],
+		[undefined, '2026-12-18T08:00:00Z'],
+		['2026-12-18T08:00:00Z', undefined],
+	])('protects a changed completion time (%s vs %s)', async (seen, current) => {
+		await reopen(seen, current)
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toBe(row(current))
+		expect(wrapper.get('[role="alert"]').text()).toContain('已修改这条遗留事项的完成状态')
 	})
 })
 
@@ -627,6 +687,45 @@ describe('outstanding item images', () => {
 		expect(create).not.toHaveBeenCalled()
 		expect(wrapper.get('[role="alert"]').text()).toContain('权限不足')
 		expect(wrapper.findAll('.outstanding-images img')).toHaveLength(1)
+	})
+
+	it('accepts a lost create reply when a member already completed the new item', async () => {
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Submitted')
+		await paste('detail.png')
+		create.mockImplementationOnce(async ({body}) => {
+			history = [{id: 70, comment: body.comment!.replace('data-done="false"', 'data-done="true" data-completed-at="2026-12-18T08:00:00Z"')}]
+			throw new TaskSaveTimeoutError()
+		})
+		await click('添加遗留事项')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
+		expect(upload).toHaveBeenCalledOnce()
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+		expect(history[0].comment).toContain('data-completed-at="2026-12-18T08:00:00Z"')
+	})
+
+	it('keeps a peer’s completion and manual percentage when editing a late first save', async () => {
+		await open()
+		await startNew()
+		await wrapper.get('textarea').setValue('Submitted')
+		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
+		await click('添加遗留事项')
+		await click('添加遗留事项备注')
+		await wrapper.get('.mock-note-editor').setValue('<p>New note</p>')
+		const completed = 'data-done="true" data-completed-at="2026-12-18T08:00:00Z"'
+		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!.replace('data-done="false"', completed).replace('data-progress="0"', 'data-progress="60"')}]
+		await click('添加遗留事项')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).toHaveBeenCalledOnce()
+		expect(history[0].comment.match(/data-id=/g)).toHaveLength(1)
+		expect(history[0].comment).toContain('data-done="true"')
+		expect(history[0].comment).toContain('data-completed-at="2026-12-18T08:00:00Z"')
+		expect(history[0].comment).toContain('data-progress="60"')
+		expect(history[0].comment).toContain('New note')
 	})
 
 	it('does not replace a late first save when another member already edited it', async () => {
