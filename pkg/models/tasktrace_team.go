@@ -203,10 +203,10 @@ type TaskTraceTeamBinding struct {
 }
 
 type taskTraceTeamResolutionRecord struct {
-	lineChoice      bool
 	reviewedSources map[string]string
 	RemovedOrigin   *taskTraceRemovedItemOrigin `json:"removed_origin,omitempty"`
 	ReviewedDevices map[string]string           `json:"reviewed_devices"`
+	PriorReview     string                      `json:"prior_review,omitempty"`
 	Compared        []string                    `json:"compared,omitempty"`
 	ID              string                      `json:"id"`
 	NodeID          string                      `json:"node_id"`
@@ -4127,8 +4127,7 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 			return nil, err
 		}
 		versions := binding.ConflictVersions[conflict.ID]
-		byLine := choice.hasLineChoices()
-		if byLine && len(versions) == 0 {
+		if len(versions) == 0 && choice.ItemChoices != nil {
 			return nil, errTaskTraceStaleResolution{}
 		}
 		if shared, exists := manifest.Base[node]; exists && len(versions) > 0 {
@@ -4137,7 +4136,7 @@ func taskTraceTeamPlanResolutions(binding *TaskTraceTeamBinding, manifest *TaskT
 				return nil, errTaskTraceStaleResolution{}
 			}
 		}
-		planned = append(planned, taskTraceTeamResolutionRecord{lineChoice: byLine, ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC(), Compared: versions})
+		planned = append(planned, taskTraceTeamResolutionRecord{ID: uuid.NewString(), NodeID: node, Field: conflict.Field, Value: value, Updated: time.Now().UTC(), Compared: versions})
 	}
 	if len(planned) == 0 || len(planned) != len(choices) {
 		return nil, errTaskTraceStaleResolution{}

@@ -26,12 +26,12 @@ func taskTraceTeamConflictPreviews(binding *TaskTraceTeamBinding) []TaskTraceTea
 			})
 		}
 		result[i] = conflict
-		fields, versions := conflict.itemDifferences()
 		result[i].ItemFields, result[i].LineFields = nil, nil
-		if len(fields) >= 2 {
-			result[i].ItemFields = fields
-		}
 		if len(binding.ConflictVersions[conflict.ID]) > 0 {
+			fields, versions := conflict.itemDifferences()
+			if len(fields) >= 2 {
+				result[i].ItemFields = fields
+			}
 			result[i].LineFields = conflict.lineReview(versions).numbers
 		}
 		result[i].BasePreview = preview(conflict.Base)

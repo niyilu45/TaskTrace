@@ -115,8 +115,8 @@ func (choice TaskTraceTeamResolution) selectItemFields(names []string, versions 
 // fingerprint of a whole item. A fresh completion percentage can change
 // every row without changing the disputed title or note. Recompute using
 // the current authorized snapshots while still holding the share lock.
-func (record *taskTraceTeamResolutionRecord) refreshReviewedDecision(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, original []TaskTraceTeamConflict, current []TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, base, required string) bool {
-	if (record.Field != "description" && !strings.HasPrefix(record.Field, "outstanding:")) || base == "" || record.Value == "" {
+func (record *taskTraceTeamResolutionRecord) refreshReviewedDecision(binding *TaskTraceTeamBinding, manifest *TaskTraceTeamManifest, original []TaskTraceTeamConflict, current []TaskTraceTeamSnapshot, local TaskTraceTeamSnapshot, base, required string, sameVersions bool) bool {
+	if record.Field != "description" && !strings.HasPrefix(record.Field, "outstanding:") {
 		return false
 	}
 	for _, reviewed := range original {
@@ -131,6 +131,14 @@ func (record *taskTraceTeamResolutionRecord) refreshReviewedDecision(binding *Ta
 		if !conflict {
 			return false
 		}
+		if sameVersions && reviewed.Base == merged && slices.EqualFunc(reviewed.Options, options, func(a, b TaskTraceTeamConflictOption) bool {
+			return a.Author == b.Author && a.Value == b.Value
+		}) {
+			return binding.hasReviewAttachments(record.NodeID, record.Value)
+		}
+		if base == "" || record.Value == "" {
+			return false
+		}
 		fresh := TaskTraceTeamConflict{Field: record.Field, Base: merged, Options: options}
 		var value string
 		var ok bool
@@ -139,20 +147,27 @@ func (record *taskTraceTeamResolutionRecord) refreshReviewedDecision(binding *Ta
 		} else {
 			value, ok = reviewed.reapplyItemChoice(fresh, record.Value)
 		}
-		if !ok {
+		if !ok || !binding.hasReviewAttachments(record.NodeID, value) {
 			return false
 		}
-		// The resolution path does not download new attachments. If another
-		// writer added a photo, sync it before applying a local decision.
-		for _, match := range taskTraceTeamConflictAttachment.FindAllStringSubmatch(value, -1) {
-			if binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(record.NodeID, match[1])] == 0 {
-				return false
-			}
+		if !sameVersions {
+			record.PriorReview = reviewed.reviewReceipt(record.Compared)
 		}
 		record.Value = value
 		return true
 	}
 	return false
+}
+
+// Resolving a conflict does not fetch pictures. Even a previously seen
+// version may still reference an attachment awaiting its first download.
+func (binding *TaskTraceTeamBinding) hasReviewAttachments(node, value string) bool {
+	for _, match := range taskTraceTeamConflictAttachment.FindAllStringSubmatch(value, -1) {
+		if binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(node, match[1])] == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Keep the disputed base, choices and contributors pinned. A withdrawn

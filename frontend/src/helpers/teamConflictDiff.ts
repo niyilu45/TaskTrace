@@ -141,12 +141,13 @@ function splitLines(value: string, note: boolean) {
 	const notes = template.content.querySelectorAll('aside[data-tasktrace-outstanding-note]')
 	const root = note ? notes[0] : template.content
 	if (!root || (note && (notes.length !== 1 || root.parentNode !== template.content))) return
-	const rows: {html: string, text: string, plain: boolean, paragraph: number}[] = []
+	const rows: {html: string, text: string, plain: boolean, paragraph: number, tag: string}[] = []
 	for (const [paragraph, block] of Array.from(root.childNodes).entries()) {
 		if (block.nodeName !== 'P') return
+		const tag = (block.cloneNode(false) as Element).outerHTML
 		const line = template.content.ownerDocument.createElement('div')
 		const finish = () => {
-			rows.push({html: line.innerHTML, text: line.textContent || '', plain: line.childElementCount === 0, paragraph})
+			rows.push({html: line.innerHTML, text: line.textContent || '', plain: line.childElementCount === 0, paragraph, tag})
 			line.replaceChildren()
 		}
 		for (const node of block.childNodes) {
@@ -176,10 +177,25 @@ function lineGroups(item?: TaskTraceTeamConflict) {
 	const base = rows[0]
 	if (!base || numbers.some((n, i) => !Number.isSafeInteger(n) || n < 1 || n > base.length || (i && n <= numbers[i - 1]))) return
 	const disputed = new Set(numbers)
-	if (!rows.every(lines => lines && lines.length === base.length && lines.every((line, i) =>
-		line.paragraph === base[i].paragraph && (disputed.has(i + 1) ? line.plain : line.html === base[i].html),
-	))) return
+	// Match the server's uniqueness check before trusting a row across renumbering.
+	const positions = new Map<string, number>()
+	for (const lines of rows) {
+		if (!lines || lines.length !== base.length) return
+		for (const [i, line] of lines.entries()) {
+			if (line.paragraph !== base[i].paragraph || line.tag !== base[i].tag) return
+			const key = (line.plain ? line.text : line.html).trim()
+			if (disputed.has(i + 1) ? !line.plain || !key : line.html !== base[i].html) return
+			if (!key) continue
+			if (positions.has(key) && positions.get(key) !== i) return
+			positions.set(key, i)
+		}
+	}
 
+	// Compare paragraph attributes and grouping, ignoring independent rows
+	// inserted before, between or after the disputed lines.
+	const paragraphs = numbers.map((n, i) =>
+		i > 0 && base[n - 1].paragraph === base[numbers[i - 1] - 1].paragraph ? '' : base[n - 1].tag,
+	)
 	const lineKeys = numbers.map(n => `${kind}:${n}`)
 	const fields = originalFields.flatMap(field => field === kind ? lineKeys : [field])
 	const values: unknown[][] = []
@@ -197,7 +213,7 @@ function lineGroups(item?: TaskTraceTeamConflict) {
 	const context = preview && preview.length === base.length && preview.every((line, i) => line.paragraph === base[i].paragraph) ? preview : base
 	const retained = context.length === numbers.length ? [] : [richDetail('context', `${label}中的其他行`,
 		context.map((line, i) => disputed.has(i + 1) ? `〔第 ${i + 1} 行待选择〕` : line.html).join('<br>'))]
-	return {fields, values, details, retained, source: note ? 'note' : 'content'}
+	return {fields, values, paragraphs, details, retained, source: note ? 'note' : 'content'}
 }
 
 export function conflictReview(item?: TaskTraceTeamConflict, conflicts?: TaskTraceTeamConflict[]) {
@@ -206,7 +222,7 @@ export function conflictReview(item?: TaskTraceTeamConflict, conflicts?: TaskTra
 		(!conflicts || conflicts.filter(row => row.share_id === item.share_id && row.node_id === item.node_id &&
 			row.task_id === item.task_id && row.field === item.field).length === 1)) {
 		return {key: JSON.stringify([item.share_id, item.node_id, item.task_id, item.field]), fields: lines.fields,
-			values: lines.values, authors: item.options.map(option => option.author)}
+			values: lines.values, paragraphs: lines.paragraphs, authors: item.options.map(option => option.author)}
 	}
 	const key = !lines && item && conflictItemKey(item)
 	const fields = lines?.fields || item?.item_fields?.slice()

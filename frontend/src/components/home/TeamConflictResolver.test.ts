@@ -418,6 +418,82 @@ describe('review disputed lines', () => {
 		options: [{author: '甲', value: body('甲的计划', '结尾')}, {author: '乙', value: body('开头', last)}],
 	})
 
+	function editDescription(item: TaskTraceTeamConflict, lineFields: number[], edit: (html: string) => string): TaskTraceTeamConflict {
+		return {
+			...item, id: 'shifted', line_fields: lineFields, base: edit(item.base!),
+			options: item.options!.map(option => ({...option, value: edit(option.value!)})),
+		}
+	}
+
+	function shiftedDescription(last?: string, prefix = '新增说明') {
+		return editDescription(description(last), [3, 6], html =>
+			`<p>${prefix}<br/>新增背景</p>${html.replace('</p><p>', '</p><p>新增步骤</p><p>')}`)
+	}
+
+	it('allows new soft breaks at both paragraph edges without changing the reviewed lines', async () => {
+		mocks.store.status.conflicts = [description()]
+		await nextTick()
+		await choose('description:1', 1)
+		await choose('description:3', 2)
+		mocks.store.status.conflicts = [editDescription(description(), [2, 4], html =>
+			html.replace('<p>', '<p>序言<br/>').replace(/<\/p>$/, '<br/>后记</p>'))]
+		await nextTick()
+		expect(wrapper!.get('[data-field="description:2"] input:checked').attributes('value')).toBe('1')
+		expect(wrapper!.get('[data-field="description:4"] input:checked').attributes('value')).toBe('2')
+	})
+
+	it('follows a partial decision through a reorder even when the old line number is reused', async () => {
+		mocks.store.status.conflicts = [description(), second]
+		await nextTick()
+		await choose('description:3', 0)
+		mocks.store.status.conflicts = [second, shiftedDescription()]
+		await nextTick()
+		expect(wrapper!.find('[data-field="description:3"] input:checked').exists()).toBe(false)
+		expect(wrapper!.get('[data-field="description:6"] input:checked').attributes('value')).toBe('0')
+		expect(wrapper!.text()).toContain('行号已更新')
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+	})
+
+	it.each([false, true])('submits only the updated line numbers and never repeats a rejected decision (409 %s)', async rejected => {
+		mocks.store.status.conflicts = [description()]
+		await nextTick()
+		await choose('description:1', 1)
+		await choose('description:3', 2)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [second, shiftedDescription()]
+		})
+		if (rejected) mocks.store.resolve.mockRejectedValueOnce({status: 409})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledOnce()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{
+			conflict_id: 'shifted', value: '', item_choices: {'description:3': 1, 'description:6': 2},
+		}])
+		expect(mocks.store.sync).toHaveBeenCalledTimes(rejected ? 1 : 0)
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
+	it.each([
+		['changed unselected alternative', shiftedDescription('修改后的结论')],
+		['repeated text', shiftedDescription(undefined, '开头')],
+		['merged paragraphs at identical line numbers', editDescription(description(), [1, 3], html => html.replace('</p><p>', '<br/>'))],
+		['changed paragraph attributes', editDescription(shiftedDescription(), [3, 6], html => html.replace(/<p>/g, '<p style="text-align:right">'))],
+		['reordered authors', {...shiftedDescription(), options: shiftedDescription().options!.reverse()}],
+	] as const)('does not submit an uncertain shift with %s', async (_reason, updated) => {
+		mocks.store.status.conflicts = [description()]
+		await nextTick()
+		await choose('description:1', 1)
+		await choose('description:3', 0)
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [updated]
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).not.toHaveBeenCalled()
+		expect(wrapper!.findAll('input:checked')).toHaveLength(0)
+		expect(wrapper!.get('.is-primary').attributes('disabled')).toBeDefined()
+	})
+
 	it('combines lines from different members and reviews only the revised line again', async () => {
 		mocks.store.status.conflicts = [description()]
 		await nextTick()
@@ -438,6 +514,35 @@ describe('review disputed lines', () => {
 		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
 		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{
 			conflict_id: 'new', value: '', item_choices: {'description:1': 1, 'description:3': 2},
+		}])
+	})
+
+	it('keeps the title and first note line when only the last note line moves', async () => {
+		const row = (title: string, first: string, last: string) =>
+			`<span data-tasktrace-outstanding-state="true" hidden></span>${title}<aside data-tasktrace-outstanding-note hidden>${body(first, last)}</aside>`
+		const item = {
+			...common, field: 'outstanding:one', item_fields: ['content', 'note'],
+			base: row('标题', '开头', '结尾'), options: [
+				{author: '甲', value: row('新标题', '甲的计划', '结尾')},
+				{author: '乙', value: row('标题', '开头', '乙的结论')},
+			],
+		}
+		mocks.store.status.conflicts = [item]
+		await nextTick()
+		await choose('content', 1)
+		await choose('note:1', 0)
+		await choose('note:3', 2)
+		const insert = (html: string) => html.replace('已经合并的内容', '新增一行<br/>已经合并的内容')
+		mocks.store.refresh.mockImplementationOnce(async () => {
+			mocks.store.status.conflicts = [{
+				...item, id: 'note-shift', line_fields: [1, 4], base: insert(item.base),
+				options: item.options.map(option => ({...option, value: insert(option.value)})),
+			}]
+		})
+		await wrapper!.get('.is-primary').trigger('click'); await flushPromises()
+		expect(mocks.store.resolve).toHaveBeenCalledOnce()
+		expect(mocks.store.resolve).toHaveBeenCalledWith('share', [{
+			conflict_id: 'note-shift', value: '', item_choices: {content: 1, 'note:1': 0, 'note:4': 2},
 		}])
 	})
 

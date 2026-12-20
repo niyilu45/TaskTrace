@@ -6409,6 +6409,124 @@ def test_late_contributors(server):
                           f"{peer.name}: lost edits during review")
 
 
+def test_swapped_authors_during_review(server):
+    """The same set of values is not the same review after two authors exchange edits."""
+    with clients(server, "bob", "carol", "eve") as peers:
+        owner, bob, carol, reviewer = peers
+        owner.post(checklist(item("entry", "Title0", "Note0")))
+        exchange(*peers)
+
+        def replace(peer, before, after):
+            for label in ("Title", "Note"):
+                peer.replace_list(label + before, label + after)
+            peer.request("POST", SYNC)
+
+        replace(owner, "0", "A")
+        replace(bob, "0", "B")
+        replace(carol, "0", "C")
+        row, = reviewer.sync(conflicts=1)["conflicts"]
+        variants = [row["base"], *[r["value"] for r in row["options"]]]
+        picks = {k: next(i for i, v in enumerate(variants) if text in v)
+                 for k, text in (("content", "TitleB"), ("note", "NoteC"))}
+        replace(bob, "B", "C")
+        replace(carol, "C", "B")
+        latest, = owner.sync(conflicts=1)["conflicts"]
+        check(row["id"] != latest["id"] and
+              sorted(variants) == sorted([latest["base"], *[r["value"] for r in latest["options"]]]),
+              "expected only the attribution to change")
+        for choice in (dict(value="", item_choices=picks), dict(value=variants[picks["content"]])):
+            selection = dict(conflict_id=row["id"], **choice)
+            result = reviewer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[selection]), status=409)
+            check(result.get("code") == 4099, "incorrect stale conflict error")
+        fresh, = reviewer.sync(conflicts=1)["conflicts"]
+        check(fresh["id"] == latest["id"], "stale decision replaced the current dispute")
+        resolve_choice(reviewer, fresh, variants[picks["content"]])
+        exchange(*peers)
+        for peer in peers:
+            entry, = task_entries(peer, peer.task_id)
+            check("TitleB" in entry and "NoteB" in entry, "freshly reviewed choice lost")
+
+
+def test_soft_break_review_edges(server):
+    """An independent line before or after a disputed paragraph does not change its choices."""
+    for prepend in (True, False):
+        with clients(server, "bob", "carol") as peers:
+            owner, writer, late = peers
+
+            def body(start="Begin", end="End", extra=False):
+                rows = [start, "Middle", end]
+                if extra:
+                    rows.insert(0 if prepend else len(rows), "New")
+                return "<p>" + "<br/>".join(rows) + "</p>"
+
+            change_task(owner, description=body())
+            owner.post(checklist(item("entry", "Caption", body()[3:-4])))
+            exchange(*peers)
+            for peer, text in ((owner, body("First", "End-A")), (writer, body("Second", "End-B"))):
+                change_task(peer, description=text)
+                peer.replace_list(body(), text)
+            owner.sync()
+            rows = writer.sync(conflicts=2)["conflicts"]
+            change_task(late, description=body(extra=True))
+            late.replace_list(body(), body(extra=True))
+            late.sync(conflicts=2)
+            choices = []
+            for row in rows:
+                prefix = "description:" if row["field"] == "description" else "note:"
+                variants = [row["base"], *[r["value"] for r in row["options"]]]
+                check(row.get("line_fields") == [1, 3], "wrong original lines")
+                picks = {prefix + k: next(i for i, v in enumerate(variants) if text in v)
+                         for k, text in (("1", "First"), ("3", "End-B"))}
+                choices.append(dict(conflict_id=row["id"], value="", item_choices=picks))
+            result = writer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=choices), status=201)
+            check(not result["conflicts"], "rejected an independent soft break")
+            exchange(*peers)
+            for peer in peers:
+                expected = body("First", "End-B", True)
+                check_task(peer, description=expected)
+                check(expected in peer.current_list()["comment"], "independent note line lost")
+
+
+def test_revalidated_partial_review(server):
+    """A second reviewer must retire a decision that included a late progress update."""
+    with clients(server, "bob", "carol", "dave") as peers:
+        owner, writer, first, second = peers
+        owner.post(checklist(item("entry", "Initial", "Memo")))
+        exchange(*peers)
+        for peer in (owner, writer):
+            change_task(peer, title="Task " + peer.name)
+            peer.replace_list("Initial", "Entry " + peer.name)
+        owner.sync()
+        writer.sync(conflicts=2)
+        left = first.sync(conflicts=2)["conflicts"]
+        right = second.sync(conflicts=2)["conflicts"]
+
+        def choose(peer, rows, field, text, status=201):
+            row, = [r for r in rows if r["field"] == field]
+            value, = [o["value"] for o in row["options"] if text in o["value"]]
+            choice = dict(conflict_id=row["id"], value=value)
+            return peer.request("POST", RESOLVE, dict(share_id=owner.share, resolutions=[choice]), status=status)
+
+        owner.replace_list('data-progress="0"', 'data-progress="30"')
+        owner.sync(conflicts=2)
+        result = choose(first, left, "outstanding:entry", "Entry bob")
+        check([row["field"] for row in result["conflicts"]] == ["title"], "wrong first decision")
+        result = choose(second, right, "title", "Task alice")
+        stale = choose(second, right, "outstanding:entry", "Entry alice", status=409)
+        check(stale["code"] == 4099, "stale decision was not rejected")
+        saved = second.state["bindings"][0]
+        second.stop()
+        second.start()
+        exchange(*peers)
+        for peer in peers:
+            check_task(peer, title="Task alice")
+            entry, = task_entries(peer, peer.task_id)
+            check("Entry bob" in entry and 'data-progress="30"' in entry, "late progress or choice lost")
+        for source in (result, result["bindings"][0], saved):
+            fields = [r["field"] for r in source.get("conflicts", [])]
+            check(not fields, f"already decided fields remained after revalidation: {fields}")
+
+
 def test_independent_line_decisions(server):
     with clients(server, "bob", "carol", "dave", "eve") as peers:
         owner, first, second, third, reviewer = peers
@@ -9929,6 +10047,9 @@ def main():
         test_offline_revert_across_decisions,
         test_concurrent_agreement_after_neighbors_change,
         test_late_contributors,
+        test_swapped_authors_during_review,
+        test_soft_break_review_edges,
+        test_revalidated_partial_review,
         test_independent_line_decisions,
         test_line_decision_with_late_edits,
         test_staggered_line_agreement,

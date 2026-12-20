@@ -251,12 +251,18 @@ function unchangedChoices(previous: Review, current: Review, selections: Record<
 	// Only a unique target with independent choices has canonical field values.
 	// Keep an index only if its entire column, including the base and author
 	// order, is unchanged. A 409 without a visible difference needs a fresh review.
-	if (!current.key || current.key !== previous.key || !fields || !values || !before ||
-		!equal(fields, previous.fields) || !equal(current.authors, previous.authors) || equal(values, before)) return {}
+	if (!current.key || current.key !== previous.key || !fields || !previous.fields || !values || !before ||
+		!equal(current.authors, previous.authors) || !equal(current.paragraphs, previous.paragraphs)) return {}
+	if (!equal(fields, previous.fields)) {
+		// Independent insertions can shift only some line numbers. Match all
+		// unique rows in order, including every author's unselected alternatives.
+		const kind = (field: string) => field.replace(/:\d+$/, ':')
+		if (!equal(fields.map(kind), previous.fields.map(kind)) || !equal(values, before)) return {}
+	} else if (equal(values, before)) return {}
 
 	const retained: Record<string, number> = {}
 	for (const [fieldIndex, field] of fields.entries()) {
-		const choice = selections[field]
+		const choice = selections[previous.fields[fieldIndex]]
 		if (choice !== undefined && values.every((row, i) => equal(row?.[fieldIndex], before[i]?.[fieldIndex]))) {
 			retained[field] = choice
 		}
@@ -280,14 +286,17 @@ function reviewChangeMessage(previous: TaskTraceTeamConflict, hadChoice = true) 
 }
 watch([review, active], ([current, item], [previous, prior]) => {
 	if (equal(current, previous)) return
+	const retained = unchangedChoices(previous, current, selected.value)
 	// A manual switch leaves the previous conflict in the list. Saves report their own outcome.
 	if (!saving.value) {
 		if (!prior) resultMessage.value = ''
 		else if (prior.id === item?.id || !conflicts.value.some(other => other.id === prior.id)) {
-			resultMessage.value = reviewChangeMessage(prior, Object.keys(selected.value).length > 0)
+			resultMessage.value = !equal(current.fields, previous.fields) && Object.keys(retained).length
+				? '行号已更新，已保留核对过的选择。'
+				: reviewChangeMessage(prior, Object.keys(selected.value).length > 0)
 		}
 	}
-	selected.value = unchangedChoices(previous, current, selected.value)
+	selected.value = retained
 	saveError.value = ''
 })
 function displayAuthors(names: string) {
@@ -307,19 +316,25 @@ function skip() {
 async function save() {
 	const conflict = active.value, version = resolution.value
 	if (!conflict?.id || !conflict.share_id || !version || saving.value) return
-	const reviewed = review.value
-	const submitted = {...selected.value}
+	let reviewed = review.value
+	let submitted = {...selected.value}
 	saving.value = true
 	saveError.value = ''
 	resultMessage.value = ''
 	try {
 		await teamStore.refresh(true)
-		const current = active.value
-		if (!current?.id || !equal(reviewed, review.value) || !equal(version, resolution.value)) {
+		const current = active.value, latest = resolution.value
+		const verified = equal(reviewed, review.value)
+			? equal(version, latest)
+			: latest?.item_choices && equal(latest.item_choices, unchangedChoices(reviewed, review.value, submitted))
+		if (!current?.id || !latest || !verified) {
 			resultMessage.value = reviewChangeMessage(conflict)
 			return
 		}
-		await teamStore.resolve(conflict.share_id, [{conflict_id: current.id, ...version}])
+		// A subsequent 409 belongs to the actual submitted row numbers.
+		reviewed = review.value
+		submitted = {...selected.value}
+		await teamStore.resolve(conflict.share_id, [{conflict_id: current.id, ...latest}])
 		if (conflicts.value.some(item => item.id === current.id)) throw new Error('此项仍未处理，请检查共享目录连接后重试。')
 		resolvedCount.value++
 		resultMessage.value = conflicts.value.length ? `已保存 ${resolvedCount.value} 项，请继续核对剩余冲突。` : ''

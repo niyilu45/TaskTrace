@@ -1,21 +1,26 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {mount, flushPromises, type VueWrapper} from '@vue/test-utils'
 import {reactive} from 'vue'
+import type {TaskTraceTeamBindingStatus} from '@/client/generated'
 import TeamCollaboration from './TeamCollaboration.vue'
 
-const mocks = vi.hoisted(() => ({store: {} as any}))
+const mocks = vi.hoisted(() => ({store: {} as ReturnType<typeof makeTeamStore>}))
 vi.mock('@/stores/tasktraceTeam', () => ({useTasktraceTeamStore: () => mocks.store}))
 vi.mock('@/helpers/tasktraceLocal', () => ({isLocalBuild: true}))
 vi.mock('@/helpers/time/formatDate', () => ({formatDisplayDate: (value: string) => value}))
 vi.mock('@/message', () => ({error: vi.fn(), success: vi.fn(), getErrorText: (error: Error) => error.message}))
 let wrapper: VueWrapper | undefined
-beforeEach(() => {
+function makeTeamStore() {
  const binding = {share_id: 'shared', root_task_id: 1, root_task_title: 'Shared child', task_ids: [1], owner: 'owner', repository: '\\\\server\\teamData', link: 'tasktrace-team://private-link-secret', members: ['me', 'member'], last_sync: '2026-10-13T00:00:00Z', last_error: ''}
- mocks.store = reactive({
-  status: {enabled: true, username: 'me', bindings: [binding]}, loaded: true, loading: false, memberRoster: ['me', 'member'],
-  bindingForTask: () => mocks.store.status.bindings[0], uniqueMembers: (members: string[]) => members, memberKey: (name: string) => name,
+ const status = reactive({enabled: true, username: 'me', bindings: [binding] as TaskTraceTeamBindingStatus[]})
+ return reactive({
+  status, loaded: true, loading: false, memberRoster: ['me', 'member'],
+  bindingForTask: () => status.bindings[0], uniqueMembers: (members: string[]) => members, memberKey: (name: string) => name,
   avatarFor: () => '', refresh: vi.fn().mockResolvedValue({}), sync: vi.fn(),
  })
+}
+beforeEach(() => {
+ mocks.store = makeTeamStore()
  mocks.store.sync.mockImplementation(async () => mocks.store.status)
  wrapper = mount(TeamCollaboration, {props: {taskId: 1, canWrite: true}, global: {stubs: {
   Icon: true, TeamMemberIdentity: true, TeamMemberPicker: true,
@@ -34,12 +39,33 @@ describe('explicit collaboration synchronization', () => {
   expect(mocks.store.sync).toHaveBeenCalledTimes(1)
   expect(wrapper!.get('[role="status"]').text()).toContain('本机与共享目录同步完成')
  })
+ it('tracks the same share as conflicts arrive and are resolved without another request', async () => {
+  const binding = mocks.store.status.bindings[0]
+  binding.conflicts = [{id: 'a'}, {id: 'b'}]
+  await (await syncButton()).trigger('click'); await flushPromises()
+  expect(wrapper!.get('[role="status"]').text()).toContain('有 2 项冲突待处理')
+  const other = {...binding, share_id: 'overlapping'}
+  mocks.store.status.bindings = [{...binding, conflicts: [{id: 'b'}]}, other]
+  await flushPromises()
+  expect(wrapper!.get('[role="status"]').text()).toContain('有 1 项冲突待处理')
+  mocks.store.status.bindings[0].conflicts = []
+  await flushPromises()
+  expect(wrapper!.get('[role="status"]').text()).toContain('本机与共享目录同步完成')
+  expect(wrapper!.text()).not.toContain('冲突待处理')
+  mocks.store.status.bindings = [other]
+  await flushPromises()
+  expect(wrapper!.find('[role="status"]').exists()).toBe(false)
+  expect(mocks.store.sync).toHaveBeenCalledOnce()
+  expect(mocks.store.refresh).toHaveBeenCalledOnce()
+ })
  it('shows per-task failures from successful HTTP responses instead of reporting success', async () => {
   mocks.store.sync.mockImplementation(async () => {
    mocks.store.status.bindings[0].last_error = 'read member updates: denied'
    return mocks.store.status
   })
   await (await syncButton()).trigger('click'); await flushPromises()
+  mocks.store.status.bindings[0].conflicts = [{id: 'conflict'}]
+  await flushPromises()
   expect(wrapper!.get('[role="status"]').text()).toContain('read member updates: denied')
   await wrapper!.get('.team-collaboration__toggle').trigger('click')
   expect(wrapper!.get('.team-collaboration__toggle').text()).toContain('同步异常')

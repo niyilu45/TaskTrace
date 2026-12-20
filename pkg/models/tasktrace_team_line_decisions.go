@@ -177,12 +177,35 @@ func (conflict TaskTraceTeamConflict) resolveLines(choice TaskTraceTeamResolutio
 	return merged.render(), nil
 }
 
+// A prefix/suffix can change between a paragraph boundary and a soft
+// break when an independent line is inserted at either edge. Match the
+// surrounding paragraph instead, including its attributes and whether
+// consecutive disputed lines still belong to the same paragraph.
+func (review taskTraceLineReview) disputedParagraphs() []string {
+	layout := make([]string, 0, len(review.numbers))
+	start := 0
+	for _, n := range review.numbers {
+		open := ""
+		for _, row := range review.rows[0][start:n] {
+			if row.prefix != "<br/>" {
+				open = row.prefix
+			}
+		}
+		layout = append(layout, open)
+		start = n
+	}
+	return layout
+}
+
 // A mixed decision need not equal any single option. After checking that
 // independent edits replay both ways, pin the ordered alternatives for each
 // disputed line and use the current version for everything else.
 func taskTraceReapplyLines(before, after []string, selected string) (string, bool) {
 	old, fresh := taskTraceReviewLines(before), taskTraceReviewLines(after)
 	if len(old.numbers) == 0 || len(old.numbers) != len(fresh.numbers) || len(before) != len(after) {
+		return "", false
+	}
+	if !slices.Equal(old.disputedParagraphs(), fresh.disputedParagraphs()) {
 		return "", false
 	}
 	chosen := taskTraceReviewRows(selected)
@@ -192,7 +215,7 @@ func taskTraceReapplyLines(before, after []string, selected string) (string, boo
 	indices := make([]int, len(old.numbers))
 	for i, n := range old.numbers {
 		for j, version := range old.rows {
-			if version[n-1] != fresh.rows[j][fresh.numbers[i]-1] {
+			if version[n-1].body != fresh.rows[j][fresh.numbers[i]-1].body {
 				return "", false
 			}
 			if version[n-1] == chosen[n-1] {

@@ -110,6 +110,33 @@ func TestTaskTraceTeamRetireReviewedConflicts(t *testing.T) {
 		require.Len(t, binding.Conflicts, 2)
 		require.Contains(t, binding.ConflictVersions, "one")
 	})
+	t.Run("retire only the revalidated dialog without swallowing a later edit", func(t *testing.T) {
+		original := newBinding()
+		earlier := []string{taskTraceTeamVersion("Earlier")}
+		current := decision
+		current.PriorReview = original.Conflicts[0].reviewReceipt(earlier)
+		updated := map[string]taskTraceTeamResolutionRecord{key: current}
+		for _, tc := range []struct {
+			name, id, local string
+			versions        []string
+			want            int
+		}{
+			{"exact prior review", "one", "Selected", earlier, 1},
+			{"different conflict", "another", "Selected", earlier, 2},
+			{"different versions", "one", "Selected", []string{"unseen"}, 2},
+			{"legacy", "one", "Selected", nil, 2},
+			{"pending local edit", "one", "New", earlier, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				binding := newBinding()
+				binding.Conflicts[0].ID = tc.id
+				binding.ConflictVersions[tc.id] = tc.versions
+				binding.retireResolvedConflicts(updated, &previous, snapshot(tc.local), []TaskTraceTeamSnapshot{previous}, manifest)
+				require.Len(t, binding.Conflicts, tc.want)
+				require.Empty(t, binding.ResolutionAcks)
+			})
+		}
+	})
 	t.Run("stale or incomplete receipt", func(t *testing.T) {
 		binding := newBinding()
 		binding.ConflictVersions["one"] = []string{taskTraceTeamVersion("Another review")}

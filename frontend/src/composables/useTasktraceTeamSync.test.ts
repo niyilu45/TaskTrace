@@ -1,10 +1,15 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
+import {reactive} from 'vue'
+import type {TaskTraceTeamStatus} from '@/client/generated'
 import {useTasktraceTeamSync} from './useTasktraceTeamSync'
 
-const mocks = vi.hoisted(() => ({sync: vi.fn()}))
+const mocks = vi.hoisted(() => ({sync: vi.fn(), status: {} as TaskTraceTeamStatus}))
 vi.mock('@/stores/tasktraceTeam', () => ({useTasktraceTeamStore: () => mocks}))
 vi.mock('@/message', () => ({getErrorText: (error: Error) => error.message}))
-beforeEach(() => { mocks.sync.mockReset() })
+beforeEach(() => {
+	mocks.sync.mockReset()
+	mocks.status = reactive({})
+})
 
 describe('project manual collaboration sync', () => {
 	it('submits immediately, ignores repeat clicks while busy, and reports all completed bindings', async () => {
@@ -22,16 +27,29 @@ describe('project manual collaboration sync', () => {
 		expect(view.syncing.value).toBe(false)
 	})
 
-	it('lists per-task errors even for a successful response, along with pending conflicts', async () => {
-		mocks.sync.mockResolvedValue({enabled: true, bindings: [
-			{root_task_id: 1, root_task_title: '共享任务甲', last_error: 'read member updates: denied'},
-			{root_task_id: 2, conflicts: [{id: 'conflict'}]},
-		]})
+	it('keeps manual failures while tracking the current conflicts in the synchronized shares', async () => {
+		mocks.status.enabled = true
+		mocks.status.bindings = [
+			{share_id: 'a', root_task_id: 1, root_task_title: '共享任务甲', last_error: 'read member updates: denied'},
+			{share_id: 'b', root_task_id: 2, conflicts: [{id: 'conflict'}]},
+		]
+		mocks.sync.mockResolvedValue(mocks.status)
 		const view = useTasktraceTeamSync()
 		await view.syncNow()
 		expect(view.syncMessage.value).toContain('1 / 2')
 		expect(view.syncMessage.value).not.toContain('同步完成')
-		expect(view.syncDetails.value).toEqual(['共享任务甲：read member updates: denied', '有 1 项冲突待处理，请打开通知查看差异。'])
+		const failure = '共享任务甲：read member updates: denied'
+		expect(view.syncDetails.value).toEqual([failure, '有 1 项冲突待处理，请打开通知查看差异。'])
+		mocks.status.bindings = [
+			{share_id: 'new', conflicts: [{id: 'unrelated'}]},
+			{share_id: 'b', conflicts: [{id: 'changed'}]},
+			{share_id: 'a', conflicts: [{id: 'another'}]},
+		]
+		expect(view.syncDetails.value).toEqual([failure, '有 2 项冲突待处理，请打开通知查看差异。'])
+		mocks.status.bindings = [{share_id: 'b', conflicts: []}]
+		expect(view.syncDetails.value).toEqual([failure])
+		expect(view.syncMessage.value).toContain('1 / 2')
+		expect(mocks.sync).toHaveBeenCalledOnce()
 	})
 
 	it('keeps a missing-title task identifiable and clears stale errors on retry', async () => {

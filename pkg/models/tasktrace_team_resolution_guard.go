@@ -66,9 +66,11 @@ func taskTraceCheckReviewedVersions(binding *TaskTraceTeamBinding, manifest *Tas
 		key := record.NodeID + ":" + field
 		base := taskTraceTeamBaseValue(manifest.Base[record.NodeID], field)
 		versions := taskTraceTeamComparedVersions(current, record.NodeID, field, base, binding.ResolutionAcks[key])
-		// A line selection also depends on the exact order and authors of the options.
-		if record.lineChoice || !slices.Equal(versions, record.Compared) {
-			if !record.refreshReviewedDecision(binding, manifest, reviewed, current, local, base, binding.ResolutionAcks[key]) {
+		// Equal sets of values do not imply the same contributors or the
+		// same independently merged text. Check the actual review as well.
+		sameVersions := slices.Equal(versions, record.Compared)
+		if !sameVersions || field == "description" || strings.HasPrefix(field, "outstanding:") {
+			if !record.refreshReviewedDecision(binding, manifest, reviewed, current, local, base, binding.ResolutionAcks[key], sameVersions) {
 				return errTaskTraceStaleResolution{}
 			}
 			record.Compared = versions
@@ -100,6 +102,16 @@ func (binding *TaskTraceTeamBinding) pendingResolutionKeys(manifest *TaskTraceTe
 	return keys
 }
 
+// A successful revalidation may carry a new independent edit. Remember
+// exactly which earlier dialog it superseded, without treating any of its
+// older values as a current publication or acknowledging its import.
+func (conflict TaskTraceTeamConflict) reviewReceipt(versions []string) string {
+	if conflict.ID == "" || len(versions) == 0 {
+		return ""
+	}
+	return taskTraceTeamVersion(conflict.ID + "\x00" + strings.Join(versions, "\x00"))
+}
+
 // Another reviewer can finish one row while we resolve another. Drop only
 // that reviewed version, without acknowledging a decision before the normal
 // sync has imported it. A local edit must keep its original point of comparison
@@ -126,8 +138,11 @@ func (binding *TaskTraceTeamBinding) retireResolvedConflicts(records map[string]
 			return false
 		}
 		record := records[key]
-		if record.unseenEdit(local) ||
-			len(record.Compared) == 0 || !slices.Equal(record.Compared, binding.ConflictVersions[conflict.ID]) {
+		if record.unseenEdit(local) || len(record.Compared) == 0 {
+			return false
+		}
+		versions := binding.ConflictVersions[conflict.ID]
+		if !slices.Equal(record.Compared, versions) && (record.PriorReview == "" || record.PriorReview != conflict.reviewReceipt(versions)) {
 			return false
 		}
 		for _, snapshot := range live {

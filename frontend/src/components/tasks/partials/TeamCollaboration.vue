@@ -310,9 +310,19 @@ const openingPermissions = ref(false)
 const editingMembers = ref(false)
 const expanded = ref(false)
 const syncing = ref(false)
-const syncFeedback = ref('')
+const syncResult = ref<{shareId: string, message?: string}>()
 
 const binding = computed(() => teamStore.bindingForTask(props.taskId))
+const syncFeedback = computed(() => {
+	const result = syncResult.value, current = binding.value
+	if (!result || current?.share_id !== result.shareId) return ''
+	if (result.message) return result.message
+	if (current.last_error) return `同步未完成：${current.last_error}`
+	const count = current.conflicts?.length
+	return count
+		? `同步完成，有 ${count} 项冲突待处理，请打开通知查看差异。`
+		: '本机与共享目录同步完成。其他成员也需同步后才能收到最新内容。'
+})
 const candidateMembers = computed(() => teamStore.memberRoster.filter(member => teamStore.memberKey(member) !== teamStore.memberKey(teamStore.status.username)))
 const rosterCandidates = computed(() => candidateMembers.value)
 
@@ -334,7 +344,7 @@ function toggleExpanded() {
 }
 
 watch(() => props.taskId, () => {
-	syncFeedback.value = ''
+	syncResult.value = undefined
 	expanded.value = false
 	editingMembers.value = false
 	showPermissions.value = false
@@ -421,22 +431,20 @@ async function syncNow() {
 	const taskId = props.taskId
 	const shareId = binding.value.share_id
 	syncing.value = true
-	syncFeedback.value = '正在与团队共享目录同步…'
+	syncResult.value = {shareId, message: '正在与团队共享目录同步…'}
 	try {
 		const result = await teamStore.sync()
 		if (props.taskId !== taskId) return
 		const current = result.bindings?.find(item => item.share_id === shareId)
 		if (!current) {
-			syncFeedback.value = '没有找到该任务的协作关系，请检查任务链接。'
+			syncResult.value = {shareId, message: '没有找到该任务的协作关系，请检查任务链接。'}
 		} else if (current.last_error) {
-			syncFeedback.value = `同步未完成：${current.last_error}`
-		} else if (current.conflicts?.length) {
-			syncFeedback.value = `同步完成，有 ${current.conflicts.length} 项冲突待处理，请打开通知查看差异。`
+			syncResult.value = {shareId, message: `同步未完成：${current.last_error}`}
 		} else {
-			syncFeedback.value = '本机与共享目录同步完成。其他成员也需同步后才能收到最新内容。'
+			syncResult.value = {shareId}
 		}
 	} catch (cause) {
-		if (props.taskId === taskId) syncFeedback.value = `同步未完成：${getErrorText(cause)}`
+		if (props.taskId === taskId) syncResult.value = {shareId, message: `同步未完成：${getErrorText(cause)}`}
 	} finally {
 		syncing.value = false
 	}
