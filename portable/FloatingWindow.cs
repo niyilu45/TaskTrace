@@ -327,8 +327,12 @@ internal sealed partial class FloatingWindow : Form {
         var notes = new List<Dictionary<string,object>>();
         for(int pageIndex=1; ;pageIndex++) {
             var result = await Api("GET", "/tasks/"+id+"/comments?per_page=100&page="+pageIndex+"&order_by=desc", null);
-            int count=0; foreach(Dictionary<string,object> note in (IEnumerable)result["items"]) { notes.Add(note); count++; }
-            if(count==0 || pageIndex>=Convert.ToInt32(result["total_pages"])) break;
+            object items,pages;int pageCount;
+            if(result==null || !result.TryGetValue("items",out items) || !(items is IList) ||
+                !result.TryGetValue("total_pages",out pages) || !Int32.TryParse(Convert.ToString(pages),out pageCount))
+                throw new InvalidDataException("读取的任务记录不完整，请稍后重新核对。");
+            foreach(Dictionary<string,object> note in (IList)items)notes.Add(note);
+            if(((IList)items).Count==0 || pageIndex>=pageCount)break;
         }
         return notes;
     }
@@ -415,6 +419,21 @@ internal sealed partial class FloatingWindow : Form {
             return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(html))).Replace("-","").ToLowerInvariant();
         }
     }
+    static bool UncertainOutstandingResponse(Exception error) {
+        var api=error as FloatingApiException;
+        if(api!=null)return !api.SessionRenewal && api.Code!=5033 && api.Code!=4036 &&
+            (api.Status==408 || api.Status==500 || api.Status==502 || api.Status==503 || api.Status==504);
+        return error is HttpRequestException || error is TimeoutException || error is IOException || error is InvalidDataException;
+    }
+    async Task<List<Dictionary<string,object>>> OutstandingHistory(long id) {
+        try {return await ReadHistory(id);}
+        catch(Exception error) {
+            if(!UncertainOutstandingResponse(error) || SaveCancellation.IsCancellationRequested)throw;
+        }
+        // A failed verification read does not consume another write attempt.
+        await Task.Delay(120,SaveCancellation);
+        return await ReadHistory(id);
+    }
     async Task WriteShared(long id, SharedList list,Action<List<PendingItem>> onSubmit=null) {
         var gate=RetainOutstandingWriteLock(id);
         bool acquired=false;
@@ -422,40 +441,63 @@ internal sealed partial class FloatingWindow : Form {
             acquired=await gate.Semaphore.WaitAsync(TimeSpan.FromSeconds(15),SaveCancellation);
             if(!acquired)throw new TimeoutException("这项任务的遗留事项正在其他窗口保存，请稍后重试。");
             var original=list.OriginalItems??new List<PendingItem>();
+            SharedList before=null;
             List<PendingItem> submitted=null;
+            Exception uncertain=null;
             for(int attempt=0;;attempt++) {
-                try {
-                    var notes=await ReadHistory(id);
-                    var latest=ReadShared(notes);
-                    // The previous PUT may have committed a combined insertion
-                    // and correction whose boundaries cannot be inferred again.
-                    var merged=SameOutstandingList(submitted,latest.Items)?latest.Items:MergeOutstandingEdits(original,list.Items,latest.Items);
-                    long commentId=latest.CommentId;
-                    bool unchanged=commentId>0 && SameOutstandingList(merged,latest.Items);
-                    if(!unchanged) {
-                        string path="/tasks/"+id+"/comments"+(commentId==0?"":"/"+commentId);
-                        // Hash the exact server HTML, before parsing or applying local defaults.
-                        string version=commentId==0?null:CommentDigest((string)notes.First(note=>Convert.ToInt64(note["id"])==commentId)["comment"]);
-                        submitted=merged;
-                        if(onSubmit!=null)onSubmit(merged);
-                        var saved=await Api(commentId==0?"POST":"PUT",path,new {comment=OutstandingListHtml(merged)},commentVersion:version);
-                        commentId=Convert.ToInt64(saved["id"]);
-                    } else if(attempt>0 && undoRecording)await RefreshUndo();
-                    list.Items=merged;
-                    list.CommentId=commentId;
-                    list.OriginalItems=merged.Select(item=>item.Copy()).ToList();
-                    return;
-                } catch(Exception error) {
-                    var apiError=error as FloatingApiException;
-                    bool transient=apiError!=null && !apiError.SessionRenewal && apiError.Code!=5033 &&
-                        (apiError.Status==404 || (apiError.Status==409 && apiError.Code==4097) ||
-                         apiError.Status==500 || apiError.Status==502 || apiError.Status==503 || apiError.Status==504);
-                    if(attempt>0 || SaveCancellation.IsCancellationRequested ||
-                        (!transient && !(error is TimeoutException) && !(error is HttpRequestException)))throw;
+                var notes=await OutstandingHistory(id);
+                var latest=ReadShared(notes);
+                // Even the last write can commit and lose its reply. The final
+                // iteration is read-only and never replaces a concurrent edit.
+                bool confirmed=uncertain!=null && OutstandingWriteConfirmed(before,submitted,latest);
+                if(uncertain!=null && !confirmed && (attempt>=2 || uncertain is TimeoutException)) {
+                    // The service can finish after our first read, particularly
+                    // when a network share was slow. Never replay a timed-out POST.
+                    await Task.Delay(300,SaveCancellation);
+                    notes=await OutstandingHistory(id);
+                    latest=ReadShared(notes);
+                    confirmed=OutstandingWriteConfirmed(before,submitted,latest);
+                    if(!confirmed)System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(uncertain).Throw();
                 }
-                // Merge the original delta into the newest list, including a write
-                // that committed before its response failed. Never replay old HTML.
-                await Task.Delay(120,SaveCancellation);
+                var merged=confirmed?latest.Items:MergeOutstandingEdits(original,list.Items,latest.Items);
+                long commentId=latest.CommentId;
+                if(confirmed || (commentId>0 && SameOutstandingList(merged,latest.Items))) {
+                    if(attempt>0 && undoRecording)await RefreshUndo();
+                } else {
+                    string path="/tasks/"+id+"/comments"+(commentId==0?"":"/"+commentId);
+                    // Guard the exact API text, before HTML normalization.
+                    string version=commentId==0?null:CommentDigest((string)notes.First(note=>Convert.ToInt64(note["id"])==commentId)["comment"]);
+                    if(onSubmit!=null)onSubmit(merged);
+                    bool retry=false;
+                    try {
+                        var saved=await Api(commentId==0?"POST":"PUT",path,new {comment=OutstandingListHtml(merged)},commentVersion:version);
+                        object raw;long savedId;
+                        if(saved==null || !saved.TryGetValue("id",out raw) || !Int64.TryParse(Convert.ToString(raw),out savedId) ||
+                            savedId<=0 || (commentId>0 && savedId!=commentId))
+                            throw new InvalidDataException("本机服务未返回正确的遗留事项清单编号，保存结果待核对。");
+                        commentId=savedId;
+                    } catch(Exception error) {
+                        if(SaveCancellation.IsCancellationRequested)throw;
+                        var api=error as FloatingApiException;
+                        bool stale=api!=null && !api.SessionRenewal && (api.Status==404 || (api.Status==409 && api.Code==4097));
+                        if(stale) {
+                            // The first write can land just before its retry and
+                            // invalidate that retry's version. Verify the first
+                            // payload rather than remembering the rejected one.
+                            if(attempt>0 && uncertain==null)throw;
+                        } else if(UncertainOutstandingResponse(error)) {
+                            before=latest;
+                            submitted=merged;
+                            uncertain=error;
+                        } else throw;
+                        retry=true;
+                    }
+                    if(retry){await Task.Delay(120,SaveCancellation);continue;}
+                }
+                list.Items=merged;
+                list.CommentId=commentId;
+                list.OriginalItems=merged.Select(item=>item.Copy()).ToList();
+                return;
             }
         } finally {ReleaseOutstandingWriteLock(id,gate,acquired);}
     }
@@ -616,7 +658,10 @@ internal sealed partial class FloatingWindow : Form {
                     }
                     throw new FloatingApiException((int)response.StatusCode,method,path,message,code:errorCode);
                 }
-                var result = ReadObject(responseBody);
+                Dictionary<string,object> result;
+                try {result=ReadObject(responseBody);}
+                catch(ArgumentException error){throw new InvalidDataException("本机服务返回的数据不完整。",error);}
+                catch(InvalidOperationException error){throw new InvalidDataException("本机服务返回的数据格式不正确。",error);}
                 if(recordUndo) await RefreshUndo();
                 return result;
             }

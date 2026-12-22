@@ -65,6 +65,14 @@ async function click(label: string) {
 	await flushPromises()
 }
 
+async function clickWithLateReceiptCheck(label: string) {
+	vi.useFakeTimers()
+	await click(label)
+	await vi.runAllTimersAsync()
+	vi.useRealTimers()
+	await flushPromises()
+}
+
 async function refreshItem() {
 	vi.useFakeTimers()
 	vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
@@ -589,10 +597,43 @@ describe('outstanding item images', () => {
 		await open()
 		await click('编辑')
 		await wrapper.get('.outstanding-priority-select').setValue('1')
+		const readsBeforeSave = list.mock.calls.length
 		await click('保存修改')
+		expect(list).toHaveBeenCalledTimes(readsBeforeSave)
+		expect(wrapper.text()).toContain('个人优先级已保存')
 		expect(priorityUpdate).toHaveBeenCalledWith(expect.objectContaining({body: {outstanding_id: 'first', priority: 1}}))
 		expect(update).not.toHaveBeenCalled()
 		expect(create).not.toHaveBeenCalled()
+	})
+
+	it('verifies an item priority after a lost reply without sending a second write', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first" data-priority="7">Existing</li>')}]
+		await open()
+		await click('编辑')
+		await wrapper.get('.outstanding-priority-select').setValue('0')
+		priorityUpdate.mockImplementationOnce(async () => {
+			history[0].comment = shared('<li data-id="first" data-priority="0">Existing</li>')
+			throw new TaskSaveTimeoutError()
+		})
+		await click('保存修改')
+		expect(priorityUpdate).toHaveBeenCalledOnce()
+		expect(wrapper.text()).toContain('个人优先级已保存')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it('does not treat a blank priority receipt as confirmation for a different item', async () => {
+		history = [{id: 1, comment: shared('<li data-id="first" data-priority="7">First</li><li data-id="other" data-priority="2">Second</li>')}]
+		await open()
+		await click('编辑')
+		await wrapper.get('.outstanding-priority-select').setValue('2')
+		priorityUpdate.mockResolvedValueOnce({data: {}} as never)
+		await clickWithLateReceiptCheck('保存修改')
+		expect(priorityUpdate).toHaveBeenCalledOnce()
+		expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(true)
+		expect(wrapper.emitted('saved')).toBeUndefined()
 	})
 
 	it('shows a direct API read/write denial and keeps the unsaved item content', async () => {
@@ -780,7 +821,7 @@ describe('outstanding item images', () => {
 		await startNew()
 		await wrapper.get('textarea').setValue('Submitted')
 		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
-		await click('添加遗留事项')
+		await clickWithLateReceiptCheck('添加遗留事项')
 		expect(wrapper.get('[role="alert"]').text()).toContain('超时')
 		await wrapper.get('textarea').setValue('Newer draft')
 		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!}]
@@ -865,7 +906,7 @@ describe('outstanding item images', () => {
 		await startNew()
 		await wrapper.get('textarea').setValue('Submitted')
 		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
-		await click('添加遗留事项')
+		await clickWithLateReceiptCheck('添加遗留事项')
 		await click('添加遗留事项备注')
 		await wrapper.get('.mock-note-editor').setValue('<p>New note</p>')
 		const completed = 'data-done="true" data-completed-at="2026-12-18T08:00:00Z"'
@@ -886,7 +927,7 @@ describe('outstanding item images', () => {
 		await startNew()
 		await wrapper.get('textarea').setValue('Submitted')
 		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
-		await click('添加遗留事项')
+		await clickWithLateReceiptCheck('添加遗留事项')
 		await wrapper.get('textarea').setValue('My next draft')
 		const extra = '<img src="/api/v1/tasks/42/attachments/7"><aside data-tasktrace-outstanding-note="true" hidden><p>Colleague note</p></aside>'
 		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!.replace('</li>', extra + '</li>')}]
@@ -924,7 +965,7 @@ describe('outstanding item images', () => {
 		await startNew()
 		await wrapper.get('textarea').setValue('Submitted')
 		create.mockRejectedValueOnce(new TaskSaveTimeoutError())
-		await click('添加遗留事项')
+		await clickWithLateReceiptCheck('添加遗留事项')
 		await wrapper.get('textarea').setValue('My next draft')
 		history = [{id: 70, comment: create.mock.calls[0][0].body.comment!.replace('Submitted', 'Colleague edit')}]
 		await click('添加遗留事项')
@@ -967,8 +1008,10 @@ describe('outstanding item images', () => {
 			throw new Error('Response lost after server save')
 		})
 		await click('保存修改')
-		expect(wrapper.findAll('.outstanding-images img')).toHaveLength(2)
-		await click('保存修改')
+		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
+		expect(wrapper.emitted('saved')).toHaveLength(1)
+		expect(update).toHaveBeenCalledOnce()
 		expect(upload).toHaveBeenCalledTimes(1)
 		expect(history[0].comment).toContain('Concurrent item')
 		expect(history[0].comment.match(/Image caption/g)).toHaveLength(1)
@@ -1038,7 +1081,7 @@ describe('outstanding item images', () => {
 			throw new Error('Reply lost')
 		})
 		await click('保存修改')
-		if (wrapper.find('.outstanding-composer').exists()) await click('保存修改')
+		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
 		expect(upload).toHaveBeenCalledTimes(1)
 		expect(update).toHaveBeenCalledTimes(1)
 		expect(history[0].comment).toContain('<p>Shared</p><p>Bob</p>' + image(72) + '<p>Mine</p>' + image(71))
@@ -1063,7 +1106,6 @@ describe('outstanding item images', () => {
 		})
 		await click('保存修改')
 		expect(history[0].comment).toContain('<p>Mine</p>' + picture)
-		if (wrapper.find('.outstanding-composer').exists()) await click('保存修改')
 		expect(wrapper.find('[role="alert"]').exists()).toBe(false)
 		expect(wrapper.find('.outstanding-composer').exists()).toBe(false)
 		expect(update).toHaveBeenCalledOnce()

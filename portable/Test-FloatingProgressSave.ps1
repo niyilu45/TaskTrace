@@ -39,6 +39,11 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal bool FailNextProgress,FailNextOutstanding,FailNextAttachment;
     internal int OutstandingWrites,PriorityAttempts,CancelledWrites,OutstandingTransientFailures;
     internal bool LoseNextOutstandingReply,FailRecheckAfterLostReply;
+    internal Action<Dictionary<string,object>> AfterOutstandingCommit;
+    internal string OutstandingResponse;
+    internal Action AfterOutstandingRead;
+    internal bool RejectStaleRetry;
+    internal Action StorePriority;
     internal bool HangNextWrite,FailNextHistory,FailHistoryAfterNextDailyWrite,LoseNextDailyReply,CancelHistoryAfterNextDailyWrite,HangNextHistory;
     internal Action<Dictionary<string,object>> AfterLostDailyReply;
     internal int OfflineAttempts;
@@ -80,6 +85,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
         if(path=="/api/v2/projects" && method=="GET")return Reply(new {items=new object[0],total=0});
         if(path=="/api/v2/tasktrace/tasks/44/priority" && method=="PUT") {
             PriorityAttempts++;
+            if(StorePriority!=null) {
+                var apply=StorePriority;StorePriority=null;apply();
+                throw new HttpRequestException("fixture: lost priority reply");
+            }
             return Reply(new {message="fixture: secondary priority update failed"},HttpStatusCode.Forbidden);
         }
         var parts=path.Split('/');
@@ -145,7 +154,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 if(FailNextHistory){FailNextHistory=false;throw new HttpRequestException("fixture: history refresh failed");}
                 var gate=HeldHistory;
                 if(gate!=null){HeldHistory=null;await gate.Task;}
-                return Reply(new {items=Notes(taskId).OrderByDescending(note=>Convert.ToInt64(note["id"])).ToArray(),total_pages=1});
+                var history=Reply(new {items=Notes(taskId).OrderByDescending(note=>Convert.ToInt64(note["id"])).ToArray(),total_pages=1});
+                var afterRead=AfterOutstandingRead;AfterOutstandingRead=null;
+                if(afterRead!=null)afterRead();
+                return history;
             }
             if(method=="POST" || method=="PUT") {
                 if(HangNextWrite){HangNextWrite=false;try{await Task.Delay(Timeout.Infinite,cancellation);}catch(OperationCanceledException){CancelledWrites++;throw;}}
@@ -162,6 +174,10 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                     if(FailNextProgress){FailNextProgress=false;return Reply(new {message=Failure},HttpStatusCode.Forbidden);}
                 }
                 bool outstanding=(taskId==44 || taskId==48) && html.StartsWith("<h3 data-tasktrace-comment-type=\"outstanding\">",StringComparison.Ordinal);
+                if(outstanding && RejectStaleRetry) {
+                    RejectStaleRetry=false;
+                    return Reply(new{code=4097,detail="first write committed before retry"},HttpStatusCode.Conflict);
+                }
                 if(outstanding && OutstandingTransientFailures>0) {
                     OutstandingTransientFailures--;
                     return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);
@@ -209,6 +225,14 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 } else {saved=Note(++sequence,html);Notes(taskId).Add(saved);}
                 if(daily){DailyWrites++;if(method=="POST")DailyPosts++;else DailyPuts++;}
                 if(outstanding)OutstandingWrites++;
+                if(outstanding && OutstandingResponse!=null) {
+                    var response=OutstandingResponse;OutstandingResponse=null;
+                    var after=AfterOutstandingCommit;AfterOutstandingCommit=null;
+                    if(after!=null)after(saved);
+                    if(response=="lost")throw new HttpRequestException("fixture: lost checklist response");
+                    if(response=="timeout")throw new TimeoutException("fixture: late server commit");
+                    return new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(response,Encoding.UTF8,"application/json")};
+                }
                 if(outstanding && LoseNextOutstandingReply) {
                     LoseNextOutstandingReply=false;
                     return Reply(new {detail="unexpected error occurred"},HttpStatusCode.InternalServerError);
@@ -1570,6 +1594,111 @@ internal sealed partial class FloatingWindow {
         } finally {fake.ShareOffline=false;}
         Console.WriteLine("PASS offline share preserves drafts and avoids repeated permission requests.");
     }
+    async Task TestCloseOutstandingWithSave(ProgressSaveHttp fake) {
+        const long id=44;
+        fake.Notes(id).Clear();
+        var lifetime=EditOutstanding(id,false,false);
+        Form dialog=null;
+        await SaveUntil(()=> {dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>form.Text=="遗留事项 · 所有日期共享");return dialog!=null;},
+            "Save on close: editor did not open");
+        var controls=SaveControls(dialog).ToList();
+        var save=controls.OfType<Button>().Single(button=>button.Text=="添加一条");
+        var input=controls.OfType<TextBox>().Single(box=>box.AccessibleName=="遗留事项内容");
+        input.Text="关闭时只写入一次";
+        int writes=fake.OutstandingWrites;
+        var waiting=new TaskCompletionSource<bool>();fake.HeldHistory=waiting;
+        fake.OutstandingResponse="{";
+        dialog.Close();
+        bool blocked=!save.Enabled && input.ReadOnly;
+        save.PerformClick();
+        waiting.SetResult(true);
+        await SaveUntil(()=>lifetime.IsCompleted,"Save on close failed to finish");
+        await lifetime;
+        SaveCheck(blocked && dialog.IsDisposed && fake.OutstandingWrites==writes+1 &&
+            Plain(ReadShared(fake.Notes(id)).Items.Single().Html)=="关闭时只写入一次" && !HasDraftCache("outstanding",id,"new"),
+            "Close with Save raced another click, lost the input or left a draft");
+        Console.WriteLine("PASS outstanding save on close reserves the editor immediately and confirms a single save after a truncated response.");
+    }
+    async Task TestOutstandingReceipts(ProgressSaveHttp fake) {
+        const long taskId=44;
+        fake.Notes(taskId).Clear();
+        var list=ReadShared(fake.Notes(taskId));
+        var row=new PendingItem{Id="receipt",Html="<p>新增</p>",Priority=7,NoteHtml="<p>正式备注</p>"};
+        list.Items.Add(row);
+        int writes=fake.OutstandingWrites;
+        fake.OutstandingTransientFailures=1;
+        fake.OutstandingResponse="lost";
+        fake.AfterOutstandingCommit=delegate(Dictionary<string,object> result) {
+            var copy=row.Copy();copy.Completion=40;
+            result["comment"]=OutstandingListHtml(new[]{copy,new PendingItem{Id="other",Html="另一成员"}});
+        };
+        await WriteShared(taskId,list);
+        SaveCheck(list.CommentId>0 && list.Items.Count==2 && list.Items[0].Completion==40 &&
+            fake.OutstandingWrites==writes+1 && fake.Notes(taskId).Count==1,
+            "A lost second response after creation was reported as a failure or rewrote a peer's progress");
+        long id=list.CommentId;
+        foreach(string reply in new[]{"{}","null","{","{\"id\":999999}","lost"}) {
+            string note="<p>修改备注 "+(++writes)+"</p>";
+            list.Items[0].NoteHtml=note;
+            fake.OutstandingResponse=reply;
+            fake.AfterOutstandingCommit=delegate(Dictionary<string,object> result) {
+                var current=ReadShared(fake.Notes(taskId)).Items;
+                current[0].Completion+=10;
+                current[1].Html+="!";
+                result["comment"]=OutstandingListHtml(current);
+                if(reply=="lost")fake.FailNextHistory=true;
+            };
+            await WriteShared(taskId,list);
+            SaveCheck(list.CommentId==id && fake.OutstandingWrites==writes+1 &&
+                SameOutstandingList(list.Items,ReadShared(fake.Notes(taskId)).Items) &&
+                list.OriginalItems[0].NoteHtml==note,"Missing or broken reply lost the saved edit or newer state: "+reply);
+        }
+        list.Items[0].NoteHtml="<p>我的修改</p>";
+        fake.OutstandingResponse="{}";
+        fake.AfterOutstandingCommit=delegate(Dictionary<string,object> result) {
+            result["comment"]=Convert.ToString(result["comment"]).Replace("我的修改","其他成员的修改");
+        };
+        bool conflict=false;
+        try {await WriteShared(taskId,list);} catch(Exception e){conflict=e.Message.Contains("其他窗口");}
+        SaveCheck(conflict && fake.OutstandingWrites==writes+2 && list.Items[0].NoteHtml.Contains("我的修改") &&
+            ReadShared(fake.Notes(taskId)).Items[0].NoteHtml.Contains("其他成员的修改"),
+            "Matching only the item ID silently accepted a conflicting note");
+        list=ReadShared(fake.Notes(taskId));
+        list.Items.RemoveAt(0);
+        fake.OutstandingTransientFailures=1;
+        fake.OutstandingResponse="lost";
+        await WriteShared(taskId,list);
+        SaveCheck(list.Items.Count==1 && list.Items[0].Id=="other" && fake.OutstandingWrites==writes+3,
+            "A committed removal was not confirmed after a retry");
+        var stored=fake.Notes(taskId).Single();
+        var prior=stored["comment"];
+        list.Items[0].NoteHtml="<p>延迟提交</p>";
+        fake.OutstandingResponse="lost";
+        fake.AfterOutstandingCommit=delegate(Dictionary<string,object> result) {
+            var delayed=result["comment"];result["comment"]=prior;
+            fake.AfterOutstandingRead=delegate {result["comment"]=delayed;fake.RejectStaleRetry=true;};
+        };
+        await WriteShared(taskId,list);
+        SaveCheck(!fake.RejectStaleRetry && fake.OutstandingWrites==writes+4 && list.Items[0].NoteHtml=="<p>延迟提交</p>",
+            "A stale retry hid a delayed successful write");
+        prior=stored["comment"];
+        list.Items[0].NoteHtml="<p>超时后提交</p>";
+        fake.OutstandingResponse="timeout";
+        fake.AfterOutstandingCommit=delegate(Dictionary<string,object> result) {
+            var delayed=result["comment"];result["comment"]=prior;
+            fake.AfterOutstandingRead=delegate {result["comment"]=delayed;};
+        };
+        await WriteShared(taskId,list);
+        SaveCheck(fake.OutstandingWrites==writes+5 && list.Items[0].NoteHtml=="<p>超时后提交</p>",
+            "A timed out save was replayed instead of checking whether it finished");
+        fake.StorePriority=delegate {var current=ReadShared(fake.Notes(taskId));current.Items[0].Priority=2;stored["comment"]=OutstandingListHtml(current.Items);};
+        await SavePersonalPriority(taskId,2,"other");
+        fake.StorePriority=delegate {};
+        bool rejected=false;
+        try{await SavePersonalPriority(taskId,1,"other");}catch(HttpRequestException){rejected=true;}
+        SaveCheck(rejected && fake.PriorityAttempts==2,"Lost priority reply was blindly accepted or repeated");
+        Console.WriteLine("PASS outstanding last-attempt receipts, concurrent edits, transient reads, malformed replies, delayed commits, priority and real conflicts.");
+    }
     async Task TestListVersionConflict(ProgressSaveHttp fake) {
         var native=new PendingItem{Id="native-1",Html="本机新增",Priority=7};
         var web=new PendingItem{Id="web-1",Html="网页新增",Priority=5};
@@ -1692,6 +1821,8 @@ internal sealed partial class FloatingWindow {
                     if(!baseline)await host.TestFirstProgressAttempt(fake);
                     if(!baseline)await host.TestEditorContentSafety(fake);
                     if(!baseline)await host.TestListVersionConflict(fake);
+                    if(!baseline)await host.TestOutstandingReceipts(fake);
+                    if(!baseline)await host.TestCloseOutstandingWithSave(fake);
                     if(!baseline)await host.TestDisconnectedShare(fake);
                     if(!baseline)await host.TestProgressRetryReceipts(fake);
                     if(!baseline)await host.TestProtectedProgressUpdate(fake);
@@ -1730,6 +1861,10 @@ foreach($file in Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'Floating*.cs'
 # Exercise the real cache delegate in the isolated editor without using the system clipboard.
 $interactionSource=Join-Path $copiedSources 'FloatingInteractions.cs'
 $interactionText=[IO.File]::ReadAllText($interactionSource)
+$saveOnClose='var choice=MessageBox\.Show\(dialog,"当前遗留事项尚未保存[^\n]*'
+if([regex]::Matches($interactionText,$saveOnClose).Count -ne 1){throw 'Could not locate outstanding save-on-close prompt.'}
+$interactionText=[regex]::Replace($interactionText,$saveOnClose,'var choice=DialogResult.Yes;')
+$interactionText=[regex]::Replace($interactionText,'MessageBox\.Show\(dialog,feedback\.Text\+[^\n]*"遗留事项保存未完成"[^\n]*','throw new Exception(feedback.Text);')
 $cacheMarker='                Action discardOutstandingChanges=delegate{'
 if(!$interactionText.Contains($cacheMarker)){throw 'Outstanding draft cache fixture could not locate the editor.'}
 $cacheHook='                replaceDraftPictures=delegate(List<PastedImage> values){pictures=values;cacheOutstanding();};'

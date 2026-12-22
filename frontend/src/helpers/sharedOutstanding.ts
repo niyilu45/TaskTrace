@@ -162,6 +162,10 @@ export async function readTaskHistory(taskId: number, options: {fresh?: boolean}
 		const history: TaskComment[] = []
 		for (let page = 1; ; page++) {
 			const result = await taskCommentsList({path: {task: taskId}, query: {page, per_page: 100, order_by: 'desc'}, signal})
+			// A truncated read is not proof that the last checklist row was deleted.
+			if (!Array.isArray(result.data?.items) && result.data?.total !== 0) {
+				throw Object.assign(new Error('清单读取结果不完整。'), {status: 502})
+			}
 			const items = result.data.items || []
 			history.push(...items)
 			if (page >= (result.data.total_pages || 1) || !items.length) break
@@ -227,6 +231,39 @@ function receiptFor(before: OutstandingItem[], submitted: OutstandingItem[]) {
 	return (current: ReturnType<typeof sharedOutstanding>) => outstandingChangeApplied(current, submitted)
 }
 
+// An interrupted or malformed success response has no API status. Verify
+// these writes by reading back, but never blindly replay an unknown error.
+export function uncertainOutstandingResponse(cause: unknown) {
+	const {status, code} = taskSaveProblem(cause)
+	if (code === 4036 || code === 5033) return false
+	return transientTaskSaveFailure(cause) || (!status && (typeof code !== 'number' || cause instanceof DOMException))
+}
+
+export async function verifyOutstandingWrite(
+	taskId: number,
+	cause: unknown,
+	matches: (current: ReturnType<typeof sharedOutstanding>) => boolean,
+	canRetryWrite = false,
+) {
+	if (!uncertainOutstandingResponse(cause)) throw cause
+	for (let read = 0; read < (canRetryWrite ? 1 : 2); read++) {
+		// A server transaction can still finish just after the client timed out.
+		if (read) await new Promise(resolve => setTimeout(resolve, 200))
+		let receipt: ReturnType<typeof sharedOutstanding>
+		try {
+			receipt = sharedOutstanding(await readTaskHistory(taskId, {fresh: true}))
+		} catch (failure) {
+			if (!uncertainOutstandingResponse(failure) || failure instanceof TaskSaveTimeoutError) break
+			continue
+		}
+		if (matches(receipt)) {
+			invalidateTaskHistory(taskId)
+			return receipt.items
+		}
+	}
+	if (!canRetryWrite) throw cause
+}
+
 export async function changeOutstanding(taskId: number, change: (items: OutstandingItem[], pendingWrite: boolean) => OutstandingItem[], headers = undoGroupHeaders()) {
 	let pending: ReturnType<typeof receiptFor> | undefined
 	for (let attempt = 0; ; attempt++) {
@@ -242,10 +279,10 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 		if (pending?.(current)) return current.items
 		const items = change(current.items, !!pending)
 		if (outstandingChangeApplied(current, items)) return current.items
+		const guarded = current.id ? await commentWriteHeaders(headers, history.find(note => note.id === current.id)?.comment) : headers
 		try {
 			if (current.id) {
 				const path = {task: taskId, commentid: current.id}
-				const guarded = await commentWriteHeaders(headers, history.find(note => note.id === current.id)?.comment)
 				if (items.length) {
 					const body = {comment: outstandingComment(items)}
 					const result = await withTaskSaveDeadline(signal => taskCommentsUpdate({path, body, headers: guarded, signal}))
@@ -263,12 +300,12 @@ export async function changeOutstanding(taskId: number, change: (items: Outstand
 			// original item-level change on a fresh list, with the same undo group.
 			if (staleOutstandingList(cause) && attempt < 2) continue
 			if (current.id && attempt === 0 && taskSaveStatus(cause) === 404) continue
-			if (!transientTaskSaveFailure(cause)) throw cause
-			pending = receiptFor(current.items, items)
-			let receipt: ReturnType<typeof sharedOutstanding> | undefined
-			try { receipt = sharedOutstanding(await readTaskHistory(taskId, {fresh: true})) } catch { /* Preserve the original write error. */ }
-			if (receipt && (pending(receipt) || outstandingChangeApplied(receipt, change(receipt.items, true)))) return receipt.items
-			if (attempt >= 2 || cause instanceof TaskSaveTimeoutError) throw cause
+			const canRetry = attempt < 2 && transientTaskSaveFailure(cause) && !(cause instanceof TaskSaveTimeoutError)
+			const matches = receiptFor(current.items, items)
+			pending = matches
+			const verified = await verifyOutstandingWrite(taskId, cause, receipt =>
+				matches(receipt) || outstandingChangeApplied(receipt, change(receipt.items, true)), canRetry)
+			if (verified) return verified
 			await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
 		}
 	}

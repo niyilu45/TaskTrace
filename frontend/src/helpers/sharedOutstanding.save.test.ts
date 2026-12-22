@@ -45,6 +45,54 @@ describe('shared outstanding save recovery', () => {
 		expect(update).not.toHaveBeenCalled()
 	})
 
+	it.each([new SyntaxError('Unexpected end of JSON input'), new TypeError('terminated'), new Error('Reply lost')])('verifies an unreadable response before reporting an error (%s)', async error => {
+		create.mockImplementationOnce(async ({body}) => {
+			history.push({id: 120, comment: body.comment!})
+			throw error
+		})
+		const saved = await changeOutstanding(42, add)
+		expect(saved).toMatchObject([added])
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it.each(['stale', 'unavailable', 'truncated', 'interrupted'])('checks a late commit again without resubmitting when the first receipt is %s', async state => {
+		create.mockImplementationOnce(async ({body}) => {
+			history.push({id: 120, comment: body.comment!})
+			if (state === 'stale') list.mockResolvedValueOnce({data: {items: [], total_pages: 1}} as never)
+			else if (state === 'truncated') list.mockRejectedValueOnce(new SyntaxError('Unexpected end of JSON input'))
+			else if (state === 'interrupted') list.mockRejectedValueOnce(new TypeError('terminated'))
+			else list.mockRejectedValueOnce({status: 503})
+			throw new TaskSaveTimeoutError()
+		})
+		const saved = await changeOutstanding(42, add)
+		expect(saved).toMatchObject([added])
+		expect(list).toHaveBeenCalledTimes(3)
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it('does not replay a write with an unreadable reply or accept an unrelated receipt', async () => {
+		const failure = new SyntaxError('Unexpected end of JSON input')
+		create.mockImplementationOnce(async () => {
+			history.push({id: 120, comment: documentFor('<li data-id="remote">Unrelated</li>')})
+			throw failure
+		})
+		await expect(changeOutstanding(42, add)).rejects.toBe(failure)
+		expect(create).toHaveBeenCalledOnce()
+		expect(update).not.toHaveBeenCalled()
+	})
+
+	it('never infers a deletion from a missing history payload', async () => {
+		history = [{id: 220, comment: documentFor('<li data-id="one">Pending</li>')}]
+		remove.mockImplementationOnce(async () => {
+			list.mockResolvedValue({data: {}} as never)
+			throw new TaskSaveTimeoutError()
+		})
+		await expect(changeOutstanding(42, () => [])).rejects.toBeInstanceOf(TaskSaveTimeoutError)
+		expect(remove).toHaveBeenCalledOnce()
+	})
+
 	it('does not discard input after an empty create reply without a matching receipt', async () => {
 		create.mockResolvedValue({data: {}} as never)
 		await expect(changeOutstanding(42, add)).rejects.toMatchObject({status: 502})
@@ -175,7 +223,9 @@ describe('shared outstanding save recovery', () => {
 		for (const status of [403, 422]) {
 			create.mockRejectedValueOnce({status, detail: 'denied'})
 			const before = create.mock.calls.length
+			const reads = list.mock.calls.length
 			await expect(changeOutstanding(42, add)).rejects.toMatchObject({status})
+			expect(list).toHaveBeenCalledTimes(reads + 1)
 			expect(create.mock.calls.length - before).toBe(1)
 		}
 		expect(history).toEqual([])

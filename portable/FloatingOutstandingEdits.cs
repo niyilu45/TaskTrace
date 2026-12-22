@@ -43,6 +43,43 @@ internal sealed partial class FloatingWindow {
     static bool SameOutstandingList(List<PendingItem> a,List<PendingItem> b) {
         return a!=null && a.Count==b.Count && a.Zip(b,(left,right)=>left.Id==right.Id && SameOutstandingItem(left,right)).All(same=>same);
     }
+    // Compare only the submitted change. Other writers may have updated a
+    // sibling, a reminder or the completion state before the response arrived.
+    static bool OutstandingWriteConfirmed(SharedList before,List<PendingItem> sent,SharedList current) {
+        if(current.CommentId<=0)return false;
+        if(SameOutstandingList(sent,current.Items))return true;
+        var prior=before.Items.ToDictionary(row=>row.Id);
+        var latest=current.Items.ToDictionary(row=>row.Id);
+        foreach(var row in sent) {
+            PendingItem original,actual;
+            if(!prior.TryGetValue(row.Id,out original)) {
+                if(!latest.TryGetValue(row.Id,out actual))return false;
+                // A new item's default state and absent reminder were not edits.
+                var expected=row.Copy();
+                if(!row.Done && String.IsNullOrEmpty(row.CompletedAt)) {
+                    expected.Done=actual.Done;
+                    expected.CompletedAt=actual.CompletedAt;
+                }
+                if(row.Completion==0)expected.Completion=actual.Completion;
+                if(String.IsNullOrEmpty(row.ReminderAt) && String.IsNullOrEmpty(row.RepeatRule)) {
+                    expected.ReminderAt=actual.ReminderAt;
+                    expected.RepeatRule=actual.RepeatRule;
+                }
+                if(!SameOutstandingItem(expected,actual))return false;
+                continue;
+            }
+            prior.Remove(row.Id);
+            if(SameOutstandingItem(original,row))continue;
+            if(!latest.TryGetValue(row.Id,out actual))return false;
+            if(!SameProgressEditorContent(original.Html,row.Html) && !SameProgressEditorContent(row.Html,actual.Html))return false;
+            if(!SameProgressEditorContent(original.NoteHtml,row.NoteHtml) && !SameProgressEditorContent(row.NoteHtml,actual.NoteHtml))return false;
+            if(original.Priority!=row.Priority && actual.Priority!=row.Priority)return false;
+            if(original.Completion!=row.Completion && actual.Completion!=row.Completion)return false;
+            if(!SameOutstandingState(original,row.Done,row.CompletedAt) && !SameOutstandingState(actual,row.Done,row.CompletedAt))return false;
+            if(!SameOutstandingReminder(original,row) && !SameOutstandingReminder(actual,row))return false;
+        }
+        return !prior.Keys.Any(latest.ContainsKey);
+    }
     static T MergeOutstandingField<T>(T original,T proposed,T latest){if(EqualityComparer<T>.Default.Equals(original,proposed))return latest;if(!EqualityComparer<T>.Default.Equals(original,latest) && !EqualityComparer<T>.Default.Equals(proposed,latest))throw new Exception("这条遗留事项的同一内容已在其他窗口修改，当前输入已保留，请重新读取后合并。");return proposed;}
     // Titles and their gallery are stored together. Only split off a run of
     // trailing images: an embedded picture may be anchored to a specific word.

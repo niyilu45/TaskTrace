@@ -404,7 +404,7 @@ import {computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch} fr
 import {useTasktraceTaskChanges} from '@/composables/useTasktraceTaskChanges'
 import {useTasktraceUndoGuard, undoInProgress, undoGroupHeaders} from '@/helpers/tasktraceUndo'
 import {tasksRead, patchTasksRead, tasksPersonalPriorityUpdate} from '@/client/generated'
-import {sharedOutstanding, readTaskHistory, changeOutstanding, matchesOutstandingAppend, sameOutstandingItem, outstandingScheduleKey, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
+import {sharedOutstanding, readTaskHistory, changeOutstanding, invalidateTaskHistory, uncertainOutstandingResponse, verifyOutstandingWrite, matchesOutstandingAppend, sameOutstandingItem, outstandingScheduleKey, numberOutstandingItems, outstandingDisplayHtml, type OutstandingItem} from '@/helpers/sharedOutstanding'
 import {fetchAttachmentBlobUrl} from '@/helpers/attachments'
 import {sameInstant} from '@/helpers/time/outstandingTime'
 import {autoSaveSettings, useAutoSave} from '@/helpers/autoSave'
@@ -413,7 +413,7 @@ import {attachmentImageKey, deduplicateHtmlImages} from '@/helpers/tasktraceImag
 import {persistOutstandingImage, type OutstandingImageDraft as ImageDraft} from '@/helpers/sharedOutstandingImages'
 import {countProgressImages, persistProgressImages, stageProgressImages} from '@/helpers/progressEditorImages'
 import {isEditorContentEmpty} from '@/helpers/editorContentEmpty'
-import {taskSaveProblem, transientTaskSaveFailure, withTaskSaveDeadline} from '@/helpers/taskSave'
+import {taskSaveProblem, TaskSaveTimeoutError, withTaskSaveDeadline} from '@/helpers/taskSave'
 import {editorContentSignature} from '@/helpers/editorContentSignature'
 import {mergeOutstandingNote, mergeOutstandingPictures} from '@/helpers/mergeOutstandingNote'
 import Editor from '@/components/input/AsyncEditor'
@@ -1013,8 +1013,17 @@ function imageHtml(source: string) {
 }
 
 async function savePersonalPriority(taskId: number, outstandingId: string, priority: number) {
-	const result = await withTaskSaveDeadline(signal => tasksPersonalPriorityUpdate({path: {task: taskId}, body: {outstanding_id: outstandingId, priority}, headers: undoGroupHeaders(), signal}))
-	return result.data.priority ?? priority
+	try {
+		const {data} = await withTaskSaveDeadline(signal => tasksPersonalPriorityUpdate({path: {task: taskId}, body: {outstanding_id: outstandingId, priority}, headers: undoGroupHeaders(), signal}))
+		if (data?.priority !== priority || data.task_id !== taskId || data.outstanding_id !== outstandingId) {
+			throw Object.assign(new Error('优先级保存回复不完整。'), {status: 502})
+		}
+		invalidateTaskHistory(taskId)
+	} catch (cause) {
+		await verifyOutstandingWrite(taskId, cause, result =>
+			!!result.id && result.items.some(row => row.id === outstandingId && row.priority === priority))
+	}
+	return priority
 }
 
 async function setItemPriority(item: OutstandingItem, event: Event) {
@@ -1159,11 +1168,15 @@ async function save() {
 		emit('saved')
 	} catch (cause) {
 		if (taskId !== props.taskId || !mounted) return
-		if (submittedAdd && transientTaskSaveFailure(cause)) pendingAdds.set(savedDraft, submittedAdd)
+		if (submittedAdd && uncertainOutstandingResponse(cause)) pendingAdds.set(savedDraft, submittedAdd)
 		const {status, code, detail} = taskSaveProblem(cause)
 		if (code === 5033 || code === 4036) {
 			const retained = savedDraft.images.length || countProgressImages(savedDraft.note) ? '输入和图片已保留。' : '输入已保留。'
 			error.value = (detail || '无法确认此遗留事项的写权限。') + ' ' + retained
+			return
+		}
+		if (cause instanceof TaskSaveTimeoutError || cause instanceof SyntaxError) {
+			error.value = (cause instanceof TaskSaveTimeoutError ? '等待服务响应超时。' : '服务返回的内容不完整。') + '暂时无法确认保存结果，输入和图片已保留，请重新读取后核对。'
 			return
 		}
 		if (cause instanceof Error && cause.message === 'Outstanding empty conflict') {
@@ -1177,7 +1190,7 @@ async function save() {
 				: cause instanceof Error && cause.message === 'Outstanding edit conflict'
 					? '这条遗留事项的同一内容已在其他窗口修改。输入和图片已保留，请重新读取后合并。'
 					: status && status >= 500 && code !== 5032
-						? `遗留事项暂时未能保存（服务错误 ${status}）。输入和图片已保留，请稍后重试；若持续失败，请查看程序数据目录 server.log 中同一时间的错误记录。`
+						? `遗留事项保存结果尚未确认（服务错误 ${status}）。输入和图片已保留，请稍后重试；若持续失败，请查看程序数据目录 server.log 中同一时间的错误记录。`
 						: `保存失败：${getErrorText(cause)}。输入和图片已保留，请重试。`
 	} finally {
 		busy.value = false

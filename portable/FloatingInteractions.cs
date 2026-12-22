@@ -377,7 +377,23 @@ internal sealed partial class FloatingWindow {
     async Task SavePersonalPriority(long taskId,int priority,string outstandingId=null) {
         var payload=new Dictionary<string,object>{{"priority",Math.Max(0,Math.Min(9,priority))}};
         if(!String.IsNullOrWhiteSpace(outstandingId))payload["outstanding_id"]=outstandingId;
-        await Api("PUT","/tasktrace/tasks/"+taskId+"/priority",payload);
+        Exception uncertain;
+        try {await Api("PUT","/tasktrace/tasks/"+taskId+"/priority",payload);return;}
+        catch(Exception error) {
+            if(String.IsNullOrWhiteSpace(outstandingId) || SaveCancellation.IsCancellationRequested ||
+                !UncertainOutstandingResponse(error))throw;
+            uncertain=error;
+        }
+        await Task.Delay(120,SaveCancellation);
+        for(int read=0;read<2;read++) {
+            if(read>0)await Task.Delay(300,SaveCancellation);
+            var current=ReadShared(await OutstandingHistory(taskId));
+            if(current.CommentId>0 && current.Items.Any(item=>item.Id==outstandingId && item.Priority==priority)) {
+                if(undoRecording)await RefreshUndo();
+                return;
+            }
+        }
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(uncertain).Throw();
     }
     async Task<SharedList> UpdateOutstandingState(long taskId,string itemId,bool? done,int? priority,OutstandingLeaf displayed=null) {
         if(!done.HasValue && priority.HasValue) {
@@ -693,7 +709,7 @@ internal sealed partial class FloatingWindow {
                         bool appearanceChanged=SelectedAppearance(appearance)!=originalAppearance;
                         if(!deleting && editingId!=null && !textChanged && !noteChanged && pictures.Count==0 && !removeExistingImages){
                             if(priorityChanged){
-                                var latest=ReadShared(await ReadHistory(id)).Items.FirstOrDefault(item=>item.Id==editingId);
+                                var latest=ReadShared(await OutstandingHistory(id)).Items.FirstOrDefault(item=>item.Id==editingId);
                                 if(latest==null)throw new Exception("这条事项已被移动或移除，请刷新后重试。");
                                 int selected=MergeOutstandingField(originalPriority,priority.SelectedIndex,latest.Priority);
                                 if(selected!=latest.Priority)await SavePersonalPriority(id,selected,editingId);
@@ -701,9 +717,10 @@ internal sealed partial class FloatingWindow {
                                 var local=shared.Items.FirstOrDefault(item=>item.Id==editingId);if(local!=null)local.Priority=originalPriority;
                             }
                             if(appearanceChanged){SetLocalOutstandingAppearance(id,editingId,SelectedAppearance(appearance));originalAppearance=SelectedAppearance(appearance);}
+                            persisted=true;
                             DeleteDraftCache("outstanding",id,savedDraftKey);render();loading=true;list.SelectedItem=shared.Items.FirstOrDefault(item=>item.Id==editingId);loading=false;feedback.Text="本机优先级和背景色已保存，不会同步给协作成员。";return true;
                         }
-                        var current=ReadShared(await ReadHistory(id));var existing=current.Items.FirstOrDefault(item=>item.Id==(editingId??draftId));
+                        var current=ReadShared(await OutstandingHistory(id));var existing=current.Items.FirstOrDefault(item=>item.Id==(editingId??draftId));
                         if(editingId!=null && existing==null)throw new Exception("这条事项已被移动或移除；输入已保留，请重新读取后添加。");
                         if(existing!=null){
                             bool sameText=OutstandingEditorText(existing.Html)==originalText,sameNote=SameProgressEditorContent(existing.NoteHtml,originalNoteHtml),sameImages=ProgressEditorImageKeys(existing.Html).SequenceEqual(ProgressEditorImageKeys(originalHtml),StringComparer.Ordinal),samePriority=existing.Priority==originalPriority;
@@ -763,7 +780,20 @@ internal sealed partial class FloatingWindow {
                         await loadEditor(continueEditing,false,null);
                         feedback.Text=deleting?"遗留事项已删除，可按 Ctrl+Z 撤销。":"已正式保存。备注和图片随遗留事项保存，所有日期共享。";if(deleting)await RefreshUndo();return true;
                         }
-                    }catch(Exception e){Error(e);feedback.Text=persisted?"遗留事项已保存，显示刷新未完成；可稍后重新打开查看。"+FloatingRefreshFailure(e):FloatingSaveFailure(e);recover.Visible=!persisted && editingId!=null;return persisted;}
+                    }catch(Exception e){
+                        if(persisted) {
+                            Error(e,"遗留事项已保存，列表刷新未完成。点击查看详情。");
+                            feedback.Text="遗留事项已保存，显示刷新未完成，可稍后重新打开查看。"+FloatingRefreshFailure(e);
+                        } else if(UncertainOutstandingResponse(e)) {
+                            Error(e,"遗留事项保存结果尚未确认，点击查看详情。");
+                            feedback.Text="暂时无法确认保存结果，请先核对最新清单。"+FloatingSaveFailure(e);
+                        } else {
+                            Error(e);
+                            feedback.Text=FloatingSaveFailure(e);
+                        }
+                        recover.Visible=!persisted && editingId!=null;
+                        return persisted;
+                    }
                     finally{writing=false;if(!dialog.IsDisposed)lockEntry(false);}
                 };
                 save.Click+=async delegate{await write(false);};remove.Click+=async delegate{if(editingId==null || MessageBox.Show(dialog,"确定删除当前遗留事项？删除后可按 Ctrl+Z 撤销。","删除遗留事项",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes)return;await write(true);};
@@ -816,7 +846,7 @@ internal sealed partial class FloatingWindow {
                     }catch(Exception e){verificationError=e;}finally{dialog.Close();}
                 };
                 bool closeAfterSave=false,closeSavePending=false;
-                dialog.FormClosing+=delegate(object sender,FormClosingEventArgs e){
+                dialog.FormClosing+=async delegate(object sender,FormClosingEventArgs e){
                     if(closeAfterSave || editParentRequested || verify)return;
                     if(loading || writing || closeSavePending){e.Cancel=true;return;}
                     if(!dirty()){DeleteDraftCache("outstanding",id,draftKey());return;}
@@ -824,12 +854,21 @@ internal sealed partial class FloatingWindow {
                     if(choice==DialogResult.Cancel){e.Cancel=true;return;}
                     if(choice==DialogResult.No){discardOutstandingChanges();return;}
                     e.Cancel=true;closeSavePending=true;autoTimer.Stop();
-                    FloatingUi.Post(dialog,new Action(async delegate{
-                        bool saved=false;try{saved=await write(false);}catch(Exception error){feedback.Text=error.Message;}
-                        if(saved){DeleteDraftCache("outstanding",id,draftKey());closeAfterSave=true;dialog.Close();return;}
-                        closeSavePending=false;feedback.Text="遗留事项未能保存，窗口已保留。"+(String.IsNullOrWhiteSpace(feedback.Text)?"请检查内容后重试。":"原因："+feedback.Text);autoTimer.Start();
-                        MessageBox.Show(dialog,feedback.Text,"遗留事项未保存",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-                    }));
+                    // Start the save before yielding to the message loop. A
+                    // queued shortcut or row selection must not start a second
+                    // operation between confirmation and the first write.
+                    bool saved=false;
+                    try{saved=await write(false);}catch(Exception error){feedback.Text=error.Message;}
+                    if(dialog.IsDisposed)return;
+                    if(saved) {
+                        closeAfterSave=true;
+                        lockEntry(true);
+                        // A synchronous save can finish inside FormClosing.
+                        FloatingUi.Post(dialog,dialog.Close);
+                        return;
+                    }
+                    closeSavePending=false;autoTimer.Start();
+                    MessageBox.Show(dialog,feedback.Text+"\r\n\r\n窗口和输入已保留。","遗留事项保存未完成",MessageBoxButtons.OK,MessageBoxIcon.Warning);
                 };
                 using(var updateRegistration=RegisterUnsavedUpdateEditor("遗留事项编辑窗口",dirty,async delegate{return !writing && await write(false);},discardOutstandingChanges,()=>loading || writing || closeSavePending))
                 try{editorEntry.Attach(dialog);await ShowEditorWindowAsync(dialog,owner);if(verificationError!=null)throw verificationError;}finally{autoTimer.Stop();autoTimer.Dispose();disposePreviews();}
