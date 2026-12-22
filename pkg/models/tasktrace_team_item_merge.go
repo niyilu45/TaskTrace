@@ -344,6 +344,68 @@ func taskTraceItemDeltaMatches(snapshot TaskTraceTeamSnapshot, task TaskTraceTea
 	return merged == nil || partial
 }
 
+// A deletion can be accepted before an offline writer submits an edit.
+// Undo then publishes a live row against an empty baseline. Reconstruct
+// the original row only if the deleting device's accepted transition
+// confirms the other writers' exact starting point.
+func taskTraceRestoredItemEdits(candidates []TaskTraceTeamSnapshot, manifest *TaskTraceTeamManifest, node, id string) (string, []TaskTraceTeamSnapshot) {
+	field := "outstanding:" + id
+	var origin string
+	var restoring, writers, absent []TaskTraceTeamSnapshot
+	withdrawn := map[string]string{}
+	for _, snapshot := range candidates {
+		task := taskTraceTeamTaskMap(snapshot)[node]
+		base, known := snapshot.Base[node]
+		if !known || base.inferred {
+			return "", nil
+		}
+		current := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamFieldValue(task, field))
+		before := taskTraceTeamCanonicalFieldValue(task, field, taskTraceTeamBaseValue(base, field))
+		switch {
+		case current == "":
+			if before != "" {
+				return "", nil // A separate writer still requests removal.
+			}
+			absent = append(absent, snapshot)
+		case before == current:
+			continue
+		case before == "":
+			if !taskTraceRecordWithdrawnDeletion(snapshot, task, manifest, id, withdrawn) {
+				return "", nil
+			}
+			restoring = append(restoring, snapshot)
+		default:
+			if strings.Contains(before, "data-tasktrace-removed-base") || (origin != "" && origin != before) {
+				return "", nil
+			}
+			origin = before
+			writers = append(writers, snapshot)
+		}
+	}
+	if origin == "" || len(restoring) == 0 {
+		return "", nil
+	}
+	for _, snapshot := range absent {
+		if !taskTraceOnlyRelayedDeletion(snapshot, node, id, withdrawn) {
+			return "", nil
+		}
+	}
+	// Verify a hypothetical deletion using the existing receipt format.
+	// Rebase only the temporary merge inputs, leaving the wire snapshots
+	// unchanged for conflict review and the next acknowledgement.
+	var base TaskTraceTeamBase
+	taskTraceTeamSetBaseValue(&base, field, origin)
+	for _, snapshot := range restoring {
+		snapshot.Base = map[string]TaskTraceTeamBase{node: base}
+		key, fingerprint := taskTraceTeamFieldReceipt(snapshot, TaskTraceTeamTask{NodeID: node}, field)
+		if manifest.AcceptedFields[key] != fingerprint {
+			return "", nil
+		}
+		writers = append(writers, snapshot)
+	}
+	return origin, writers
+}
+
 // A removal can reach the shared list before a teammate publishes an edit.
 // The deleting device then has an empty baseline when it undoes the deletion.
 // Remember only a fingerprint and which parts the keep decision changed, not

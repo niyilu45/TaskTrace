@@ -216,7 +216,7 @@ func TestTaskTraceTeamAttachmentRepairMergedReferencesOnly(t *testing.T) {
 	path := taskTraceTeamAttachmentBlobPath(binding, digest)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	require.NoError(t, os.WriteFile(path, content, 0o600))
-	missing, err := taskTraceTeamMissingAttachments(s, binding)
+	missing, err := taskTraceTeamMissingAttachments(s, binding, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 999999, missing["root"][digest])
 	file := TaskTraceTeamAttachment{ID: digest, Name: "shared.txt", SourceTaskID: 22, SourceAttachmentID: 123}
@@ -238,11 +238,11 @@ func TestTaskTraceTeamAttachmentRepairMergedReferencesOnly(t *testing.T) {
 	count, err = s.Where("task_id = ?", task.ID).Count(&TaskAttachment{})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count)
-	missing, err = taskTraceTeamMissingAttachments(s, binding)
+	missing, err = taskTraceTeamMissingAttachments(s, binding, nil)
 	require.NoError(t, err)
 	require.Empty(t, missing)
 	binding.NodeTasks["root"] = task.ID + 1
-	missing, err = taskTraceTeamMissingAttachments(s, binding)
+	missing, err = taskTraceTeamMissingAttachments(s, binding, nil)
 	require.NoError(t, err)
 	require.Equal(t, binding.LocalAttachments[key], missing["root"][digest], "a file ID on another task cannot satisfy the mapping")
 }

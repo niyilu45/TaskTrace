@@ -78,6 +78,49 @@ func taskTraceOutstandingDeletionActivity(body, id string) bool {
 	return false
 }
 
+func taskTraceRecordWithdrawnDeletion(snapshot TaskTraceTeamSnapshot, task TaskTraceTeamTask, manifest *TaskTraceTeamManifest, id string, withdrawn map[string]string) bool {
+	if snapshot.DeviceID == "" || snapshot.ShareID != manifest.ShareID ||
+		!taskTraceTeamCan(manifest, task.NodeID, id, snapshot.Actor, true) {
+		return false
+	}
+	found := false
+	for _, comment := range task.Comments {
+		if !comment.Deleted && comment.ID != "" && taskTraceTeamMembersEqual(comment.Author, snapshot.Actor) &&
+			taskTraceOutstandingDeletionActivity(comment.Body, id) {
+			withdrawn[comment.ID] = comment.Author
+			found = true
+		}
+	}
+	return found
+}
+
+// Another reader may have synchronized the deletion and its activity before
+// the undo. Ignore that exact forwarded activity only. An independent delete
+// or a move to a different task still competes with the surviving edits.
+func taskTraceOnlyRelayedDeletion(snapshot TaskTraceTeamSnapshot, node, id string, withdrawn map[string]string) bool {
+	task := taskTraceTeamTaskMap(snapshot)[node]
+	if slices.Contains(task.RemovedItems, id) {
+		return false
+	}
+	for _, other := range snapshot.Tasks {
+		if other.NodeID != node && taskTraceTeamFieldValue(other, "outstanding:"+id) != "" {
+			return false
+		}
+	}
+	relayed := false
+	for _, comment := range task.Comments {
+		if comment.Deleted || !taskTraceOutstandingDeletionActivity(comment.Body, id) {
+			continue
+		}
+		author, known := withdrawn[comment.ID]
+		if !known || !taskTraceTeamMembersEqual(author, comment.Author) {
+			return false
+		}
+		relayed = true
+	}
+	return relayed
+}
+
 // A delete competes with retaining an item, not separately with every edit
 // to that item. Apply the normal field merge to the surviving versions first.
 // Never infer their starting point from an arbitrary peer after a deletion.
@@ -170,13 +213,17 @@ func (result *taskTraceMergedText) findMergeField(snapshots []TaskTraceTeamSnaps
 		candidates = append(candidates, snapshot)
 	}
 	value, options, conflict := taskTraceTeamFindField(candidates, node, field, base, requiredResolution, local)
+	// A committed removal remains valid after history cleanup or revocation.
+	removed := base == "" && manifest != nil && manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, node, id)] == "removed"
 	if conflict {
-		if merged, choices, ok := result.mergeItemParts(candidates, node, field, base, local); ok {
+		start, writers := base, candidates
+		if removed {
+			start, writers = taskTraceRestoredItemEdits(candidates, manifest, node, id)
+		}
+		if merged, choices, ok := result.mergeItemParts(writers, node, field, start, local); ok {
 			return merged, choices, len(choices) > 0
 		}
 	}
-	// A committed removal remains valid after history cleanup or revocation.
-	removed := base == "" && manifest != nil && manifest.AcceptedFields[taskTraceRemovalCheckpoint(manifest.ShareID, node, id)] == "removed"
 	if removed || taskTraceTeamHasOutstandingRemoval(candidates, manifest, node, id, requiredResolution) {
 		if conflict {
 			value, options = taskTraceReviewItemRemoval(candidates, node, field, base, options, local)

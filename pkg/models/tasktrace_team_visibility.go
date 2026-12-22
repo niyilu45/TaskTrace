@@ -200,26 +200,30 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 	// An old attachment row follows the moved item's current visibility.
 	// Regranting just its previous location must not make the original file
 	// public, or trigger recovery of a missing file the user still cannot see.
-	moved := map[string]string{}
+	moved := map[string]bool{}
 	for _, route := range manifest.ItemRoutes {
 		if route.From == route.To || route.Item == "" ||
 			(taskTraceTeamCan(manifest, route.To, "", actor, false) && taskTraceTeamCan(manifest, route.To, route.Item, actor, false)) {
 			continue
 		}
-		body := taskTraceTeamBaseValue(manifest.Base[route.To], route.field())
-		if body == "" || taskTraceTeamBaseValue(manifest.Base[route.From], route.field()) != "" {
+		// Deleting the moved item does not make its historical activity
+		// or original photo public. A new item at the source is separate.
+		if taskTraceTeamBaseValue(manifest.Base[route.From], route.field()) != "" {
 			continue
 		}
-		moved[taskTraceTeamPermissionKey(route.From, route.Item)] = body
+		moved[taskTraceTeamPermissionKey(route.From, route.Item)] = true
 		restricted[route.From] = true
 	}
 	if len(restricted) == 0 {
 		return hidden
 	}
 	reused, independent := taskTraceReusedMoveFiles(snapshots, manifest, actor, moved)
-	for scope, body := range moved {
-		node, _, _ := strings.Cut(scope, taskTraceTeamOutstandingPermissionSeparator)
-		hidden.recordExcept(node, body, reused[scope])
+	for _, route := range manifest.ItemRoutes {
+		scope := taskTraceTeamPermissionKey(route.From, route.Item)
+		if moved[scope] {
+			body := taskTraceTeamBaseValue(manifest.Base[route.To], route.field())
+			hidden.recordExcept(route.From, body, reused[scope])
+		}
 	}
 	for index := range snapshots {
 		snapshot := &snapshots[index]
@@ -232,7 +236,7 @@ func taskTraceTeamFilterPrivateItems(snapshots []TaskTraceTeamSnapshot, manifest
 			}
 			record := func(body, id string) bool {
 				body = taskTraceTeamCanonicalAttachmentPaths(body, task.Attachments)
-				if id != "" && (moved[taskTraceTeamPermissionKey(node, id)] != "" || !taskTraceTeamCan(manifest, node, id, actor, false)) {
+				if id != "" && (moved[taskTraceTeamPermissionKey(node, id)] || !taskTraceTeamCan(manifest, node, id, actor, false)) {
 					hidden.recordExcept(node, body, reused[taskTraceTeamPermissionKey(node, id)])
 					return true
 				}
@@ -294,7 +298,7 @@ func (files taskTraceRestrictedFiles) recordExcept(node, body string, omit map[s
 // Keep an existing local attachment and its ID intact across revocations.
 // This also covers duplicate uploads of the same image under different IDs.
 func (files taskTraceRestrictedFiles) apply(s *xorm.Session, binding *TaskTraceTeamBinding, local TaskTraceTeamSnapshot, excluded map[string]bool) error {
-	var hide, restore []int64
+	var hide []int64
 	for _, task := range local.Tasks {
 		node := task.NodeID
 		if excluded[node] {
@@ -313,22 +317,38 @@ func (files taskTraceRestrictedFiles) apply(s *xorm.Session, binding *TaskTraceT
 		}
 		if files[node][hash] {
 			hide = append(hide, id)
-		} else {
+		}
+	}
+	return taskTraceSetRestrictedFiles(s, hide, true)
+}
+
+func taskTraceSetRestrictedFiles(s *xorm.Session, ids []int64, restricted bool) error {
+	for batch := range slices.Chunk(ids, 500) {
+		if _, err := s.In("id", batch).Where("task_trace_restricted = ?", !restricted).
+			Cols("task_trace_restricted").Update(&TaskAttachment{TaskTraceRestricted: restricted}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A missing denial is not evidence that the user should see a previously
+// hidden image. A move or deletion can remove the last original URL from
+// every snapshot. Wait for the merged, readable content to reference it.
+func (files taskTraceRestrictedFiles) restoreVisible(s *xorm.Session, binding *TaskTraceTeamBinding, task TaskTraceTeamTask, hidden taskTraceRestrictedFiles) error {
+	node := task.NodeID
+	if len(files[node]) == 0 {
+		return nil
+	}
+	refs := taskTraceTeamLiveAttachmentRefs(task)
+	var restore []int64
+	for digest := range files[node] {
+		id := binding.LocalAttachments[taskTraceTeamLocalAttachmentKey(node, digest)]
+		if id > 0 && !hidden[node][digest] && taskTraceTeamAttachmentReferenced(refs, digest, binding.NodeTasks[node], id) {
 			restore = append(restore, id)
 		}
 	}
-	set := func(ids []int64, restricted bool) error {
-		if len(ids) == 0 {
-			return nil
-		}
-		_, err := s.In("id", ids).Where("task_trace_restricted = ?", !restricted).
-			Cols("task_trace_restricted").Update(&TaskAttachment{TaskTraceRestricted: restricted})
-		return err
-	}
-	if err := set(hide, true); err != nil {
-		return err
-	}
-	return set(restore, false)
+	return taskTraceSetRestrictedFiles(s, restore, false)
 }
 
 // Check archived notices against the last applied permissions even offline.

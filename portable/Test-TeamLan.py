@@ -8730,6 +8730,177 @@ def test_moved_image_partial_grant(server):
             member.check_image(member.current_list()["comment"], png)
 
 
+def test_undo_while_deletion_is_pending(server):
+    """Withdrawing the only deletion should let the two surviving edits merge."""
+    for mode in ("identical", "independent", "plain"):
+        with clients(server, "bob") as (owner, writer):
+            owner.post(checklist(item("one", "SameLabel", "OldMemo"), item("keep", "Neighbor")))
+            exchange(owner, writer)
+            original = 'data-id="one" data-progress="0"'
+            updated = 'data-id="one" data-progress="40"'
+            if mode == "identical":
+                owner.replace_list(original, updated)
+            elif mode == "independent":
+                owner.replace_list("OldMemo", "EditedMemo")
+            writer.replace_list(original, updated)
+            remove_item(owner, "one", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            owner.sync()
+            writer.sync(conflicts=1)
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            if mode == "independent":
+                owner.replace_list("</ul>", item("new", "SameLabel", "NewMemo") + "</ul>")
+                owner.stop()
+                owner.start()
+            owner.sync()
+            exchange(owner, writer)
+            history = {}
+            for peer in (owner, writer):
+                body = peer.current_list()["comment"]
+                check(updated in body and body.count('data-id="one"') == 1 and body.count("Neighbor") == 1,
+                      f"{mode} {peer.name}: stale deletion or lost pending edit")
+                if mode == "independent":
+                    check("EditedMemo" in body and body.count("SameLabel") == 2 and
+                          body.count('data-id="new"') == 1 and body.count("NewMemo") == 1,
+                          f"{peer.name}: mixed up the restored and the new entry")
+                notices = peer.sync()["notifications"]
+                targets = {notice["comment_id"] for notice in notices}
+                check(len(targets) == len(notices), "duplicate notifications")
+                history[peer.name] = sorted(r["id"] for r in peer.rows())
+                peer.request("POST", "/tasktrace/team/notifications/delete", {"ids": []})
+                peer.stop()
+                peer.start()
+            exchange(owner, writer)
+            for peer in (owner, writer):
+                check(not peer.sync()["notifications"], f"{peer.name}: replayed notices")
+                check(sorted(r["id"] for r in peer.rows()) == history[peer.name], "replayed comments")
+
+
+def test_undo_item_preserves_competing_edits(server):
+    """An independent deletion still matters. Reject only the withdrawn choice."""
+    for operation in ("note", "delete", "passive"):
+        members = ("bob",) if operation == "note" else ("bob", "carol")
+        with clients(server, *members) as peers:
+            owner, writer = peers[:2]
+            owner.post(checklist(item("one", "SameLabel", "OldMemo"), item("keep", "Neighbor")))
+            exchange(*peers)
+            owner.replace_list("OldMemo", "AliceMemo")
+            writer.replace_list("OldMemo", "BobMemo")
+            remove_item(owner, "one", undo=True)
+            step = owner.request("GET", "/tasktrace/undo")["id"]
+            if operation == "delete":
+                remove_item(peers[2], "one")
+            owner.sync()
+            if operation == "passive":
+                peers[2].sync()
+            writer.sync(conflicts=1)
+            if operation == "delete":
+                peers[2].sync(conflicts=1)
+            owner.request("POST", "/tasktrace/undo", {"id": step})
+            for peer in peers:
+                conflict, = peer.sync(conflicts=1)["conflicts"]
+                choices = [option["value"] for option in conflict["options"]]
+                check(("" in choices) == (operation == "delete") and
+                      sum("AliceMemo" in value for value in choices) == 1 and
+                      sum("BobMemo" in value for value in choices) == 1,
+                      f"{peer.name} {operation}: wrong review options {choices}")
+            choice = "" if operation == "delete" else next(v for v in choices if "BobMemo" in v)
+            resolve_choice(peer, conflict, choice)
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check("AliceMemo" not in html and ("BobMemo" in html) == (operation != "delete"),
+                      "the saved choice did not survive another sync")
+
+
+def test_missing_local_file_metadata(server):
+    """Only the verified shared image may restore a missing local file row."""
+    png = pixel((89, 66, 39))
+    for missing in (False, True):
+        with clients(server, "bob", "carol") as peers:
+            owner, member, _ = peers
+            owner.post(checklist(item("x", "Headline", "Note " + owner.upload(png))))
+            owner.sync()
+            member.sync()
+            original = member.check_image(member.current_list()["comment"], png)
+            file_id = member.request("GET", f"/tasks/{member.task_id}")["attachments"][0]["file"]["id"]
+            local = member.data / "files" / str(file_id)
+            member.stop()
+            if missing:
+                local.rename(local.with_suffix(".offline"))
+            with closing(sqlite3.connect(member.database)) as conn:
+                check(conn.execute("DELETE FROM files WHERE id=?", (file_id,)).rowcount == 1,
+                      "test requires file metadata")
+                conn.commit()
+            owner.replace_list("Headline", "Updated headline")
+            owner.sync()
+            member.start()
+            member.post(progress(member.name, "Pending unrelated work"))
+            member.sync()
+            member.stop()
+            member.start()
+            exchange(*peers)
+            for peer in peers:
+                html = peer.current_list()["comment"]
+                check("Updated headline" in html and sum("Pending unrelated work" in c for c in peer.history()) == 1,
+                      f"{peer.name}: lost or duplicated an edit")
+                path = peer.check_image(html, png)
+                check(peer is not member or path == original, "attachment ID changed")
+                check(len(peer.request("GET", f"/tasks/{peer.task_id}")["attachments"]) == 1,
+                      f"{peer.name}: duplicated attachment")
+
+
+def test_deleted_private_move_image(server):
+    """Reopening the old location must not re-expose the image of a deleted private item."""
+    png = pixel((31, 79, 161))
+    for missing in (True, False):
+        with clients(server, "bob") as (owner, member):
+            tag = owner.upload(png)
+            owner.post(checklist(item("entry", "Entry", "Note " + tag)))
+            child = node_id(owner, "child")
+            owner.request("POST", f"/tasks/{child}/comments", {"comment": checklist(item("other", "Unrelated"))})
+            exchange(owner, member)
+            member.check_image(member.current_list()["comment"], png)
+            local, = [p for p in (member.data / "files").iterdir()
+                      if p.name.isdigit() and p.is_file() and p.read_bytes() == png]
+            change_access(owner, member, "root/outstanding/entry", False, readable=False)
+            member.sync()
+            if missing:
+                local.rename(local.with_suffix(".offline"))
+            member.stop()
+            transfer(owner, owner.task_id, child)
+            owner.sync()
+            member.start()
+            member.sync()
+            owner.task_id = child
+            entry, = task_entries(owner, child)
+            child_path = owner.check_image(entry, png)
+            remove_item(owner, "entry")
+            if not missing:
+                owner.request("DELETE", child_path)
+            owner.sync()
+            owner.task_id = node_id(owner, "root")
+            if not missing:
+                owner.request("DELETE", owner.check_image(tag, png))
+                owner.sync()
+            member.sync()
+            check(not member.request("GET", f"/tasks/{member.task_id}").get("attachments"),
+                  "revived private image after deletion")
+            change_access(owner, member, "root/outstanding/entry", True)
+            owner.post(progress(owner.name, "Independent edit"))
+            owner.sync()
+            member.sync()
+            member.stop()
+            member.start()
+            member.sync()
+            check(any("Independent edit" in c for c in member.history()), "blocked an independent update")
+            for node in ("root", "child"):
+                task = node_id(member, node)
+                check(not member.request("GET", f"/tasks/{task}").get("attachments"),
+                      f"deleted private image reappeared under {node}")
+            check(not missing or not local.exists(), "downloaded private image after deletion")
+
+
 def test_missing_local_attachment_blob(server):
     """A lost local blob with a live DB row must not block unrelated progress."""
     png = pixel((42, 64, 135))
@@ -10416,6 +10587,10 @@ def main():
         test_duplicate_local_blob_recovery,
         test_revoked_shared_repair,
         test_moved_image_partial_grant,
+        test_undo_while_deletion_is_pending,
+        test_undo_item_preserves_competing_edits,
+        test_missing_local_file_metadata,
+        test_deleted_private_move_image,
         test_missing_local_attachment_blob,
         test_missing_revoked_blob,
         test_item_access,

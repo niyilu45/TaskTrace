@@ -237,3 +237,84 @@ func TestTaskTraceTeamOutstandingDifferentEditsStillConflict(t *testing.T) {
 	require.True(t, conflict)
 	require.Len(t, options, 2)
 }
+
+func TestTaskTraceTeamPendingRemovalUndo(t *testing.T) {
+	const node, id, field = "root", "one", "outstanding:one"
+	const original = "Original"
+	const updated = `<span data-tasktrace-outstanding-state="true" hidden data-progress="40"></span>Original`
+	activity := TaskTraceTeamComment{
+		ID: "delete-one", Author: "alice",
+		Body: `<p data-tasktrace-comment-type="item-activity" data-item-id="one" data-tasktrace-item-action="delete">Deleted</p>`,
+	}
+	list := func(value string) string {
+		if value == "" {
+			return ""
+		}
+		return taskTraceTeamOutstandingHTML(map[string]string{id: value}, nil)
+	}
+	snapshot := func(actor, before, current string, comments ...TaskTraceTeamComment) TaskTraceTeamSnapshot {
+		return TaskTraceTeamSnapshot{
+			ShareID: "share", DeviceID: actor + "-device", Actor: actor,
+			Base:  map[string]TaskTraceTeamBase{node: {Outstanding: list(before)}},
+			Tasks: []TaskTraceTeamTask{{NodeID: node, Outstanding: list(current), Comments: comments}},
+		}
+	}
+	manifest := &TaskTraceTeamManifest{
+		ShareID: "share", Owner: "alice", Members: []string{"alice", "bob", "carol"},
+		Permissions: map[string][]TaskTraceTeamMemberPermission{node: {
+			{Username: "bob", Read: true, Write: true}, {Username: "carol", Read: true, Write: true},
+		}},
+	}
+	taskTraceRememberItemChanges(manifest, node, list(original), "")
+	deletion := snapshot("alice", original, "", activity)
+	require.True(t, taskTraceTeamRememberAcceptedField(manifest, []TaskTraceTeamSnapshot{deletion}, node, field, ""))
+	idle := snapshot("alice", "", "", activity)
+	require.False(t, taskTraceTeamRememberAcceptedField(manifest, []TaskTraceTeamSnapshot{idle}, node, field, ""))
+
+	restored := snapshot("alice", "", "Renamed", activity)
+	writer := snapshot("bob", original, updated)
+	reader := snapshot("carol", "", "", activity)
+	for _, active := range [][]TaskTraceTeamSnapshot{{restored, writer}, {reader, writer, restored}} {
+		value, options, conflict := taskTraceTeamFindMergeField(active, manifest, node, field, "", "", restored.Tasks[0])
+		require.False(t, conflict)
+		require.Empty(t, options)
+		row := parseTeamItemParts(value)
+		require.Equal(t, "Renamed", row.fields[itemBody])
+		require.Equal(t, "40", row.fields[itemProgress])
+		require.Empty(t, restored.Base[node].Outstanding, "the deleting device's baseline must stay empty")
+	}
+	// Both edits modify the same title. Drop only the obsolete delete option.
+	other := snapshot("bob", original, "Competing")
+	_, choices, conflict := taskTraceTeamFindMergeField([]TaskTraceTeamSnapshot{restored, other}, manifest, node, field, "", "", restored.Tasks[0])
+	require.True(t, conflict)
+	var titles []string
+	for _, choice := range choices {
+		titles = append(titles, parseTeamItemParts(choice.Value).fields[itemBody])
+	}
+	require.ElementsMatch(t, []string{"Renamed", "Competing"}, titles)
+
+	independent := activity
+	independent.Author, independent.ID = "carol", "another-deletion"
+	differentDevice := restored
+	differentDevice.DeviceID = "different"
+	legacy := restored
+	legacy.Base = nil
+	for name, active := range map[string][]TaskTraceTeamSnapshot{
+		"pending deletion":          {restored, writer, snapshot("carol", original, "", independent)},
+		"another accepted deletion": {restored, writer, snapshot("carol", "", "", activity, independent)},
+		"legacy without base":       {legacy, writer},
+		"different device":          {differentDevice, writer},
+		"unrelated edit origin":     {restored, snapshot("bob", "Other baseline", updated)},
+		"missing deletion history":  {snapshot("alice", "", "Renamed"), writer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, options, conflict := taskTraceTeamFindMergeField(active, manifest, node, field, "", "", restored.Tasks[0])
+			require.True(t, conflict)
+			var values []string
+			for _, option := range options {
+				values = append(values, option.Value)
+			}
+			require.Contains(t, values, "", "the accepted deletion still needs review")
+		})
+	}
+}

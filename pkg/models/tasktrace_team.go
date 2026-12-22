@@ -1212,6 +1212,13 @@ func taskTraceTeamExportAttachments(s *xorm.Session, binding *TaskTraceTeamBindi
 	result := make([]TaskTraceTeamAttachment, 0, len(attachments))
 	for _, attachment := range attachments {
 		if attachment.File == nil {
+			// Omitting the mapping here exports local numeric URLs as if
+			// they belonged to every recipient, even on an unrelated edit.
+			repaired, err := context.recoverMetadata(s, binding, nodeID, attachment)
+			if err != nil {
+				return nil, fmt.Errorf("restore local attachment metadata (task %d, attachment %d): %w", taskID, attachment.ID, err)
+			}
+			result = append(result, repaired)
 			continue
 		}
 		var id string
@@ -3320,7 +3327,8 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 	if err := restricted.apply(s, binding, beforeProtection, excluded); err != nil {
 		return fmt.Errorf("update shared attachment visibility: %w", err)
 	}
-	missingFiles, err := taskTraceTeamMissingAttachments(s, binding)
+	heldFiles := taskTraceRestrictedFiles{}
+	missingFiles, err := taskTraceTeamMissingAttachments(s, binding, heldFiles)
 	if err != nil {
 		return err
 	}
@@ -3521,6 +3529,9 @@ func taskTraceTeamMergeBinding(s *xorm.Session, a web.Auth, state *taskTraceTeam
 			Comments:        comments,
 			Attachments:     attachments,
 			ProgressArchive: archive,
+		}
+		if err := heldFiles.restoreVisible(s, binding, visible, restricted); err != nil {
+			return fmt.Errorf("restore visible shared attachment: %w", err)
 		}
 		if err := taskTraceTeamRepairAttachments(s, a, binding, visible, missingFiles[node], replacements); err != nil {
 			return fmt.Errorf("restore referenced attachment: %w", err)

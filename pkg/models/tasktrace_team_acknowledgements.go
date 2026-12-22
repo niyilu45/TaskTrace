@@ -189,6 +189,11 @@ func taskTraceTeamRememberAcceptedField(manifest *TaskTraceTeamManifest, snapsho
 			if current != accepted && !taskTraceItemDeltaAccepted(snapshot, task, field, current, accepted) {
 				continue
 			}
+			// Polling after deletion is not a second delete. Preserve the
+			// last actual removal so a later undo can prove its baseline.
+			if accepted == "" && strings.HasPrefix(field, "outstanding:") && taskTraceTeamBaseValue(snapshot.Base[node], field) == "" {
+				continue
+			}
 			key, fingerprint := taskTraceTeamFieldReceipt(snapshot, task, field)
 			if manifest.AcceptedFields[key] == fingerprint {
 				continue

@@ -21,11 +21,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"code.vikunja.io/api/pkg/files"
+	"xorm.io/xorm"
 )
 
 // The attachment API creates a new ID for a replacement. Bytes changing
@@ -186,12 +188,12 @@ func (r *taskTraceBlobRecovery) matchesLocal(binding *TaskTraceTeamBinding, node
 	return false
 }
 
-func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment, observed string) (TaskTraceTeamAttachment, error) {
+func (r *taskTraceBlobRecovery) verifiedSource(binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment) (TaskTraceTeamAttachment, error) {
 	if err := r.load(binding); err != nil {
 		return TaskTraceTeamAttachment{}, err
 	}
 	if node == "" || binding.NodeTasks[node] != attachment.TaskID || attachment.TaskID <= 0 ||
-		attachment.ID <= 0 || attachment.File == nil || attachment.FileID != attachment.File.ID {
+		attachment.ID <= 0 || attachment.FileID <= 0 || (attachment.File != nil && attachment.FileID != attachment.File.ID) {
 		return TaskTraceTeamAttachment{}, errors.New("invalid local attachment identity")
 	}
 	var prior TaskTraceTeamAttachment
@@ -201,17 +203,81 @@ func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node stri
 			break
 		}
 	}
-	if prior.ID == "" {
+	if prior.ID == "" && attachment.File != nil {
 		prior = r.restoredGrant(binding, node, attachment)
 	}
-	if prior.ID == "" || attachment.File.Size != prior.Size || attachment.File.Name != prior.Name ||
+	if prior.ID == "" || (attachment.File != nil && (attachment.File.Size != prior.Size || attachment.File.Name != prior.Name)) ||
 		!r.matchesLocal(binding, node, prior) {
 		return TaskTraceTeamAttachment{}, errors.New("missing file has no verified team attachment")
 	}
 	if _, err := hex.DecodeString(prior.ID); len(prior.ID) != 2*sha256.Size || err != nil {
 		return TaskTraceTeamAttachment{}, errors.New("invalid team attachment digest")
 	}
-	if attachment.TaskTraceRestricted || !taskTraceTeamCan(r.manifest, node, "", r.actor, false) || r.hidden[node][prior.ID] {
+	// A snapshot passed directly by the caller can contain local pointers.
+	// Only attach a source after independently checking current access.
+	prior.localSource = nil
+	return prior, nil
+}
+
+func (r *taskTraceBlobRecovery) withheld(node string, attachment *TaskAttachment, digest string) bool {
+	return attachment.TaskTraceRestricted || !taskTraceTeamCan(r.manifest, node, "", r.actor, false) || r.hidden[node][digest]
+}
+
+// An interrupted file restore can leave an attachment link without its files
+// row. Rebuild that row only from this device's committed identity and exact
+// bytes. Preserve both IDs so discussion, description and note links survive.
+func (r *taskTraceBlobRecovery) recoverMetadata(s *xorm.Session, binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment) (TaskTraceTeamAttachment, error) {
+	prior, err := r.verifiedSource(binding, node, attachment)
+	if err != nil || r.withheld(node, attachment, prior.ID) {
+		return prior, err
+	}
+	if err := files.CheckSizeLimit(prior.Size); err != nil {
+		return TaskTraceTeamAttachment{}, err
+	}
+	file := &files.File{
+		ID: attachment.FileID, Name: prior.Name, Mime: prior.Mime, Size: prior.Size,
+		Created: attachment.Created, CreatedByID: attachment.CreatedByID,
+	}
+	// A data import can reuse numeric IDs. An unrelated link or a different
+	// local file must never be rebound or overwritten by this repair.
+	other, err := s.Where("file_id = ? AND id <> ?", file.ID, attachment.ID).Exist(&TaskAttachment{})
+	if err != nil {
+		return TaskTraceTeamAttachment{}, err
+	}
+	if other {
+		return TaskTraceTeamAttachment{}, errors.New("ambiguous local attachment record")
+	}
+	err = file.LoadFileByID()
+	switch {
+	case files.IsErrFileDoesNotExist(err):
+		if err := taskTraceRestoreSharedBlob(binding, prior.ID, file, ""); err != nil {
+			return TaskTraceTeamAttachment{}, err
+		}
+	case err != nil:
+		return TaskTraceTeamAttachment{}, err
+	default:
+		digest, size, copyErr := taskTraceTeamCopyAttachment(io.Discard, file.File)
+		if err := errors.Join(copyErr, file.File.Close()); err != nil {
+			return TaskTraceTeamAttachment{}, err
+		}
+		file.File = nil
+		if digest != prior.ID || size != prior.Size {
+			return TaskTraceTeamAttachment{}, errors.New("unrecognized local attachment content")
+		}
+	}
+	if _, err := s.NoAutoTime().Insert(file); err != nil {
+		return TaskTraceTeamAttachment{}, err
+	}
+	prior.localSource = file
+	return prior, nil
+}
+
+func (r *taskTraceBlobRecovery) recover(binding *TaskTraceTeamBinding, node string, attachment *TaskAttachment, observed string) (TaskTraceTeamAttachment, error) {
+	prior, err := r.verifiedSource(binding, node, attachment)
+	if err != nil {
+		return TaskTraceTeamAttachment{}, err
+	}
+	if r.withheld(node, attachment, prior.ID) {
 		// Keep the known reference, without reading or republishing any file,
 		// so normal permission reconciliation can hide the item immediately.
 		return prior, nil

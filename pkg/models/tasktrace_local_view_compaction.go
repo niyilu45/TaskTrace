@@ -226,6 +226,10 @@ func taskTraceProjectRestoredViews(s *xorm.Session, binding *TaskTraceTeamBindin
 	if err := restricted.apply(s, binding, *snapshot, excluded); err != nil {
 		return err
 	}
+	held := taskTraceRestrictedFiles{}
+	if _, err := taskTraceTeamMissingAttachments(s, binding, held); err != nil {
+		return err
+	}
 	for i, task := range views[0].Tasks {
 		if selected[task.NodeID] == nil {
 			continue
@@ -237,6 +241,9 @@ func taskTraceProjectRestoredViews(s *xorm.Session, binding *TaskTraceTeamBindin
 			}
 		}
 		task.Outstanding = taskTraceTeamOutstandingHTML(items, order)
+		if err := held.restoreVisible(s, binding, task, restricted); err != nil {
+			return err
+		}
 		snapshot.Tasks[i] = task
 	}
 	return nil

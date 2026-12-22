@@ -257,19 +257,23 @@ func taskTraceTeamRefreshAttachmentBindings(binding *TaskTraceTeamBinding, node 
 // Check task ownership too, so an ID from a restored database cannot silently
 // point at a different task. Include restricted rows: restoring permission
 // must reuse those attachments rather than create duplicates.
-func taskTraceTeamMissingAttachments(s *xorm.Session, binding *TaskTraceTeamBinding) (map[string]map[string]int64, error) {
+func taskTraceTeamMissingAttachments(s *xorm.Session, binding *TaskTraceTeamBinding, held taskTraceRestrictedFiles) (map[string]map[string]int64, error) {
 	ids := make([]int64, 0, len(binding.LocalAttachments))
 	for _, id := range binding.LocalAttachments {
 		ids = append(ids, id)
 	}
 	tasks := make(map[int64]int64, len(ids))
+	restricted := map[int64]bool{}
 	for batch := range slices.Chunk(ids, 500) {
 		var rows []TaskAttachment
-		if err := s.Cols("id", "task_id").In("id", batch).Find(&rows); err != nil {
+		if err := s.Cols("id", "task_id", "task_trace_restricted").In("id", batch).Find(&rows); err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
 			tasks[row.ID] = row.TaskID
+			if row.TaskTraceRestricted {
+				restricted[row.ID] = true
+			}
 		}
 	}
 	missing := map[string]map[string]int64{}
@@ -280,6 +284,11 @@ func taskTraceTeamMissingAttachments(s *xorm.Session, binding *TaskTraceTeamBind
 				missing[node] = map[string]int64{}
 			}
 			missing[node][hash] = id
+		} else if ok && restricted[id] && held != nil {
+			if held[node] == nil {
+				held[node] = map[string]bool{}
+			}
+			held[node][hash] = true
 		}
 	}
 	return missing, nil
