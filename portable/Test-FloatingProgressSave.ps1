@@ -54,6 +54,8 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
     internal string SimultaneousList;
     internal string ChildTitle="子任务原名",TaskDescription="<p>原始描述</p>",PeerText;
     internal int TextAttempts,TextWrites;
+    internal readonly List<Dictionary<string,object>> NewChildren=new List<Dictionary<string,object>>();
+    internal readonly List<string> ChildRequestKeys=new List<string>();
     internal bool RejectText,LoseTextReply;
     internal bool ExpireList;
     internal int GuardedPuts;
@@ -90,6 +92,12 @@ sealed class ProgressSaveHttp : HttpMessageHandler {
                 throw new HttpRequestException("fixture: lost priority reply");
             }
             return Reply(new {message="fixture: secondary priority update failed"},HttpStatusCode.Forbidden);
+        }
+        if(path=="/api/v2/projects/1/tasks" && method=="POST") {
+            NewChildren.Add(json.Deserialize<Dictionary<string,object>>(await request.Content.ReadAsStringAsync()));
+            ChildRequestKeys.Add(request.Headers.GetValues("Idempotency-Key").Single());
+            if(NewChildren.Count<=2)return Reply(new{detail="fixture: cannot create yet"},HttpStatusCode.Forbidden);
+            return Reply(new{id=1000+NewChildren.Count},HttpStatusCode.Created);
         }
         var parts=path.Split('/');
         if(parts.Length<5 || parts[1]!="api" || parts[2]!="v2" || parts[3]!="tasks")
@@ -1783,6 +1791,21 @@ internal sealed partial class FloatingWindow {
             var feedback=dialog.Controls.OfType<Label>().Single();
             list.Items[0].Selected=true;
             await SaveUntil(()=>save.Enabled && input.Text==fake.ChildTitle,"Selecting child did not populate the name");
+            var title=controls.OfType<TextBox>().Single(box=>box.AccessibleName=="新子任务名称");
+            var description=controls.OfType<TextBox>().Single(box=>box.AccessibleName=="任务描述");
+            var priority=controls.OfType<ComboBox>().Single(box=>box.AccessibleName=="新子任务优先级");
+            var add=controls.OfType<Button>().Single(button=>button.Text=="添加子任务");
+            SaveCheck(description.CanFocus && !description.ReadOnly && description.Multiline && description.AcceptsReturn && description.Text=="" &&
+                description.PointToScreen(Point.Empty).Y>Math.Max(input.PointToScreen(Point.Empty).Y,title.PointToScreen(Point.Empty).Y),
+                "New description must be a separate, bottom multiline field");
+            title.Text="有描述的新任务";priority.SelectedIndex=3;
+            description.Focus();
+            SaveCheck(description.Focused,"Description cannot receive keyboard input");
+            description.SelectedText="初稿";
+            dialog.Size=dialog.MinimumSize;
+            SaveCheck(description.Height>=description.Font.Height*3 && description.Width>=title.Width &&
+                description.PointToScreen(new Point(description.Width,0)).X<=list.PointToScreen(Point.Empty).X,
+                "Description covered by the child list or clipped at minimum window size");
             input.Text="本机子任务名";fake.PeerText="其他人保存的子任务名";
             int writes=fake.TextWrites,attempts=fake.TextAttempts;
             save.PerformClick();
@@ -1793,6 +1816,21 @@ internal sealed partial class FloatingWindow {
             await SaveUntil(()=>input.Enabled && input.Text=="","Reconciled rename did not reload");
             SaveCheck(list.Items[0].Text==fake.ChildTitle && fake.TextAttempts==attempts+1 && fake.TextWrites==writes,"Matching child title was rewritten");
             Console.WriteLine("PASS native subtask rename keeps local input and shows the saved name on a racing PATCH, then accepts an identical value without writing.");
+            SaveCheck(description.Text=="初稿" && title.Text=="有描述的新任务","Rename lost the new task draft");
+            add.PerformClick();await SaveUntil(()=>add.Enabled,"Failed create remained blocked");
+            SaveCheck(description.Enabled && description.Text=="初稿" && title.Text=="有描述的新任务" && priority.SelectedIndex==3,"Failed create cleared the draft");
+            description.Text="验证 <示例> & 输入\r\n\r\n第二行";
+            add.PerformClick();await SaveUntil(()=>add.Enabled,"Second rejected create remained blocked");
+            add.PerformClick();await SaveUntil(()=>add.Enabled,"Retry remained blocked");
+            SaveCheck(fake.NewChildren.Count==3 && fake.ChildRequestKeys[0]!=fake.ChildRequestKeys[1] && fake.ChildRequestKeys[1]==fake.ChildRequestKeys[2],
+                "Creation retries did not account for an edited description");
+            var sent=fake.NewChildren.Last();
+            SaveCheck((string)sent["title"]=="有描述的新任务" && Convert.ToInt64(sent["parent_task_id"])==82 &&
+                Convert.ToInt32(sent["priority"])==ApiPriority(3) && (string)sent["description"]=="<p>验证 &lt;示例&gt; &amp; 输入<br><br>第二行</p>" &&
+                description.Text=="" && title.Text=="" && list.Items.Count==2,"Description was not saved with the right task or cleared on success");
+            title.Text="无描述的新任务";add.PerformClick();await SaveUntil(()=>add.Enabled,"Title-only create remained blocked");
+            SaveCheck(list.Items.Count==3 && String.IsNullOrEmpty((string)fake.NewChildren.Last()["description"]),"Description leaked into next task");
+            Console.WriteLine("PASS native subtask description: independent of rename, multiline escaping, retained input, safe retries and title-only creation.");
         }finally{dialog.Close();}
     }
     async Task TestSubtaskRename(ProgressSaveHttp fake) {

@@ -1476,14 +1476,17 @@ internal sealed partial class FloatingWindow : Form {
             throw new InvalidOperationException("本机服务没有返回新任务编号，无法确认创建结果。");
         return id;
     }
-    async Task<long> CreateSubtask(long parentId, long projectId, string title, long existingId = 0, int priority = -1, string requestKey = null) {
+    async Task<long> CreateSubtask(long parentId, long projectId, string title, long existingId = 0, int priority = -1, string requestKey = null, string description = "") {
         using(BeginUndoGroup(requestKey)) {
             if(existingId>0) {
                 await Api("POST", "/tasks/" + parentId + "/relations", new { other_task_id = existingId, relation_kind = "subtask" });
                 return existingId;
             }
             int selectedPriority=priority<0?defaultPriority:priority;
-            var child=await Api("POST","/projects/"+projectId+"/tasks",new {title=title,priority=ApiPriority(selectedPriority),parent_task_id=parentId},idempotencyKey:requestKey??Guid.NewGuid().ToString());
+            var child=await Api("POST","/projects/"+projectId+"/tasks",new {
+                title=title,priority=ApiPriority(selectedPriority),parent_task_id=parentId,
+                description=String.IsNullOrWhiteSpace(description)?"":FloatingClipboard.TextHtml(description)
+            },idempotencyKey:requestKey??Guid.NewGuid().ToString());
             return CreatedTaskId(child);
         }
     }
@@ -1496,20 +1499,28 @@ internal sealed partial class FloatingWindow : Form {
             var parent = await Api("GET", "/tasks/" + parentId, null);
             long projectId = Convert.ToInt64(parent["project_id"]);
             bool changed=false;
-            using(var dialog = DpiDialog(new Form { Text = "子任务 · " + (string)parent["title"], Size = new Size(450, 470), MinimumSize = new Size(380, 360), Font = Font, TopMost = TopMost, StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false })) {
-                var list = new ListView { Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.None };
-                list.Columns.Add("子任务", 390);
+            using(var dialog = DpiDialog(new Form { Text = "子任务 · " + (string)parent["title"], Size = new Size(680, 470), MinimumSize = new Size(570, 360), Font = Font, TopMost = TopMost, StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false, Padding = new Padding(8) })) {
+                var list = new ListView { Dock = DockStyle.Right, Width = 210, View = View.Details, CheckBoxes = true, FullRowSelect = true, MultiSelect = false, HideSelection = false, HeaderStyle = ColumnHeaderStyle.Nonclickable, AccessibleName = "已有子任务", TabIndex = 3 };
+                var column = list.Columns.Add("已有子任务（选中后可改名）", 200);
+                list.ClientSizeChanged += delegate { column.Width = Math.Max(1, list.ClientSize.Width); };
                 var title = new TextBox { Dock = DockStyle.Fill, MaxLength = 250, AccessibleName = "新子任务名称" };
                 var priority = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "新子任务优先级" };InitializePriorityChoice(priority,defaultPriority);
                 var feedback = new Label { Dock = DockStyle.Bottom, Height = 46, AutoEllipsis = true, UseMnemonic = false, Text = "子任务独立完成；在主列表中选择它可记录每日进展。" };
                 var add = new Button { Text = "添加子任务", Dock = DockStyle.Fill, Width = 95 };
-                var row = TaskCreationRow(title,priority,"新子任务名称",add);row.Dock=DockStyle.Top;row.Height=70;
+                var row = TaskCreationRow(title,priority,"新子任务名称",add);row.Dock=DockStyle.Top;row.Height=70;row.TabIndex=0;
                 var renameTitle = new TextBox { Dock = DockStyle.Fill, MaxLength = 250, AccessibleName = "修改子任务名称" };
                 var rename = new Button { Text = "保存名称", Dock = DockStyle.Fill, Enabled = false, Width = 95 };
-                var renameRow = TextFieldRow(renameTitle,"修改选中子任务名称",rename);renameRow.Dock=DockStyle.Top;renameRow.Height=58;
-                dialog.Controls.Add(list); dialog.Controls.Add(renameRow); dialog.Controls.Add(row); dialog.Controls.Add(feedback);
+                var renameRow = TextFieldRow(renameTitle,"修改选中子任务名称",rename);renameRow.Dock=DockStyle.Top;renameRow.Height=58;renameRow.TabIndex=2;
+                var descriptionLabel = new Label { Text = "任务描述（选填，随新子任务保存）", Dock = DockStyle.Top, Height = 25, TextAlign = ContentAlignment.MiddleLeft };
+                var description = new TextBox {
+                    Dock = DockStyle.Fill, Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
+                    MaxLength = 0, AccessibleName = "任务描述", AccessibleDescription = "新子任务的描述，可换行，随添加子任务一起保存", TabIndex = 1
+                };
+                var fields = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0,0,6,0), TabIndex = 0 };
+                fields.Controls.Add(description); fields.Controls.Add(descriptionLabel); fields.Controls.Add(renameRow); fields.Controls.Add(row);
+                dialog.Controls.Add(fields); dialog.Controls.Add(list); dialog.Controls.Add(feedback);
                 bool loading=false, writing=false;
-                string requestKey=null, submittedTitle=null;
+                string requestKey=null, submittedTitle=null, submittedDescription=null;
                 int submittedPriority=-1;
                 Action<Dictionary<string,object>> showChildren = current => {
                     loading=true;
@@ -1522,6 +1533,7 @@ internal sealed partial class FloatingWindow : Form {
                             foreach(Dictionary<string,object> child in (IEnumerable)children)
                                 list.Items.Add(new ListViewItem((string)child["title"]) {Tag=Convert.ToInt64(child["id"]),Checked=Convert.ToBoolean(child["done"])});
                     } finally {list.EndUpdate();loading=false;}
+                    list.Visible=list.Items.Count>0;
                 };
                 Func<string,Task> reload = async success => {
                     feedback.Text=success;
@@ -1563,27 +1575,30 @@ internal sealed partial class FloatingWindow : Form {
                     string name=title.Text.Trim();
                     if(writing || name.Length==0)return;
                     int selectedPriority=priority.SelectedIndex;
-                    if(requestKey==null || submittedTitle!=name || submittedPriority!=selectedPriority) {
+                    string details=description.Text;
+                    if(requestKey==null || submittedTitle!=name || submittedPriority!=selectedPriority || submittedDescription!=details) {
                         requestKey=Guid.NewGuid().ToString();
                         submittedTitle=name;
+                        submittedDescription=details;
                         submittedPriority=selectedPriority;
                     }
-                    writing=true;add.Enabled=false;bulk.Enabled=false;title.Enabled=false;priority.Enabled=false;
+                    writing=true;add.Enabled=false;bulk.Enabled=false;title.Enabled=false;priority.Enabled=false;description.Enabled=false;
                     try {
                         long childId;
                         try {
-                            using(BeginFloatingSave())childId=await CreateSubtask(parentId,projectId,name,priority:selectedPriority,requestKey:requestKey);
+                            using(BeginFloatingSave())childId=await CreateSubtask(parentId,projectId,name,priority:selectedPriority,requestKey:requestKey,description:details);
                         } catch(Exception error) {
                             feedback.Text=FloatingSaveFailure(error);
                             return;
                         }
                         changed=true;requestKey=null;
-                        title.Clear();priority.SelectedIndex=defaultPriority;
+                        title.Clear();description.Clear();priority.SelectedIndex=defaultPriority;
                         if(!list.Items.Cast<ListViewItem>().Any(item=>Convert.ToInt64(item.Tag)==childId))
                             list.Items.Add(new ListViewItem(name){Tag=childId});
+                        list.Visible=true;
                         feedback.Text="子任务已添加。可独立勾选完成。";
                     } finally {
-                        writing=false;add.Enabled=true;bulk.Enabled=true;title.Enabled=true;priority.Enabled=true;
+                        writing=false;add.Enabled=true;bulk.Enabled=true;title.Enabled=true;priority.Enabled=true;description.Enabled=true;
                     }
                 };
                 title.KeyDown += delegate(object sender, KeyEventArgs e) { if(e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; add.PerformClick(); } };
